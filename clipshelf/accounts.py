@@ -70,6 +70,7 @@ def _pending_invitation(request) -> Invitation | None:
         return None
     return Invitation.objects.filter(
         token_hash=invitation_token_hash(raw),
+        created_by__is_active=True,
         used_by__isnull=True,
         expires_at__gt=timezone.now(),
     ).first()
@@ -366,6 +367,7 @@ class AccountAdapter(DefaultAccountAdapter):
             raw = request.session.get(SESSION_INVITATION_KEY)
             consumed = Invitation.objects.filter(
                 token_hash=invitation_token_hash(raw or ""),
+                created_by__is_active=True,
                 used_by__isnull=True,
                 expires_at__gt=timezone.now(),
                 email__iexact=email,
@@ -407,6 +409,7 @@ def invite_view(request, token):
     """GET /invite/<token>: begin the browser invitation flow."""
     invitation = Invitation.objects.filter(
         token_hash=invitation_token_hash(token),
+        created_by__is_active=True,
         used_by__isnull=True,
         expires_at__gt=timezone.now(),
     ).first()

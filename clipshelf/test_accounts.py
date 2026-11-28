@@ -279,6 +279,53 @@ class InvitationFlowTests(AccountTestCase):
             response, reverse("account_login"), fetch_redirect_response=False
         )
 
+    def test_inactive_issuer_unexpired_invitation_cannot_create_account(self):
+        email = "inactive-issuer-signup@clipshelf.test"
+        token, invitation = make_invitation(email, self.admin)
+        self.client.get(f"/invite/{token}")
+        self.assertEqual(self.client.session[SESSION_INVITATION_KEY], token)
+        expires_at = invitation.expires_at
+        # The late invitation row escapes the admin endpoint's expiry update.
+        get_user_model().objects.filter(pk=self.admin.pk).update(is_active=False)
+        mail.outbox.clear()
+
+        response = self.client.post(
+            reverse("account_signup"),
+            data={
+                "email": email,
+                "password1": PASSWORD,
+                "password2": PASSWORD,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(get_user_model().objects.filter(email=email).exists())
+        invitation.refresh_from_db()
+        self.assertIsNone(invitation.used_by)
+        self.assertIsNone(invitation.used_at)
+        self.assertEqual(invitation.expires_at, expires_at)
+        self.assertGreater(invitation.expires_at, timezone.now())
+        self.assertEqual(mail.outbox, [])
+
+    def test_inactive_issuer_unexpired_invitation_link_cannot_start_signup(self):
+        token, invitation = make_invitation(
+            "inactive-issuer-link@clipshelf.test", self.admin
+        )
+        expires_at = invitation.expires_at
+        get_user_model().objects.filter(pk=self.admin.pk).update(is_active=False)
+
+        response = self.client.get(f"/invite/{token}")
+
+        self.assertRedirects(
+            response, reverse("account_login"), fetch_redirect_response=False
+        )
+        self.assertNotIn(SESSION_INVITATION_KEY, self.client.session)
+        invitation.refresh_from_db()
+        self.assertIsNone(invitation.used_by)
+        self.assertIsNone(invitation.used_at)
+        self.assertEqual(invitation.expires_at, expires_at)
+        self.assertGreater(invitation.expires_at, timezone.now())
+
     def test_non_invited_browser_and_headless_signup_fail(self):
         before = get_user_model().objects.count()
         response = self.client.post(
@@ -527,7 +574,7 @@ class InvitationFlowTests(AccountTestCase):
 
     def test_failed_invitation_consumption_preserves_secondary_claim(self):
         holder = make_user("stale-holder@clipshelf.test")
-        for failure in ("expired", "used", "invalid_token"):
+        for failure in ("expired", "used", "invalid_token", "inactive_issuer"):
             with self.subTest(failure=failure):
                 email = f"stale-{failure}@clipshelf.test"
                 claim = EmailAddress.objects.create(user=holder, email=email)
@@ -553,8 +600,12 @@ class InvitationFlowTests(AccountTestCase):
                         invitation.used_by = self.admin
                         invitation.used_at = timezone.now()
                         invitation.save(update_fields=["used_by", "used_at"])
-                    else:
+                    elif failure == "invalid_token":
                         request.session[SESSION_INVITATION_KEY] = "invalid-token"
+                    else:
+                        get_user_model().objects.filter(pk=self.admin.pk).update(
+                            is_active=False
+                        )
                     before = get_user_model().objects.count()
                     mail.outbox.clear()
                     with self.assertRaises(ValidationError):
@@ -562,6 +613,11 @@ class InvitationFlowTests(AccountTestCase):
 
                 self.assertEqual(get_user_model().objects.count(), before)
                 self.assertFalse(get_user_model().objects.filter(email=email).exists())
+                if failure == "inactive_issuer":
+                    invitation.refresh_from_db()
+                    self.assertIsNone(invitation.used_by)
+                    self.assertIsNone(invitation.used_at)
+                    self.assertGreater(invitation.expires_at, timezone.now())
                 claim.refresh_from_db()
                 self.assertEqual(claim.user, holder)
                 self.assertFalse(claim.verified)
