@@ -30,6 +30,28 @@ one request cannot buffer more than that bound into a temp file. Raise the
 ceiling only together with the memory headroom for one import (see
 [operations.md](operations.md)).
 
+## CLIPSHELF_WHISPER_MODEL
+
+`CLIPSHELF_WHISPER_MODEL` selects a local Whisper model file for videos without
+captions. The image bundles the small model and sets the default path to
+`/opt/whisper/ggml-small.bin`. Clipshelf never downloads a model at runtime.
+
+For a source install, obtain a compatible whisper.cpp ggml model file, such as
+`ggml-small.bin`, from the [whisper.cpp model repository](https://huggingface.co/ggerganov/whisper.cpp).
+Export its absolute file path in the shell that starts the worker:
+
+```sh
+export CLIPSHELF_WHISPER_MODEL=/absolute/path/to/ggml-small.bin
+```
+
+The worker needs `ffmpeg` on `PATH`. The locked Python dependencies in
+`requirements.lock` include `pywhispercpp`.
+
+If the variable is unset, empty, or does not name a file, the worker adds this
+warning: `local transcription unavailable: no Whisper model file (CLIPSHELF_WHISPER_MODEL)`.
+Capture processing continues without a transcript. After setup, use **Retry**
+to attempt local transcription again.
+
 ## Followed sources
 
 Followed creator profiles are checked by the worker on a schedule. Two

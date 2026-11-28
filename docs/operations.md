@@ -138,6 +138,21 @@ normal suite: the capture must get through.
 `tiktok-extract.js` and `whatsapp-extract.js` stop one run at the same
 caps. The next run exports the remaining posts or messages.
 
+## Local Whisper transcription
+
+For videos without captions, the worker attempts local Whisper transcription before interpretation.
+See [model setup](configuration.md#clipshelf_whisper_model).
+
+Each video attempt has two separate phase timeouts:
+
+- ffmpeg audio decode: `DECODE_TIMEOUT=300` seconds (5 minutes).
+- The pywhispercpp/Whisper child: `TRANSCRIBE_TIMEOUT=1800` seconds (30 minutes), after decode.
+
+These limits apply to separate phases, not the whole job.
+A failed or timed-out attempt adds a warning, and interpretation continues.
+An attempt that finds no speech also adds a warning.
+Each Whisper child loads the model and decoded audio into RAM and uses at most four CPU threads.
+
 ## LLM spend ceilings
 
 Interpretation bills the operator's LLM key, so the endpoints that create

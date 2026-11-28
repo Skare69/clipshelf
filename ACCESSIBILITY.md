@@ -29,8 +29,8 @@ These facts come from `clipshelf/templates/` and `clipshelf/static/`:
   the asset name, or `retained image` when the asset has no name
   (`static/clipshelf/panels.js`).
 
-Video captures keep their ASR captions as entry text, so the words in a video
-stay readable.
+Video captures keep ASR captions or a local Whisper transcript as entry text when available.
+Some videos have no readable speech text.
 
 ## Known limits
 
@@ -38,7 +38,7 @@ stay readable.
 - The Android app labels few views for TalkBack. Today it sets one
   `contentDescription`. We have not audited TalkBack navigation.
 - The video and audio players in the entry grid carry no caption track.
-  The ASR captions stay in the entry text.
+  ASR captions or a local Whisper transcript stay in the entry text when available.
 - We have not audited color contrast.
 
 ## How to report a barrier

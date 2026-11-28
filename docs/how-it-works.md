@@ -31,9 +31,10 @@ flowchart LR
 - **Android app** — `android/app/src/main/java/dev/clipshelf/app/` (share receiver, durable outbox, background delivery)
 - **Web UI** — `clipshelf/templates/`, `clipshelf/static/` (Django templates, vanilla JS, no build step)
 - **Django web process** — `clipshelf/cli.py` (`serve`, Waitress on `clipshelf/project/wsgi.py`); routes in `clipshelf/urls.py`, JSON API in `clipshelf/views.py` (`api_captures`, `api_entries`, `api_import`, `api_job_retry`, `api_follows`, `api_feed`), accounts in `clipshelf/accounts.py` (django-allauth), admin endpoints in `clipshelf/admin_views.py`, first-run wizard in `clipshelf/setup.py`
-- **Worker process** — `clipshelf/management/commands/worker.py` starts `clipshelf/worker.py` `main()`: claims jobs (`_claim`, `_claim_batch`), acquires, interprets, publishes, drains imports (`_claim_imports`, `_run_import`), and checks followed sources (`_claim_sources`)
+- **Worker process** — `clipshelf/management/commands/worker.py` starts `clipshelf/worker.py` `main()`: claims jobs (`_claim`, `_claim_batch`), acquires, transcribes, interprets, publishes, drains imports (`_claim_imports`, `_run_import`), and checks followed sources (`_claim_sources`)
 - **Followed sources** — `clipshelf/follows.py` (`create_follow`, `check_source`): profile listings over `clipshelf/acquisition.py` `list_profile_posts` (yt-dlp `--flat-playlist`, ids and URLs only), the `SeenPost` ledger, and the schedule settings on `ServerSettings`
 - **Acquisition** — `clipshelf/acquisition.py` (`acquire`, `_acquire_page`, `_acquire_tiktok`) over `clipshelf/network.py` (`validate_url`, `fetch_public`, public-IP pinning, `extractor_egress` proxy)
+- **Local transcription** — `clipshelf/transcription.py` uses `ffmpeg` to decode the first audio track into temporary 16 kHz mono float32 PCM. A Python child process uses `pywhispercpp` with the local Whisper model.
 - **Interpretation** — `clipshelf/interpretation.py` (`interpret`, one or more OpenAI-compatible `POST /chat/completions` per attempt: one malformed-output retry and one doubled-limit retry on `finish_reason=length`; output limit from Admin → Max output tokens)
 - **TypeSafe screening** — `clipshelf/judgment.py` (`screen_material` before the model, `screen_findings` before publishing) and `clipshelf/services.py` `screening_gate`; optional, fail-open
 - **Import engine** — `clipshelf/imports.py` (`run_staged_import`, `_commit_import`), admitted by `clipshelf/views.py` `api_import` or the `import_library` command (`clipshelf/management/commands/import_library.py`)
@@ -50,10 +51,16 @@ The container runs both roles from one image: `Dockerfile` `ENTRYPOINT deploy/en
    the background) or paste into the web UI. Each capture returns a receipt; a
    retry with the same request id never duplicates it.
 2. **Acquire** — the worker resolves the URL and fetches what is public: page
-   text, TikTok video with its ASR captions, photo carousels slide by slide.
+   text, TikTok video with available captions, photo carousels slide by slide.
    Blocked or login-only posts stay saved with an honest warning and a retry or
    `tiktok.json` import path.
-3. **Interpret** — one admin-managed OpenAI-compatible endpoint (any local or
+3. **Transcribe** — for a video without captions, the worker transcribes the
+   retained video file locally before interpretation. A prior failed or
+   no-speech attempt skips this step until the operator uses **Retry**.
+   The worker adds the transcript to the source and entry text and marks
+   captions as `local-asr`. Failure or no speech adds a warning, but
+   interpretation continues without a transcript.
+4. **Interpret** — one admin-managed OpenAI-compatible endpoint (any local or
    remote vision model) reads the acquired material and returns repos, prompts,
    links and a category, with warnings for anything it could not see or verify.
    The model reuses the collection's categories and names a new one only when
@@ -77,7 +84,7 @@ The container runs both roles from one image: `Dockerfile` `ENTRYPOINT deploy/en
    the capture's own URL never takes a fetch slot, because acquisition
    fetched it already, and alias spellings (case, scheme, www, fragment,
    trailing slash) of one URL share a slot.
-4. **Browse** — Library and Inbox per collection, search, categories, source
+5. **Browse** — Library and Inbox per collection, search, categories, source
    viewing, retry. Collections are the access boundary: everyone has a private
    Personal collection, shared collections have explicit members.
 
@@ -154,7 +161,7 @@ sequenceDiagram
 - **Outbox** — `android/.../outbox/OutboxStore.java` (rows), `outbox/OutboxPolicy.java` (limits and delivery decisions), `work/DeliverWorker.java` and `work/WorkScheduler.java` (background delivery via `androidx.work`), HTTP client `net/Api.java`
 - **API** — `clipshelf/views.py` `api_captures`; a retry with the same `client_request_id` replays the receipt instead of duplicating (`services._replay`)
 - **Services** — `clipshelf/services.py` `accept_capture`: validates text and URLs, resolves the destination collection, writes `Capture` plus one `Job` per URL atomically
-- **Worker** — `clipshelf/worker.py` `_process_job` → `_acquire_phase` → `_interpret_phase`
+- **Worker** — `clipshelf/worker.py` `_process_job` → `_acquire_phase` → `_transcribe_phase` → `_interpret_phase`
 - **Acq** — `clipshelf/acquisition.py` `acquire`; fetchers write into `staging/job-<id>`, then `clipshelf/asset_files.py` `publish` moves finished files to `assets/`
 - **Model** — `clipshelf/interpretation.py` `interpret` and `post`; the payload is untrusted material as JSON plus images, the answer is one validated findings dict (`_validated`; `_verify_urls` fetches material GitHub URLs once, after the first model call returns, `_warn_unverified_urls` maps fetch failures to warnings after it)
 - **Services (publish)** — `clipshelf/services.py` `store_findings`: screening gate, tombstone check, then `clipshelf/publication.py` `contribute_link` and `publish_prompt`; job ends `done`

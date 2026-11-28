@@ -23,6 +23,8 @@
   content, memberships and ownership.
 - Tailscale is transport only. LAN and remote requests get identical checks, and
   forwarded/identity headers never authenticate anyone.
+- The server decodes audio and transcribes it locally with Whisper, without
+  an external transcription service. Later model text processing remains separate.
 - Besides the sources you capture and the services you configure, the server
   makes these third-party requests. For each capture, interpretation fetches
   up to 20 github.com or gist.github.com URLs that occur in the page's
