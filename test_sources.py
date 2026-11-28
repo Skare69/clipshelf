@@ -1968,42 +1968,49 @@ def test_request_deadline_bounded_read():
     finally:
         srv.close()
 
-    # a 302 body is drained inside urlopen by the redirect handler (python
-    # 3.13 http_error_302 calls fp.read() first), before _request ever sees a
-    # response object; the dribbled body must die at the deadline
+    # Refuse a redirect before urllib reads its body. The server sends no
+    # body or EOF until the request ends. A read guard catches a drain
+    # without a timeout or an elapsed-time assertion.
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
+    srv.settimeout(5)
     port = srv.getsockname()[1]
 
-    def trickle_302():
+    request_done = threading.Event()
+    server_results = []
+
+    def stalled_302():
         try:
             conn, _ = srv.accept()
-            _read_request(conn)
             with conn:
-                head = ("HTTP/1.1 302 found\r\nLocation: /final\r\n"
-                        "Content-Type: text/plain\r\nConnection: close\r\n\r\n")
-                conn.sendall(head.encode())
-                for byte in b"x" * 16:   # dribbled redirect body, drained to EOF
-                    time.sleep(0.2)      # by the redirect handler itself
-                    conn.sendall(bytes([byte]))
-        except OSError:
-            pass
+                conn.settimeout(5)
+                _read_request(conn)
+                conn.sendall(b"HTTP/1.1 302 found\r\nLocation: /final\r\n"
+                             b"Connection: close\r\n\r\n")
+                server_results.append(request_done.wait(5))
+        except OSError as exc:
+            server_results.append(exc)
 
-    threading.Thread(target=trickle_302, daemon=True).start()
-    start = time.monotonic()
+    worker = threading.Thread(target=stalled_302)
+    worker.start()
     try:
-        try:
-            interp._request("POST", f"http://127.0.0.1:{port}/chat/completions",
-                            None, {}, timeout=1)
-            raise AssertionError("trickled redirect body accepted past deadline")
-        except interp._TransportError as exc:
-            elapsed = time.monotonic() - start
-            assert exc.kind == "unreachable", exc.kind
-            assert exc.detail == "deadline exceeded", exc.detail
-            assert elapsed < 2.0, f"slow redirect held the request {elapsed:.2f}s"
+        with mock.patch.object(interp.http.client.HTTPResponse, "read",
+                               side_effect=AssertionError("redirect body read")):
+            try:
+                interp._request("POST", f"http://127.0.0.1:{port}/chat/completions",
+                                None, {}, timeout=1)
+                raise AssertionError("stalled redirect accepted")
+            except interp._TransportError as exc:
+                assert exc.kind == "unreachable", exc.kind
+                assert exc.detail == "redirect refused", exc.detail
+                assert str(exc) == "endpoint unreachable: redirect refused"
     finally:
+        request_done.set()
+        worker.join(6)
         srv.close()
+        assert not worker.is_alive(), "redirect server did not stop"
+    assert server_results == [True], server_results
 
     # the status line is read inside urlopen too (HTTPResponse.begin), after
     # any interim 100 Continue replies are consumed there; a dribbled status
@@ -2353,13 +2360,11 @@ def test_request_deadline_send_after_tls():
     print("request post-TLS send deadline ok")
 
 
-def test_request_deadline_redirect_budget():
+def test_redirect_refused_before_dns():
     clock = _LLMDeadlineClock()
-    sockets = [
-        _LLMDeadlineSocket(clock, connect=0.75, response=(
-            b"HTTP/1.1 302 Found\r\nLocation: http://second.lan/final\r\n"
-            b"Content-Length: 0\r\n\r\n")),
-        _LLMDeadlineSocket(clock, connect=10)]
+    sock = _LLMDeadlineSocket(clock, connect=0.75, response=(
+        b"HTTP/1.1 302 Found\r\nLocation: http://second.lan/final\r\n"
+        b"Content-Length: 0\r\n\r\n"))
     queries = []
 
     def resolve(host, port, *args, **kwargs):
@@ -2370,18 +2375,19 @@ def test_request_deadline_redirect_budget():
 
     with mock.patch.object(time, "monotonic", side_effect=clock), \
             mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
-            mock.patch.object(socket, "socket", side_effect=sockets), \
+            mock.patch.object(socket, "socket", return_value=sock), \
             mock.patch.object(interp.urllib.request, "getproxies", return_value={}):
-        _expect_llm_deadline(lambda: interp._request(
-            "GET", "http://first.lan/start", None, None, timeout=2))
-    assert queries == ["first.lan", "second.lan"], queries
-    assert sockets[1].connect_calls == [(("192.168.1.22", 80), 0.75)]
-    assert clock.now == 2, clock.now
-    assert all(sock.closed for sock in sockets), "redirect socket leaked"
-    assert all(stream.closed for sock in sockets for stream in sock.files)
-    assert b"".join(sockets[0].sent).startswith(b"GET /start HTTP/")
-    assert not sockets[1].send_calls, sockets[1].send_calls
-    print("request redirect deadline ok")
+        try:
+            interp._request("GET", "http://first.lan/start", None, None, timeout=2)
+            raise AssertionError("redirect followed")
+        except interp._TransportError as exc:
+            assert exc.kind == "unreachable", exc.kind
+            assert exc.detail == "redirect refused", exc.detail
+    assert queries == ["first.lan"], queries
+    assert clock.now == 1, clock.now
+    assert sock.closed and all(stream.closed for stream in sock.files)
+    assert b"".join(sock.sent).startswith(b"GET /start HTTP/")
+    print("redirect refused before DNS ok")
 
 
 def test_request_deadline_local_http_success():
@@ -2413,10 +2419,74 @@ def test_request_deadline_local_http_success():
     print("request local HTTP success ok")
 
 
+def test_llm_redirects_refused():
+    """POST and model-list GET refuse every redirect before a second request."""
+    key = os.urandom(24).hex()
+    capture = "private capture material"
+    response_body = b"private redirect response " + key.encode()
+    for method, error_type in (("POST", interp.InterpretationError),
+                               ("GET", interp.ConfigurationError)):
+        for status in (301, 302, 303, 307, 308):
+            with socket.socket() as srv, socket.socket() as target:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                srv.settimeout(5)
+                target.bind(("127.0.0.1", 0))
+                target.listen(1)
+                base = f"http://127.0.0.1:{srv.getsockname()[1]}/v1"
+                location = f"http://127.0.0.1:{target.getsockname()[1]}/capture"
+                server_errors = []
+
+                def serve_redirect():
+                    try:
+                        conn, _ = srv.accept()
+                        with conn:
+                            conn.settimeout(5)
+                            _read_request(conn)
+                            head = (f"HTTP/1.1 {status} redirect\r\n"
+                                    f"Location: {location}\r\n"
+                                    f"Content-Length: {len(response_body)}\r\n"
+                                    "Connection: close\r\n\r\n")
+                            conn.sendall(head.encode() + response_body)
+                    except OSError as exc:
+                        server_errors.append(exc)
+
+                worker = threading.Thread(target=serve_redirect)
+                worker.start()
+                try:
+                    try:
+                        if method == "POST":
+                            interp.post(base, key, {"messages": [
+                                {"role": "user", "content": capture}]}, 2)
+                        else:
+                            interp.list_models({"base_url": base,
+                                                "api_key": key}, timeout=2)
+                        raise AssertionError(f"{method} accepted HTTP {status}")
+                    except error_type as exc:
+                        message = str(exc)
+                finally:
+                    worker.join(6)
+                    assert not worker.is_alive(), "redirect server did not stop"
+                assert not server_errors, server_errors
+                # The synchronous call ends before this check. Any follow
+                # leaves a connection in the second server's accept queue.
+                target.setblocking(False)
+                try:
+                    conn, _ = target.accept()
+                except BlockingIOError:
+                    pass
+                else:
+                    conn.close()
+                    raise AssertionError(f"{method} HTTP {status} reached redirect target")
+                assert message == "endpoint unreachable: redirect refused", (method, status)
+                assert key not in message
+                assert capture not in message
+                assert "private redirect response" not in message
+    print("LLM redirects refused ok")
+
+
 def test_redirect_refuses_non_http_targets():
-    """_urlopen(): a redirect to a non-http(s) scheme is refused before the
-    follow. urllib's default opener set follows ftp:// redirects, and their
-    reads run entirely outside the deadline machinery."""
+    """The redirect guard also refuses FTP before it opens a connection."""
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
@@ -2447,8 +2517,7 @@ def test_redirect_refuses_non_http_targets():
                             None, {}, timeout=5)
             raise AssertionError("ftp redirect followed")
         except interp.InterpretationError as exc:
-            assert str(exc) == ("endpoint unreachable: "
-                                "redirect to non-http(s) target refused"), str(exc)
+            assert str(exc) == "endpoint unreachable: redirect refused", str(exc)
     finally:
         interp.urllib.request.FTPHandler.ftp_open = real_open
         srv.close()
@@ -4209,12 +4278,13 @@ def test():
     test_post_transport_and_http_errors()
     test_response_read_bound()
     test_request_deadline_bounded_read()
+    test_llm_redirects_refused()
     test_request_deadline_delayed_accept_post()
     test_request_deadline_blocked_dns()
     test_request_deadline_address_budget()
     test_request_deadline_tls_budget()
     test_request_deadline_send_after_tls()
-    test_request_deadline_redirect_budget()
+    test_redirect_refused_before_dns()
     test_request_deadline_local_http_success()
     test_redirect_refuses_non_http_targets()
     test_bounded_read_stops_after_compressed_member()

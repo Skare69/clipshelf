@@ -185,7 +185,7 @@ class _DeadlineConnection(http.client.HTTPConnection):
     """HTTP transport under one absolute deadline.
 
     DNS wait, address attempts, sends, and response reads share the budget.
-    The response wrapper also bounds proxy headers and redirect body reads.
+    The response wrapper also bounds proxy response headers.
     A resolver thread can outlive the wait but cannot connect or send.
     """
 
@@ -303,31 +303,22 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
                             context=self._context)
 
 
-class _HTTPOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    """Redirect follower that refuses every non-http(s) target before the
-    follow. urllib's default opener set follows ftp:// redirects, whose
-    reads run entirely outside the deadline machinery."""
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect before urllib reads its body or follows it."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        try:
-            scheme = urllib.parse.urlsplit(newurl).scheme
-        except ValueError:      # unparseable target: refuse it too
-            scheme = ""
-        if scheme not in ("http", "https"):
-            raise _TransportError(
-                "unreachable",
-                detail="redirect to non-http(s) target refused") from None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        fp.close()
+        raise _TransportError("unreachable", detail="redirect refused")
 
 
 def _urlopen(req, timeout, deadline):
-    """Test seam with one deadline across HTTP(S) transport and redirects.
+    """Test seam with one deadline across HTTP(S) transport.
 
     Connections bound DNS wait, TCP connect, proxy CONNECT, TLS, sends, and
-    response reads. The redirect handler refuses non-HTTP(S) targets.
+    response reads. The redirect handler refuses every target before a body read.
     """
     opener = urllib.request.build_opener(
-        _HTTPOnlyRedirects(), _DeadlineHTTPHandler(deadline),
+        _NoRedirects(), _DeadlineHTTPHandler(deadline),
         _DeadlineHTTPSHandler(deadline))
     return opener.open(req, timeout=timeout)
 

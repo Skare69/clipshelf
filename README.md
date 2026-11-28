@@ -39,6 +39,8 @@ URLs found in each captured page (see [docs/privacy.md](docs/privacy.md)).
 Optional TypeSafe screening also sends capture material and findings to its
 service.
 
+Supply the final model endpoint URL. Model requests and model lists refuse redirects.
+
 ## Install
 
 ### Deploy on the NAS
