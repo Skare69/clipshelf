@@ -112,6 +112,22 @@ fetches its page. The last row of the table is the largest import that
 admission accepts. The 10000 history URLs that admission also accepts add
 2 s to 3 s (measured separately, see above).
 
+These caps budget for one import: about 16.6 s for media and links, plus
+the separately measured 2 s to 3 s for history. They cannot protect the
+30 s `busy_timeout` when multiple import writers queue. Two imports can
+hold the write lock in succession beyond that timeout.
+
+`worker.main` therefore permits only one import at a time, even with
+`llm_concurrency` set to 3 through 8. The limit covers the complete
+`_run_import` future, not only its row transaction. Later imports stay
+pending until the active import ends. The coordinator OS lock permits
+only one worker coordinator per data directory. At concurrency 2 or more,
+capture jobs can use the other pool slots. At concurrency 1, imports
+still run, and `--once` still drains claimable work.
+
+These timings apply only to the local-disk measurements above. They are
+not a hard deadline for every disk or a guarantee of SQLite lock fairness.
+
 After the fetch, the import engine counts the assets that it actually
 acquired, and refuses the import before any write when they pass the same
 caps. An inline page fetch and a cached page can add assets that the

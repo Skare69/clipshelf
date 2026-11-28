@@ -1142,9 +1142,14 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
             models.ImportRecord.objects.get().manifest["status"], "pending")
 
     def test_capture_runs_while_imports_hold_slots(self):
-        """Two slow imports no longer occupy the whole pool: a queued capture
-        job of another user is processed while the imports still run."""
-        other = models.User.objects.create_user(username="w2", email="w2@example.com")
+        """One import holds a slot while captures finish and the pool refills."""
+        for concurrency in (2, 3, 8):
+            with self.subTest(concurrency=concurrency):
+                self._capture_runs_with_one_import(concurrency)
+
+    def _capture_runs_with_one_import(self, concurrency):
+        other = models.User.objects.create_user(
+            username=f"w2-{concurrency}", email=f"w2-{concurrency}@example.com")
         other_personal = services.personal_collection(other)
         capture = models.Capture.objects.create(
             user=other, client_request_id=str(uuid.uuid4()),
@@ -1162,12 +1167,24 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
             for _ in range(2)]
         gate = threading.Event()
         release = threading.Event()
+        refilled = threading.Event()
+        claim_batch = worker._claim_batch
+        batch_calls = 0
+
+        def track_refill(limit):
+            nonlocal batch_calls
+            jobs = claim_batch(limit)
+            batch_calls += 1
+            if batch_calls >= 2:
+                refilled.set()
+            return jobs
         imports_run = []
 
         def slow_import(record, say=None):
             imports_run.append(record.id)
             gate.set()
-            release.wait(60)
+            if not release.wait(60):
+                raise TimeoutError("test did not release the import")
             # Mirror the real commit checkpoint: the engine's commit is the
             # one "done" writer; a fake engine must stamp it to complete.
             record.update_manifest({"status": models.ImportRecord.Status.DONE,
@@ -1175,7 +1192,8 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
             return {"counts": {}}
 
         with override_settings(DATA_DIR=str(self.tmp)), \
-                mock.patch.object(worker, "_concurrency", lambda: 2), \
+                mock.patch.object(worker, "_concurrency", lambda: concurrency), \
+                mock.patch.object(worker, "_claim_batch", side_effect=track_refill), \
                 mock.patch.object(worker.imports, "run_staged_import",
                                   side_effect=slow_import), \
                 mock.patch("clipshelf.acquisition.acquire", side_effect=fake_acquire), \
@@ -1183,26 +1201,26 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
                            side_effect=lambda source, config, cats, **kw:
                                {**FINDINGS, "source": source.get("url")}):
             thread = self.start_worker()
-            self.assertTrue(gate.wait(60))
-            done = False
-            deadline = time.monotonic() + 60
-            while not done and time.monotonic() < deadline:
+            try:
+                self.assertTrue(gate.wait(60))
+                self.assertTrue(refilled.wait(60), "coordinator must refill during the import")
                 job.refresh_from_db()
-                if job.state == "done":
-                    done = True
-                    break
-                time.sleep(0.05)
-            self.assertTrue(done, "capture must run while the import holds a slot")
-            # The import share is capped: the second import waits until the
-            # first releases its slot instead of squeezing out captures.
-            self.assertEqual(len(imports_run), 1)
-            release.set()
-            thread.join(60)
+                self.assertEqual(job.state, "done",
+                                 "capture must run while the import holds a slot")
+                for record in records:
+                    record.refresh_from_db()
+                self.assertCountEqual(
+                    [record.manifest["status"] for record in records],
+                    ["running", "pending"])
+                self.assertEqual(len(imports_run), 1)
+            finally:
+                release.set()
+                thread.join(60)
             self.assertFalse(thread.is_alive())
         for record in records:
             record.refresh_from_db()
             self.assertEqual(record.manifest["status"], "done")
-        self.assertEqual(len(imports_run), 2)
+        self.assertCountEqual(imports_run, [record.id for record in records])
 
 
 class AddExtractedCommandTests(WorkerMixin, TestCase):

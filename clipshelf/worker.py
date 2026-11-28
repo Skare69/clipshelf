@@ -99,9 +99,9 @@ def main(once=False, stdout=None):
         if job_ids or import_ids:
             say(f"recovered abandoned jobs {job_ids} and imports {import_ids}")
         pool = ThreadPoolExecutor(max_workers=_concurrency(), thread_name_prefix="clipshelf-worker")
-        # Refill keeps a slot busy while a long import runs; --once still
-        # drains every claimable job before breaking. Imports never take
-        # the whole pool: at least one slot stays free for captures.
+        # Refill lets captures run beside an import; --once drains all work.
+        # Serial imports keep consecutive SQLite write holds within the
+        # write-lock budget, even when the pool has more capture slots.
         pending = set()
         import_futures = set()
         source_futures = {}  # future -> source id; one listing per source at once
@@ -109,7 +109,7 @@ def main(once=False, stdout=None):
             while True:
                 free = _concurrency() - len(pending)
                 if free > 0:
-                    slots = min(free, max(1, _concurrency() - 1) - len(import_futures))
+                    slots = min(free, 1 - len(import_futures))
                     claimed = _claim_imports(slots) if slots > 0 else []
                     for record in claimed:
                         future = pool.submit(_run_import, record, say)
