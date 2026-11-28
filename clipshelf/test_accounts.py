@@ -1608,12 +1608,46 @@ class MemberRemovalFlow:
 
 @override_settings(ROOT_URLCONF="clipshelf.urls", TEMPLATES=TEMPLATES)
 class MemberRemovalSecondaryAddressTests(MemberRemovalFlow, TestCase):
-    """Removal must burn invitations to every address of the removed account,
-    not only to the address that is primary at removal time."""
+    """Removal expires links to verified addresses, not unverified secondary claims."""
 
     def test_invitation_to_secondary_address_mails_nothing(self):
         self._invite("member-a@clipshelf.test")
         self.assertEqual(mail.outbox, [])
+
+    def test_removal_preserves_link_for_an_unverified_secondary_claim(self):
+        invitee = make_user("invitee@clipshelf.test")
+        self._invite(invitee.email)
+        link = self._link(invitee.email)
+        self._invite(self.member.email)
+        self.assertEqual(
+            self.member_client.get(self._link(self.member.email)).status_code, 200
+        )
+        self.assertTrue(self._is_member())
+        self._email_action({"action_add": "", "email": invitee.email})
+        self.assertTrue(
+            EmailAddress.objects.filter(
+                user=self.member, email=invitee.email, verified=False, primary=False
+            ).exists()
+        )
+        response = self.owner_client.delete(
+            f"/api/collections/{self.shared.id}/members/{self.member.id}"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self._is_member())
+
+        invitee_client = Client()
+        invitee_client.force_login(invitee)
+        response = invitee_client.get(link)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            Membership.objects.filter(collection=self.shared, user=invitee).exists()
+        )
+        self.assertEqual(
+            CollectionInvitation.objects.get(
+                collection=self.shared, email=invitee.email
+            ).accepted_by_id,
+            invitee.id,
+        )
 
     def test_removal_burns_link_mailed_to_a_former_primary_address(self):
         # Address B is primary: the owner's invitation mails a live link to B.

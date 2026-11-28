@@ -466,16 +466,14 @@ def api_collection_member(request, collection_id, user_id):
         )
         for job in paused:
             job.mark_blocked(error="collection access revoked")
-        # Removing a member burns their outstanding invitation links for this
-        # collection: no outstanding token may re-admit them without the
-        # owner's invite. Every address of the account counts, not only the
-        # current primary: the member can make any held address primary and
-        # redeem a link that was mailed to it earlier.
+        # Removal expires links for primary or verified addresses: the member
+        # can make any verified address primary and redeem an old link.
+        # Unverified secondary claims do not prove mailbox control.
         removed_emails = {
             address.lower()
-            for address in EmailAddress.objects.filter(
-                user_id=membership.user_id
-            ).values_list("email", flat=True)
+            for address in EmailAddress.objects.filter(user_id=membership.user_id)
+            .exclude(verified=False, primary=False)
+            .values_list("email", flat=True)
         }
         removed_emails.update(
             address.lower()
