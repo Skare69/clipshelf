@@ -15,9 +15,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 MODEL_ENV = "CLIPSHELF_WHISPER_MODEL"
+TRANSCRIBE_SLOTS = 1
+_SLOTS = threading.BoundedSemaphore(TRANSCRIBE_SLOTS)
 TRANSCRIBE_TIMEOUT = 1800   # seconds, whole child run
 DECODE_TIMEOUT = 300        # seconds, ffmpeg audio decode
 AUDIO_MAX_SECONDS = 900     # same bound as acquisition.VIDEO_MAX_DURATION
@@ -45,7 +48,7 @@ def transcribe(video_path, timeout=TRANSCRIBE_TIMEOUT):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise TranscriptionError("local transcription unavailable: ffmpeg not installed")
-    with tempfile.TemporaryDirectory(prefix="clipshelf-asr-") as tmp:
+    with _SLOTS, tempfile.TemporaryDirectory(prefix="clipshelf-asr-") as tmp:
         pcm = os.path.join(tmp, "audio.f32")
         _decode(ffmpeg, os.path.abspath(video_path), pcm)
         return _run_child(model, pcm, tmp, timeout)

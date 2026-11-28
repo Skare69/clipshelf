@@ -2297,6 +2297,100 @@ class TranscribeTests(SimpleTestCase):
         self.assertEqual(set(child_kw["env"]), {"PATH", "HOME", "LANG"})
         self.assertFalse(Path(decode_argv[-1]).exists(), "PCM temp dir outlived the run")
 
+    def test_simultaneous_transcribes_share_one_decode_and_child_slot(self):
+        start = threading.Barrier(4)
+        decode_started = threading.Event()
+        child_started = threading.Event()
+        release_decode = threading.Event()
+        release_children = threading.Event()
+        excess_decodes = threading.Event()
+        excess_children = threading.Event()
+        decode_during_child = threading.Event()
+        lock = threading.Lock()
+        active_decodes = active_children = peak_decodes = peak_children = decode_calls = 0
+        results, errors, started = [], [], []
+
+        def find_ffmpeg(command):
+            self.assertEqual(command, "ffmpeg")
+            start.wait(timeout=10)
+            return "/usr/bin/ffmpeg"
+
+        def fake_run(argv, **kwargs):
+            nonlocal active_decodes, active_children, peak_decodes, peak_children, decode_calls
+            if argv[0] == "/usr/bin/ffmpeg":
+                with lock:
+                    decode_calls += 1
+                    active_decodes += 1
+                    peak_decodes = max(peak_decodes, active_decodes)
+                    if active_decodes > transcription.TRANSCRIBE_SLOTS:
+                        excess_decodes.set()
+                    if active_children:
+                        decode_during_child.set()
+                    decode_started.set()
+                try:
+                    self.assertTrue(release_decode.wait(10), "decode release timed out")
+                    Path(argv[-1]).write_bytes(b"\x00" * 64)
+                    return _completed(argv)
+                finally:
+                    with lock:
+                        active_decodes -= 1
+            self.assertEqual(argv[:3], [sys.executable, "-m", "clipshelf.transcription"])
+            with lock:
+                active_children += 1
+                peak_children = max(peak_children, active_children)
+                if active_children > transcription.TRANSCRIBE_SLOTS:
+                    excess_children.set()
+                child_started.set()
+            try:
+                self.assertTrue(release_children.wait(10), "child release timed out")
+                return _completed(argv, stdout=b'{"text": "spoken words"}\n')
+            finally:
+                with lock:
+                    active_children -= 1
+
+        def call_transcribe():
+            try:
+                result = transcription.transcribe(str(self.video))
+                with lock:
+                    results.append(result)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        with mock.patch.dict(os.environ, {transcription.MODEL_ENV: str(self.model)}), \
+                mock.patch("clipshelf.transcription.shutil.which", side_effect=find_ffmpeg), \
+                mock.patch("clipshelf.transcription.subprocess.run", side_effect=fake_run):
+            try:
+                for _ in range(3):
+                    thread = threading.Thread(target=call_transcribe)
+                    thread.start()
+                    started.append(thread)
+                start.wait(timeout=10)
+                self.assertTrue(decode_started.wait(10), "no caller reached decode")
+                excess_decodes.wait(1)
+                release_decode.set()
+                self.assertTrue(child_started.wait(10), "no caller reached the Whisper child")
+                excess_children.wait(1)
+                with lock:
+                    decodes_before_child_release = decode_calls
+            finally:
+                start.abort()
+                release_decode.set()
+                release_children.set()
+                for thread in started:
+                    thread.join(10)
+                self.assertFalse(any(thread.is_alive() for thread in started),
+                                 "transcribe callers did not terminate")
+                if errors:
+                    raise errors[0]
+        self.assertLessEqual(peak_children, transcription.TRANSCRIBE_SLOTS)
+        self.assertLessEqual(peak_decodes, transcription.TRANSCRIBE_SLOTS)
+        self.assertLessEqual(decodes_before_child_release, transcription.TRANSCRIBE_SLOTS,
+                             "another decode started before the blocked child left")
+        self.assertFalse(decode_during_child.is_set(), "decode overlapped a Whisper child")
+        self.assertEqual(decode_calls, 3)
+        self.assertEqual(results, ["spoken words"] * 3)
+
     def test_child_failures_raise_with_stderr_tail(self):
         cases = [
             ("exit 1.*model load failed",
@@ -2307,9 +2401,12 @@ class TranscribeTests(SimpleTestCase):
             ("could not start", _raising(OSError("exec failed"))),
         ]
         for pattern, child in cases:
-            with self.subTest(pattern=pattern), \
-                    self.assertRaisesRegex(transcription.TranscriptionError, pattern):
-                self.run_transcribe(child)
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(transcription.TranscriptionError, pattern):
+                    self.run_transcribe(child)
+                result, _ = self.run_transcribe(
+                    lambda argv: _completed(argv, stdout=b'{"text": "spoken words"}\n'))
+                self.assertEqual(result, "spoken words", "child failure retained the slot")
 
     def test_video_without_audio_is_reported(self):
         child = _raising(AssertionError("child ran after a failed decode"))
@@ -2319,8 +2416,18 @@ class TranscribeTests(SimpleTestCase):
         for decode in (no_stream, empty):
             with self.assertRaisesRegex(transcription.TranscriptionError, "^no audio track$"):
                 self.run_transcribe(child, decode=decode)
-        with self.assertRaisesRegex(transcription.TranscriptionError, "audio decode failed"):
-            self.run_transcribe(child, decode=lambda argv: _completed(argv, 1, stderr=b"bad"))
+        cases = [
+            ("audio decode failed", lambda argv: _completed(argv, 1, stderr=b"bad")),
+            ("audio decode timed out", _raising(subprocess.TimeoutExpired("ffmpeg", 1))),
+            ("audio decode could not start", _raising(OSError("exec failed"))),
+        ]
+        for pattern, decode in cases:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(transcription.TranscriptionError, pattern):
+                    self.run_transcribe(child, decode=decode)
+                result, _ = self.run_transcribe(
+                    lambda argv: _completed(argv, stdout=b'{"text": "spoken words"}\n'))
+                self.assertEqual(result, "spoken words", "decode failure retained the slot")
 
     def test_child_output_property(self):
         """Any child stdout yields a normalised, capped str or a

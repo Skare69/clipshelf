@@ -153,6 +153,17 @@ A failed or timed-out attempt adds a warning, and interpretation continues.
 An attempt that finds no speech also adds a warning.
 Each Whisper child loads the model and decoded audio into RAM and uses at most four CPU threads.
 
+### Local transcription slot
+
+Local transcription has one fixed slot per process (`TRANSCRIBE_SLOTS = 1`).
+The slot covers both ffmpeg audio decode and the Whisper child process.
+It stays held through result parsing and temporary file cleanup.
+Success or failure releases the slot.
+
+The LLM **Concurrent requests** setting does not change this bound.
+Other transcription calls wait for the slot and still occupy worker threads.
+The cap does not reserve worker threads for other jobs.
+
 ## LLM spend ceilings
 
 Interpretation bills the operator's LLM key, so the endpoints that create
