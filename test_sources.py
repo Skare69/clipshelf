@@ -2042,6 +2042,377 @@ def test_request_deadline_bounded_read():
     print("request deadline ok")
 
 
+def _expect_llm_deadline(call):
+    try:
+        call()
+    except interp._TransportError as exc:
+        assert exc.kind == "unreachable", exc.kind
+        assert exc.code is None, exc.code
+        assert exc.detail == "deadline exceeded", exc.detail
+        assert str(exc) == "endpoint unreachable: deadline exceeded", str(exc)
+    else:
+        raise AssertionError("request exceeded its deadline without a timeout")
+
+
+def test_request_deadline_delayed_accept_post():
+    """A late TCP connect cannot give a blocked POST a second timeout."""
+    started, stop, accepted_target = (threading.Event() for _ in range(3))
+    fillers, accepted, failures = [], [], []
+    thread = None
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(3)
+        address = listener.getsockname()
+        try:
+            # Linux permits backlog + 1 completed connections. Confirm that
+            # the queue is full instead of assuming its exact capacity.
+            for _ in range(8):
+                client = socket.socket()
+                client.settimeout(0.1)
+                try:
+                    client.connect(address)
+                except TimeoutError:
+                    client.close()
+                    break
+                except OSError:
+                    client.close()
+                    raise
+                fillers.append(client)
+            else:
+                raise AssertionError("loopback accept queue did not fill")
+            assert fillers, "no clients filled the accept queue"
+            filler_addresses = {client.getsockname() for client in fillers}
+
+            def accept_late():
+                try:
+                    assert started.wait(2), "target request did not start"
+                    if stop.wait(0.6):
+                        return
+                    for _ in range(len(fillers) + 1):
+                        conn, peer = listener.accept()
+                        accepted.append(conn)
+                        if peer not in filler_addresses:
+                            accepted_target.set()
+                    # Keep the target open without reading any request bytes.
+                    assert stop.wait(5), "target request did not stop"
+                except (OSError, AssertionError) as exc:
+                    if not stop.is_set():
+                        failures.append(exc)
+                finally:
+                    for conn in accepted:
+                        conn.close()
+
+            real_open = interp._urlopen
+
+            def begin_request(req, timeout, deadline):
+                started.set()  # JSON encoding precedes the transport deadline.
+                return real_open(req, timeout=timeout, deadline=deadline)
+
+            thread = threading.Thread(target=accept_late, daemon=True)
+            thread.start()
+            payload = {"text": "x" * (40 << 20)}
+            with mock.patch.object(interp, "_urlopen", side_effect=begin_request), \
+                    mock.patch.object(interp.urllib.request, "getproxies",
+                                      return_value={}):
+                start = time.monotonic()
+                try:
+                    _expect_llm_deadline(lambda: interp._request(
+                        "POST", f"http://127.0.0.1:{address[1]}/completions",
+                        None, payload, timeout=2))
+                finally:
+                    elapsed = time.monotonic() - start
+                    print(f"delayed-accept non-reading POST: {elapsed:.3f}s")
+                assert 1.8 <= elapsed < 2.5, elapsed
+                assert accepted_target.is_set(), "target never reached send"
+        finally:
+            stop.set()
+            listener.close()
+            for client in fillers:
+                client.close()
+            if thread is not None:
+                thread.join(4)
+                assert not thread.is_alive(), "accept thread did not stop"
+            assert not failures, failures
+
+
+def test_request_deadline_blocked_dns():
+    """The caller times out before DNS returns, with no later socket."""
+    entered, release, done = (threading.Event() for _ in range(3))
+    resolver_threads, outcomes = [], []
+
+    def resolve(host, port, *args, **kwargs):
+        resolver_threads.append(threading.current_thread())
+        entered.set()
+        assert release.wait(2), "test did not release DNS"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("192.168.1.22", port))]
+
+    def request():
+        try:
+            _expect_llm_deadline(lambda: interp._request(
+                "POST", "http://model.lan/completions", None, {}, timeout=0.1))
+            outcomes.append("deadline")
+        except Exception as exc:
+            outcomes.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=request, daemon=True)
+    with mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
+            mock.patch.object(socket, "socket",
+                              side_effect=AssertionError("late DNS connected")) as dial, \
+            mock.patch.object(interp.urllib.request, "getproxies", return_value={}):
+        start = time.monotonic()
+        thread.start()
+        try:
+            assert entered.wait(0.5), "resolver did not start"
+            assert done.wait(0.5), "caller remained blocked on DNS"
+            elapsed = time.monotonic() - start
+            assert elapsed < 0.6, elapsed
+            assert not release.is_set(), "DNS finished before the caller"
+            assert outcomes == ["deadline"], outcomes
+            assert dial.call_count == 0, dial.call_args_list
+        finally:
+            release.set()
+            thread.join(3)
+            for resolver in resolver_threads:
+                if resolver is not thread:
+                    resolver.join(3)
+            assert not thread.is_alive(), "request thread did not stop"
+            assert all(not resolver.is_alive() for resolver in resolver_threads)
+        assert dial.call_count == 0, dial.call_args_list
+    print("request blocked DNS deadline ok")
+
+
+class _LLMDeadlineClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def consume(self, duration, timeout):
+        assert timeout is not None and timeout > 0, timeout
+        self.now += min(duration, timeout)
+        if duration > timeout:
+            raise TimeoutError("simulated socket timeout")
+
+
+class _LLMDeadlineFile(io.BufferedReader):
+    def __init__(self, sock, response, delay):
+        super().__init__(io.BytesIO(response))
+        self.sock, self.delay = sock, delay
+
+    def _wait(self):
+        delay, self.delay = self.delay, 0
+        self.sock.clock.consume(delay, self.sock.timeout)
+
+    def readline(self, *args):
+        self._wait()
+        return super().readline(*args)
+
+    def readinto1(self, buffer):
+        self._wait()
+        return super().readinto1(buffer)
+
+
+class _LLMDeadlineSocket:
+    """Socket schedule that honors each timeout, without real sleeps."""
+    def __init__(self, clock, connect=0, refused=False, send=0,
+                 response=b'HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{"ok": 1}',
+                 read=0):
+        self.clock, self.connect_delay, self.refused = clock, connect, refused
+        self.send_delay, self.response, self.read_delay = send, response, read
+        self.timeout, self.closed = None, False
+        self.connect_calls, self.send_calls, self.sent, self.files = [], [], [], []
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def gettimeout(self):
+        return self.timeout
+
+    def setsockopt(self, *args):
+        pass
+
+    def connect(self, address):
+        self.connect_calls.append((address, self.timeout))
+        self.clock.consume(self.connect_delay, self.timeout)
+        if self.refused:
+            raise ConnectionRefusedError("simulated refusal")
+
+    def sendall(self, data):
+        self.send_calls.append(self.timeout)
+        self.clock.consume(self.send_delay, self.timeout)
+        self.sent.append(data)
+
+    def makefile(self, *args, **kwargs):
+        stream = _LLMDeadlineFile(self, self.response, self.read_delay)
+        self.files.append(stream)
+        return stream
+
+    def close(self):
+        self.closed = True
+
+
+def test_request_deadline_address_budget():
+    clock = _LLMDeadlineClock()
+    sockets = [_LLMDeadlineSocket(clock, connect=0.75, refused=True),
+               _LLMDeadlineSocket(clock, connect=0.75, refused=True),
+               _LLMDeadlineSocket(clock, connect=10)]
+    addresses = ["192.168.1.20", "192.168.1.21", "192.168.1.22"]
+
+    def resolve(host, port, *args, **kwargs):
+        clock.now += 0.25
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+                for ip in addresses]
+
+    with mock.patch.object(time, "monotonic", side_effect=clock), \
+            mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
+            mock.patch.object(socket, "socket", side_effect=sockets), \
+            mock.patch.object(interp.urllib.request, "getproxies", return_value={}):
+        _expect_llm_deadline(lambda: interp._request(
+            "GET", "http://model.lan/models", None, None, timeout=2))
+    assert [sock.connect_calls for sock in sockets] == [
+        [((addresses[0], 80), 1.75)], [((addresses[1], 80), 1.0)],
+        [((addresses[2], 80), 0.25)]]
+    assert clock.now == 2, clock.now
+    assert all(sock.closed and not sock.send_calls for sock in sockets)
+    print("request address deadline ok")
+
+
+def test_request_deadline_tls_budget():
+    for proxy in (False, True):
+        clock = _LLMDeadlineClock()
+        response = b"HTTP/1.1 200 Connection established\r\n\r\n"
+        sock = _LLMDeadlineSocket(clock, connect=0.75, response=response,
+                                  read=0.5 if proxy else 0)
+        handshakes, queries = [], []
+
+        def resolve(host, port, *args, **kwargs):
+            queries.append(host)
+            clock.now += 0.25
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("192.168.1.22", port))]
+
+        def handshake(raw, server_hostname=None, **kwargs):
+            handshakes.append((server_hostname, raw.gettimeout()))
+            clock.consume(10, raw.gettimeout())
+
+        context = mock.Mock(wrap_socket=mock.Mock(side_effect=handshake))
+        proxies = {"https": "http://proxy.lan:8080"} if proxy else {}
+        with mock.patch.object(time, "monotonic", side_effect=clock), \
+                mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
+                mock.patch.object(socket, "socket", return_value=sock), \
+                mock.patch("ssl._create_default_https_context", return_value=context), \
+                mock.patch.object(interp.urllib.request, "getproxies", return_value=proxies), \
+                mock.patch.object(interp.urllib.request, "proxy_bypass", return_value=False):
+            _expect_llm_deadline(lambda: interp._request(
+                "POST", "https://model.lan/completions", None, {}, timeout=2))
+        assert queries == ["proxy.lan" if proxy else "model.lan"], queries
+        assert handshakes == [("model.lan", 0.5 if proxy else 1.0)], handshakes
+        assert clock.now == 2, clock.now
+        assert sock.closed, "TLS failure leaked its socket"
+        assert all(stream.closed for stream in sock.files), "CONNECT stream leaked"
+        if proxy:
+            assert b"".join(sock.sent).startswith(b"CONNECT model.lan:443 HTTP/"), sock.sent
+        else:
+            assert not sock.sent, sock.sent
+    print("request TLS deadline ok")
+
+
+def test_request_deadline_send_after_tls():
+    clock = _LLMDeadlineClock()
+    sock = _LLMDeadlineSocket(clock, connect=0.75, send=10)
+    handshakes = []
+
+    def resolve(host, port, *args, **kwargs):
+        clock.now += 0.25
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("192.168.1.22", port))]
+
+    def handshake(raw, server_hostname=None, **kwargs):
+        handshakes.append((server_hostname, raw.gettimeout()))
+        clock.consume(0.5, raw.gettimeout())
+        return raw
+
+    context = mock.Mock(wrap_socket=mock.Mock(side_effect=handshake))
+    with mock.patch.object(time, "monotonic", side_effect=clock), \
+            mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
+            mock.patch.object(socket, "socket", return_value=sock), \
+            mock.patch("ssl._create_default_https_context", return_value=context), \
+            mock.patch.object(interp.urllib.request, "getproxies", return_value={}):
+        _expect_llm_deadline(lambda: interp._request(
+            "POST", "https://model.lan/completions", None, {}, timeout=2))
+    assert handshakes == [("model.lan", 1.0)], handshakes
+    assert sock.send_calls == [0.5], sock.send_calls
+    assert clock.now == 2, clock.now
+    assert sock.closed and not sock.sent, "send failure leaked its socket"
+    print("request post-TLS send deadline ok")
+
+
+def test_request_deadline_redirect_budget():
+    clock = _LLMDeadlineClock()
+    sockets = [
+        _LLMDeadlineSocket(clock, connect=0.75, response=(
+            b"HTTP/1.1 302 Found\r\nLocation: http://second.lan/final\r\n"
+            b"Content-Length: 0\r\n\r\n")),
+        _LLMDeadlineSocket(clock, connect=10)]
+    queries = []
+
+    def resolve(host, port, *args, **kwargs):
+        queries.append(host)
+        clock.now += 0.25
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("192.168.1.22", port))]
+
+    with mock.patch.object(time, "monotonic", side_effect=clock), \
+            mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
+            mock.patch.object(socket, "socket", side_effect=sockets), \
+            mock.patch.object(interp.urllib.request, "getproxies", return_value={}):
+        _expect_llm_deadline(lambda: interp._request(
+            "GET", "http://first.lan/start", None, None, timeout=2))
+    assert queries == ["first.lan", "second.lan"], queries
+    assert sockets[1].connect_calls == [(("192.168.1.22", 80), 0.75)]
+    assert clock.now == 2, clock.now
+    assert all(sock.closed for sock in sockets), "redirect socket leaked"
+    assert all(stream.closed for sock in sockets for stream in sock.files)
+    assert b"".join(sockets[0].sent).startswith(b"GET /start HTTP/")
+    assert not sockets[1].send_calls, sockets[1].send_calls
+    print("request redirect deadline ok")
+
+
+def test_request_deadline_local_http_success():
+    for host, ip in (("localhost", "127.0.0.1"), ("model.lan", "192.168.1.22")):
+        clock = _LLMDeadlineClock()
+        sock = _LLMDeadlineSocket(clock, connect=0.25)
+        queries = []
+
+        def resolve(name, port, *args, **kwargs):
+            queries.append((name, port))
+            clock.now += 0.25
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+        with mock.patch.object(time, "monotonic", side_effect=clock), \
+                mock.patch.object(socket, "getaddrinfo", side_effect=resolve), \
+                mock.patch.object(socket, "socket", return_value=sock), \
+                mock.patch.object(interp.urllib.request, "getproxies", return_value={}):
+            result = interp._request("POST", f"http://{host}:8080/completions",
+                                     None, {"prompt": "local test"}, timeout=2)
+        assert result == {"ok": 1}, result
+        assert queries == [(host, 8080)], queries
+        assert sock.connect_calls == [((ip, 8080), 1.75)], sock.connect_calls
+        head, body = b"".join(sock.sent).split(b"\r\n\r\n", 1)
+        assert head.startswith(b"POST /completions HTTP/")
+        assert b"Content-Type: application/json" in head, head
+        assert b"Authorization:" not in head, head
+        assert json.loads(body) == {"prompt": "local test"}, body
+        assert sock.closed and all(stream.closed for stream in sock.files)
+    print("request local HTTP success ok")
+
+
 def test_redirect_refuses_non_http_targets():
     """_urlopen(): a redirect to a non-http(s) scheme is refused before the
     follow. urllib's default opener set follows ftp:// redirects, and their
@@ -3838,6 +4209,13 @@ def test():
     test_post_transport_and_http_errors()
     test_response_read_bound()
     test_request_deadline_bounded_read()
+    test_request_deadline_delayed_accept_post()
+    test_request_deadline_blocked_dns()
+    test_request_deadline_address_budget()
+    test_request_deadline_tls_budget()
+    test_request_deadline_send_after_tls()
+    test_request_deadline_redirect_budget()
+    test_request_deadline_local_http_success()
     test_redirect_refuses_non_http_targets()
     test_bounded_read_stops_after_compressed_member()
     test_gzip_trailer_never_read_past_cap()
