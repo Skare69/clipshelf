@@ -243,12 +243,18 @@ function closeDialog(d) {
 // Sheets close from their close button, Escape, or a click on the backdrop.
 for (const b of document.querySelectorAll("dialog [data-close]")) {
   const d = b.closest("dialog");
+  const outside = e => {
+    const r = d.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let downOut = false;
+  // A text selection can end on the backdrop without a backdrop press.
+  d.addEventListener("pointerdown", e => { downOut = e.target === d && outside(e); });
   b.addEventListener("click", () => closeDialog(d));
   d.addEventListener("cancel", e => { e.preventDefault(); closeDialog(d); });
   d.addEventListener("click", e => {
-    if (e.target !== d) return;
-    const r = d.getBoundingClientRect();
-    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeDialog(d);
+    if (!downOut || e.target !== d) return;
+    if (outside(e)) closeDialog(d);
   });
 }
 const rail = $(".rail");
