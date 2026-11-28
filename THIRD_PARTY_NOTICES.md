@@ -172,8 +172,8 @@ Apache-2.0.
 | org.jspecify:jspecify | 1.0.0 | Apache-2.0 | The JSpecify authors |
 
 `kotlinx-coroutines-bom` and `kotlin-bom` are Gradle platforms (metadata
-only) and are not packaged. The Gradle wrapper, Gradle 9.9.2, and AGP 9.5.2 are Apache-2.0 build
-tooling; they are not shipped in the APK.
+only) and do not ship in the APK. The Gradle wrapper, Gradle 9.9.3, and AGP 9.5.2
+are Apache-2.0 build tools. The APK does not include them.
 
 ## Bundled fonts
 
