@@ -194,7 +194,7 @@ dependencies {
     implementation "com.google.android.material:material:1.14.0"
     implementation "androidx.appcompat:appcompat:1.8.0"
     testImplementation "junit:junit:4.13.2"
-    testImplementation "org.robolectric:robolectric:4.18"
+    testImplementation "org.robolectric:robolectric:4.18.1"
     // MainActivity's signed-in branch enqueues WorkManager work; the test
     // initializer absorbs it. Test classpath only — never in the APK.
     testImplementation "androidx.work:work-testing:2.12.0"

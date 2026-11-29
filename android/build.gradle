@@ -1,4 +1,4 @@
 // AGP 9.5.2 requires Gradle >= 9.6. The wrapper pins Gradle 9.9.3.
 plugins {
-    id "com.android.application" version "9.5.2" apply false
+    id "com.android.application" version "9.5.3" apply false
 }
