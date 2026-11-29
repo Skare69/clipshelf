@@ -56,7 +56,7 @@ are the source of record; every wheel ships its license text inside
 | django-allauth | 65.22.1 | MIT | |
 | waitress | 3.0.2 | ZPL-2.1 | |
 | pillow | 13.0.0 | MIT-CMU | |
-| gallery-dl | 1.32.20 | **GPL-2.0-only** | subprocess only; obligations below |
+| gallery-dl | 1.32.21 | **GPL-2.0-only** | subprocess only; obligations below |
 | yt-dlp | 2026.10.26 | Unlicense | `[curl-cffi]` extra only; subprocess only |
 | argon2-cffi | 25.1.0 | MIT | |
 | typesafe-sdk | 0.7.5 | MIT | |
@@ -67,7 +67,7 @@ are the source of record; every wheel ships its license text inside
 | charset-normalizer | 3.5.2 | MIT | |
 | idna | 3.20 | BSD-3-Clause | |
 | urllib3 | 2.8.0 | MIT | |
-| certifi | 2026.10.23 | MPL-2.0 | |
+| certifi | 2026.11.20 | MPL-2.0 | |
 | curl-cffi | 0.17.0 | MIT | |
 | cffi | 2.1.1 | MIT-0 | |
 | pycparser | 3.12 | BSD-3-Clause | |
