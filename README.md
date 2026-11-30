@@ -54,6 +54,11 @@ The container migrates itself on start. Open the web UI and complete the setup w
 
 To run it locally for development, see [docs/development.md](docs/development.md#run-it-locally).
 
+Android unit tests keep the pinned Robolectric jars in
+`GRADLE_USER_HOME/caches/clipshelf/robolectric-all/` (the default Gradle home is
+`~/.gradle`). The cache path includes both artifact versions. The first seed
+needs dependency access. A complete cache needs no Maven fetch for later seeds.
+
 ## Quick start
 
 1. Open the URL and complete the setup wizard. The wizard creates the first administrator.

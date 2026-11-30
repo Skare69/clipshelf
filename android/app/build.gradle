@@ -1,3 +1,6 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
 plugins {
     id "com.android.application"
 }
@@ -58,6 +61,10 @@ def copyThirdPartyNotices = tasks.register("copyThirdPartyNotices", CopyThirdPar
     outputDir = layout.buildDirectory.dir("generated/thirdPartyNotices")
 }
 
+def robolectricAllIds = ["14-robolectric-10818077-i7", "15-robolectric-12650502-i7"]
+def robolectricDir = new File(gradle.gradleUserHomeDir,
+        "caches/clipshelf/robolectric-all/${robolectricAllIds.join('_')}")
+
 android {
     namespace "dev.clipshelf.app"
     compileSdk 35
@@ -112,7 +119,7 @@ android {
             // Maven-layout dir, so tests never touch the network.
             it.dependsOn seedRobolectricRepo
             it.systemProperty "robolectric.dependency.dir",
-                    layout.buildDirectory.dir("robolectric-all").get().asFile.absolutePath
+                    robolectricDir.absolutePath
             it.testLogging {
                 exceptionFormat "full"
             }
@@ -142,7 +149,6 @@ androidComponents {
 // One configuration per version: Gradle version-conflict resolution would
 // otherwise collapse the two android-all modules to the highest version and
 // silently drop the other SDK's jar.
-def robolectricAllIds = ["14-robolectric-10818077-i7", "15-robolectric-12650502-i7"]
 configurations {
     robolectricAllIds.each { id -> create("robolectricSeed$id") }
 }
@@ -152,13 +158,27 @@ dependencies {
     }
 }
 
-def robolectricDir = layout.buildDirectory.dir("robolectric-all")
-
-tasks.register("seedRobolectricRepo", Copy) {
-    robolectricAllIds.each { id -> from(configurations.getByName("robolectricSeed$id")) }
-    into robolectricDir
+tasks.register("seedRobolectricRepo") {
     doLast {
-        def dir = robolectricDir.get().asFile
+        def dir = robolectricDir
+        Files.createDirectories(dir.toPath())
+        robolectricAllIds.each { id ->
+            def target = new File(dir, "android-all-instrumented-${id}.jar")
+            if (!target.isFile()) {
+                def source = configurations.getByName("robolectricSeed$id").files.find {
+                    it.name == target.name
+                }
+                if (source != null) {
+                    def temporary = Files.createTempFile(dir.toPath(), "${target.name}.", ".tmp")
+                    try {
+                        Files.copy(source.toPath(), temporary, StandardCopyOption.REPLACE_EXISTING)
+                        Files.move(temporary, target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    } finally {
+                        Files.deleteIfExists(temporary)
+                    }
+                }
+            }
+        }
         def missing = robolectricAllIds.findAll {
             !new File(dir, "android-all-instrumented-${it}.jar").isFile()
         }
