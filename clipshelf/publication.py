@@ -16,6 +16,7 @@ hash-only tombstones, and legacy lowercase link keys are reused in place;
 new prompts always get SHA-256, new link entries the case-preserving key.
 """
 import hashlib
+from itertools import batched
 from urllib.parse import urlsplit, urlunsplit
 
 from clipshelf import lib
@@ -99,21 +100,38 @@ def prompt_digest(text):
     return hashlib.sha256(" ".join(str(text).split()).encode("utf-8")).hexdigest()
 
 
+def tombstoned_many(collection_id, user_id, key_groups):
+    """Return each group's scoped tombstone decision in input order."""
+    groups = [{k for key in keys if key for k in link_keys(key)}
+              for keys in key_groups]
+    all_keys = set().union(*groups)
+    if not all_keys:
+        return [False] * len(groups)
+    history = History.objects.filter(
+        collection_id=collection_id, user_id=user_id)
+    alias_rows = history.filter(kind=History.Kind.ALIAS)
+    # Each stage uses its own snapshot; aliases never recurse or mix groups.
+    for lookup, result in (("url", "target_url"), ("target_url", "url")):
+        aliases = {}
+        for batch in batched(all_keys, 500):
+            for key, alias in alias_rows.filter(
+                    **{f"{lookup}__in": batch}).values_list(lookup, result):
+                aliases.setdefault(key, set()).add(alias)
+        for keys in groups:
+            expanded = {alias for key in keys for alias in aliases.get(key, ())}
+            keys.update(expanded)
+        all_keys = set().union(*groups)
+    removed = set()
+    for batch in batched(all_keys, 500):
+        removed.update(history.filter(
+            kind=History.Kind.REMOVED, url__in=batch
+        ).values_list("url", flat=True))
+    return [not keys.isdisjoint(removed) for keys in groups]
+
+
 def tombstoned(collection_id, user_id, *keys):
     """True when this user removed any identity or alias in this collection."""
-    keys = {k for key in keys if key for k in link_keys(key)}
-    if not keys:
-        return False
-    alias_rows = History.objects.filter(
-        collection_id=collection_id, user_id=user_id, kind=History.Kind.ALIAS)
-    keys.update(set(alias_rows.filter(
-        url__in=keys).values_list("target_url", flat=True)))
-    keys.update(set(alias_rows.filter(
-        target_url__in=keys).values_list("url", flat=True)))
-    return History.objects.filter(
-        collection_id=collection_id, user_id=user_id,
-        kind=History.Kind.REMOVED, url__in=keys
-    ).exists()
+    return tombstoned_many(collection_id, user_id, [keys])[0]
 
 
 def record_removal(*, collection, user_ids, key):

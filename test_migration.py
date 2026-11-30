@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import sqlite3
 import stat
@@ -329,6 +330,82 @@ class ImportTests(MigrationMixin, TestCase):
         self.assertEqual(models.ImportRecord.objects.filter(user=self.user).count(), 1)
         self.assertEqual(models.Entry.objects.count(), entries_before)
 
+    def test_changed_digest_keeps_first_legacy_contributions(self):
+        plain = {"url": "https://example.com/plain", "title": "Original",
+                 "desc": "original description", "interpreted": "2024-02-01"}
+        media = {**_interpreted_item("https://example.com/media"),
+                 "desc": "original media description"}
+        prompt = {"text": "Preserve this prompt.", "title": "Original prompt"}
+        first = self.direct_import(
+            items=[plain, media], prompts=[prompt], seen={}, removed={})
+        legacy = models.Contribution.objects.filter(
+            user=self.user, origin="legacy-import").order_by("entry__key")
+        fields = ("id", "entry_id", "capture_id", "job_id", "data", "created_at")
+        originals = list(legacy.values(*fields))
+        self.assertEqual(len(originals), 3)
+        media_entry = models.Entry.objects.get(collection=self.personal, key=media["url"])
+        original_capture = models.Contribution.objects.get(
+            entry=media_entry, user=self.user, origin="capture")
+        self.assertEqual(original_capture.data["findings"]["summary"], media["desc"])
+        self.assertTrue(models.Asset.objects.filter(job=original_capture.job).exists())
+
+        changed_media = {**media, "desc": "new media description"}
+        second = self.direct_import(
+            items=[{**plain, "title": "Changed", "desc": "new description"}, changed_media],
+            prompts=[{**prompt, "title": "Changed prompt"}], seen={}, removed={})
+
+        self.assertTrue(second["created"])
+        self.assertNotEqual(first["digest"], second["digest"])
+        self.assertEqual(list(legacy.values(*fields)), originals)
+        self.assertEqual(models.ImportRecord.objects.filter(user=self.user).count(), 2)
+        current_capture = models.Contribution.objects.get(
+            entry=media_entry, user=self.user, origin="capture")
+        self.assertEqual(current_capture.pk, original_capture.pk)
+        self.assertNotEqual(current_capture.job_id, original_capture.job_id)
+        self.assertEqual(current_capture.data["findings"]["summary"], changed_media["desc"])
+        self.assertTrue(models.Asset.objects.filter(job=current_capture.job).exists())
+
+    def test_final_checkpoint_failure_rolls_back_all_import_rows(self):
+        record = models.ImportRecord.objects.create(
+            user=self.user, input_digest=uuid.uuid4().hex,
+            manifest={"status": models.ImportRecord.Status.PENDING})
+        real_update = models.ImportRecord.update_manifest
+
+        def fail_final_checkpoint(current, updates):
+            if updates.get("status") == models.ImportRecord.Status.DONE:
+                self.assertEqual(models.Capture.objects.count(), 1)
+                self.assertEqual(models.Entry.objects.count(), 2)
+                self.assertEqual(models.Job.objects.count(), 1)
+                self.assertEqual(models.Asset.objects.count(), 1)
+                self.assertEqual(models.Contribution.objects.filter(
+                    origin="legacy-import").count(), 2)
+                self.assertEqual(models.Contribution.objects.filter(
+                    origin="capture").count(), 1)
+                self.assertTrue(models.History.objects.filter(
+                    kind=models.History.Kind.ALIAS).exists())
+                self.assertTrue(models.History.objects.filter(
+                    kind=models.History.Kind.REMOVED).exists())
+                raise RuntimeError("final checkpoint failed")
+            return real_update(current, updates)
+
+        with mock.patch.object(models.ImportRecord, "update_manifest",
+                               autospec=True, side_effect=fail_final_checkpoint), \
+                self.assertRaisesMessage(RuntimeError, "final checkpoint failed"):
+            self.direct_import(
+                items=[_interpreted_item("https://example.com/rollback")],
+                prompts=[{"text": "Rollback this prompt."}], record=record,
+                seen={"https://seen.example/rollback/?utm_source=old": "2024-01-01"},
+                removed={"https://removed.example/rollback": "2024-01-01"})
+
+        for model in (models.Capture, models.Entry, models.Job, models.Asset,
+                      models.Contribution, models.History):
+            with self.subTest(model=model.__name__):
+                self.assertFalse(model.objects.exists())
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], models.ImportRecord.Status.PENDING)
+        self.assertNotIn("result", record.manifest)
+        self.assertEqual(models.ImportRecord.objects.count(), 1)
+
     def test_tombstones_not_imported(self):
         self.run_import_command()
         self.assertFalse(models.Entry.objects.filter(
@@ -448,6 +525,131 @@ class ImportTests(MigrationMixin, TestCase):
             kind=models.History.Kind.REMOVED, url=target2)
         self.assertTrue(publication.tombstoned(
             self.personal.id, self.user.id, alias2))
+
+    def test_batched_tombstones_keep_exact_two_stage_alias_groups(self):
+        def url(name):
+            return f"https://aliases.example/{name}"
+
+        edges = (("a", "b"), ("c", "d"), ("e", "f"), ("g", "f"),
+                 ("h", "i"), ("i", "j"), ("k", "l"), ("m", "k"))
+        rows = [models.History(
+            collection=self.personal, user=self.user, kind=models.History.Kind.ALIAS,
+            url=url(source), target_url=url(target)) for source, target in edges]
+        rows.extend(models.History(
+            collection=self.personal, user=self.user, kind=models.History.Kind.REMOVED,
+            url=url(name)) for name in ("b", "c", "g", "j", "m"))
+        models.History.objects.bulk_create(rows)
+        groups = [[], [url("a")], [url("d")], [url("e")],
+                  [url("h")], [url("i")], [url("l")], [url("k")],
+                  [url("h"), url("i")], ["", None], [url("untouched")]]
+        self.assertEqual(
+            publication.tombstoned_many(self.personal.id, self.user.id, groups),
+            [False, True, True, True, False, True, False, True, True, False, False])
+        self.assertEqual(
+            publication.tombstoned_many(self.personal.id, self.user.id, []), [])
+
+    def test_batched_tombstones_preserve_legacy_github_identities_and_scope(self):
+        other = models.User.objects.create_user(
+            username="batch-other", email="batch-other@example.com")
+        elsewhere = services.personal_collection(other)
+        urls = [
+            "https://GITHUB.COM/Owner/Repo/blob/Release/ReadMe.MD?ref=Release&utm_source=old#Install",
+            "https://GIST.GITHUB.COM/Owner/0123456789abcdef/raw/Release/ReadMe.MD",
+        ]
+        rows = []
+        for raw in urls:
+            legacy = publication.legacy_link_key(raw)
+            rows.append(models.History(
+                collection=self.personal, user=self.user,
+                kind=models.History.Kind.REMOVED, url=legacy))
+        alias_url = "https://github.com/owner/repo/blob/Branch/Other.MD"
+        rows.extend([
+            models.History(
+                collection=self.personal, user=self.user, kind=models.History.Kind.ALIAS,
+                url=publication.legacy_link_key(alias_url),
+                target_url="https://removed.example/legacy-target"),
+            models.History(
+                collection=self.personal, user=self.user, kind=models.History.Kind.REMOVED,
+                url="https://removed.example/legacy-target"),
+            models.History(
+                collection=self.personal, user=other, kind=models.History.Kind.REMOVED,
+                url="https://scope.example/other-user"),
+            models.History(
+                collection=elsewhere, user=self.user, kind=models.History.Kind.REMOVED,
+                url="https://scope.example/other-collection"),
+            models.History(
+                collection=self.personal, user=other, kind=models.History.Kind.ALIAS,
+                url="https://scope.example/other-user-alias",
+                target_url="https://removed.example/legacy-target"),
+            models.History(
+                collection=elsewhere, user=self.user, kind=models.History.Kind.ALIAS,
+                url="https://scope.example/other-collection-alias",
+                target_url="https://removed.example/legacy-target"),
+        ])
+        models.History.objects.bulk_create(rows)
+        groups = [[url] for url in urls + [
+            alias_url, "https://scope.example/other-user",
+            "https://scope.example/other-collection",
+            "https://scope.example/other-user-alias",
+            "https://scope.example/other-collection-alias"]]
+        self.assertEqual(
+            publication.tombstoned_many(self.personal.id, self.user.id, groups),
+            [True, True, True, False, False, False, False])
+        self.assertEqual(
+            publication.tombstoned_many(elsewhere.id, other.id, groups),
+            [False] * len(groups))
+
+    def test_batched_tombstones_match_seeded_two_stage_reference(self):
+        seed = 188
+        rng = random.Random(seed)
+        urls = [f"https://property.example/{i}" for i in range(40)]
+        edges = [(source, rng.choice(urls)) for source in urls[:30]]
+        removed = set(rng.sample(urls, 12))
+        rows = [models.History(
+            collection=self.personal, user=self.user, kind=models.History.Kind.ALIAS,
+            url=source, target_url=target) for source, target in edges]
+        rows.extend(models.History(
+            collection=self.personal, user=self.user, kind=models.History.Kind.REMOVED,
+            url=url) for url in removed)
+        models.History.objects.bulk_create(rows)
+        groups = [rng.sample(urls, rng.randrange(4)) for _ in range(150)]
+        expected = []
+        for group in groups:
+            initial = set(group)
+            forward = initial | {target for source, target in edges if source in initial}
+            reverse = forward | {source for source, target in edges if target in forward}
+            expected.append(bool(reverse & removed))
+        self.assertEqual(
+            publication.tombstoned_many(self.personal.id, self.user.id, groups),
+            expected, f"seed={seed}")
+
+    def test_batched_tombstones_preserve_results_across_large_groups(self):
+        rows = []
+        groups = [[]]
+        expected = [False]
+        for i in range(503):
+            key = f"https://chunks.example/key/{i}"
+            target = f"https://chunks.example/target/{i}"
+            reverse = f"https://chunks.example/reverse/{i}"
+            rows.extend([
+                models.History(
+                    collection=self.personal, user=self.user, kind=models.History.Kind.ALIAS,
+                    url=key, target_url=target),
+                models.History(
+                    collection=self.personal, user=self.user, kind=models.History.Kind.ALIAS,
+                    url=reverse, target_url=target),
+            ])
+            if i % 3 != 2:
+                rows.append(models.History(
+                    collection=self.personal, user=self.user, kind=models.History.Kind.REMOVED,
+                    url=target if i % 3 == 0 else reverse))
+            groups.append([key])
+            expected.append(i % 3 != 2)
+        groups.append([])
+        expected.append(False)
+        models.History.objects.bulk_create(rows)
+        self.assertEqual(
+            publication.tombstoned_many(self.personal.id, self.user.id, groups), expected)
 
     def test_conflicting_request_id_rejected(self):
         crid = str(uuid.uuid4())

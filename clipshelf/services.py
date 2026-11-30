@@ -460,12 +460,14 @@ def commit_import_rows(user, collection, plans, prompt_plans, *, crid, digest,
         publication.record_import_history(
             collection=collection, user=user,
             seen=seen_map, removed=removed_urls)
-        for plan in plans:
-            key = publication.link_key(plan["url"])
-            # ponytail: a removed entry never comes back through an import; the
-            # already-published bytes stay as unreferenced files.
-            if publication.tombstoned(collection.id, user.id,
-                                      *publication.link_keys(key)):
+        plan_keys = [publication.link_key(plan["url"]) for plan in plans]
+        removed_plans = publication.tombstoned_many(
+            collection.id, user.id,
+            (publication.link_keys(key) for key in plan_keys))
+        contributions = []
+        for plan, key, removed in zip(plans, plan_keys, removed_plans):
+            # A removed entry stays absent; published bytes remain unreferenced.
+            if removed:
                 continue
             entry, _ = publication.link_entry(collection, key)
             counts["entries"] += 1
@@ -493,9 +495,11 @@ def commit_import_rows(user, collection, plans, prompt_plans, *, crid, digest,
             data = _legacy_contribution_data(plan["item"])
             for field in plan.get("contribution_skip") or ():
                 data.pop(field, None)
-            Contribution.objects.get_or_create(
+            contributions.append(Contribution(
                 entry=entry, user=user, origin=origin,
-                defaults={"capture": capture, "job": job, "data": data})
+                capture=capture, job=job, data=data))
+        # Source publication stays sequential and retains first-writer precedence.
+        Contribution.objects.bulk_create(contributions, ignore_conflicts=True)
         for plan in prompt_plans:
             entry = publication.prompt_entry(collection, user, plan["data"]["text"])
             if entry is None:
