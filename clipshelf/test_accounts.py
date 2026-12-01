@@ -1512,6 +1512,9 @@ class MemberRemovalFlow:
         inline.start()
         self.addCleanup(inline.stop)
         cache.clear()  # the owner-keyed invite throttle lives in the cache
+        # Email actions below start allauth's confirm-email cooldown for an
+        # address that InvitationFlowTests also mails; drop it afterwards.
+        self.addCleanup(cache.clear)
         self.owner = make_user("owner@clipshelf.test")
         self.member = make_user("member-b@clipshelf.test")
         EmailAddress.objects.create(
