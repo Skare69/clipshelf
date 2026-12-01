@@ -7,6 +7,7 @@ Real database, real views, real authorization — no mocks.
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -14,6 +15,7 @@ import threading
 import time
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
 
@@ -3299,3 +3301,53 @@ class SqliteFloorTests(TestCase):
     def test_verified_override_admits_old_sqlite(self):
         out = self._setup_on_old_sqlite(CLIPSHELF_SQLITE_VERIFIED="1")
         self.assertEqual(out.returncode, 0, out.stderr)
+
+
+class ImportCapPins(TestCase):
+    """Pin the import budgets, which the browser extract scripts copy by
+    value, to the services caps. A changed cap then fails here instead of
+    leaving the exporters on stale values while CI stays green (CLIP-197).
+    """
+
+    SCRIPTS = ("tiktok-extract.js", "whatsapp-extract.js")
+
+    def _source(self, name):
+        return (Path(__file__).resolve().parent / name).read_text(encoding="utf-8")
+
+    def _budget(self, source, name):
+        match = re.search(rf"const {name} = (\d+);", source)
+        self.assertIsNotNone(match, f"{name} declaration not found")
+        return int(match.group(1))
+
+    def test_budgets_match_server_caps(self):
+        for script in self.SCRIPTS:
+            with self.subTest(script=script):
+                source = self._source(script)
+                self.assertEqual(
+                    self._budget(source, "ITEM_BUDGET"),
+                    services.MAX_IMPORT_ITEMS,
+                    f"{script} ITEM_BUDGET",
+                )
+                self.assertEqual(
+                    self._budget(source, "MEDIA_ITEM_BUDGET"),
+                    services.MAX_IMPORT_MEDIA_ITEMS,
+                    f"{script} MEDIA_ITEM_BUDGET",
+                )
+                self.assertEqual(
+                    self._budget(source, "MEDIA_FILE_BUDGET"),
+                    services.MAX_IMPORT_MEDIA_FILES,
+                    f"{script} MEDIA_FILE_BUDGET",
+                )
+
+    def test_whatsapp_url_re_matches_server_pattern(self):
+        source = self._source("whatsapp-extract.js")
+        match = re.search(r"^const URL_RE = /(.+)/([a-z]+);", source, re.MULTILINE)
+        self.assertIsNotNone(match, "URL_RE declaration not found")
+        body, flags = match.groups()
+        # The JS literal escapes the slash and the server's raw string
+        # escapes the quote; unescape both before the compare.
+        def normalize(pattern):
+            return pattern.replace("\\/", "/").replace('\\"', '"')
+
+        self.assertEqual(normalize(body), normalize(services.URL_PATTERN.pattern))
+        self.assertIn("i", flags, "URL_RE lost the case-insensitive flag")
