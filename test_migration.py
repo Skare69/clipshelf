@@ -7,6 +7,7 @@ import io
 import json
 import os
 import random
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -29,6 +30,7 @@ from django.db import OperationalError, connection, connections
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.recorder import MigrationRecorder
 from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from allauth.account.models import EmailAddress
 from PIL import Image
@@ -36,6 +38,7 @@ from PIL import Image
 from django.conf import settings
 
 from clipshelf import acquisition, asset_files, cli, imports, judgment, lib, models, publication, services, worker
+from clipshelf.accounts import invitation_token_hash
 from clipshelf.management.commands.backup import CONFIG_KEYS, Command as BackupCommand
 
 CACHE_BYTES = b"<html>cached page</html>"
@@ -1593,6 +1596,78 @@ class MailedToBackfillTests(TransactionTestCase):
             inactive_secondary.id: (None, False),
             nobody.id: (None, False),
         })
+
+    def tearDown(self):
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+
+
+class RevivedInvitationBackfillTests(TransactionTestCase):
+    """The 0011 backfill: signup invitations that a disabled administrator
+    issued before the disable-time expiry shipped (v0.13.1) stayed live in
+    the database, and the issuer-active checks hide them only until an admin
+    enables the account again. The backfill expires them, so the link stays
+    dead after the re-enable, as docs/privacy.md promises."""
+
+    def test_0011_expires_live_rows_of_disabled_admins(self):
+        executor = MigrationExecutor(connection)
+        before = [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        executor.migrate(before)
+        Invitation = executor.loader.project_state(before).apps.get_model(
+            "clipshelf", "Invitation")
+        admin = models.User.objects.create_user(
+            username="a", email="a@example.com")
+        active_admin = models.User.objects.create_user(
+            username="b", email="b@example.com")
+        now = timezone.now()
+        week = now + timedelta(days=7)
+
+        def row(created_by, *, expires_at=week, used_by=None):
+            token = secrets.token_urlsafe(32)
+            invitation = Invitation.objects.create(
+                email="new@example.com",
+                token_hash=invitation_token_hash(token),
+                created_by_id=created_by.id,
+                expires_at=expires_at,
+                used_by_id=used_by.id if used_by else None,
+            )
+            return token, invitation
+
+        revived_token, revived = row(admin)  # live link, inactive issuer
+        live_token, live = row(active_admin)  # an active issuer keeps its link
+        _, dead = row(admin, expires_at=now - timedelta(days=1))
+        _, used = row(admin, used_by=active_admin)  # consumed rows stay used
+
+        # The v0.13.1 disable wrote is_active without the invitation expiry.
+        models.User.objects.filter(pk=admin.pk).update(is_active=False)
+
+        executor = MigrationExecutor(connection)
+        executor.migrate([("clipshelf", "0011_expire_revived_invitations")])
+
+        after = timezone.now()
+        state = {
+            pk: expires_at > after
+            for pk, expires_at in models.Invitation.objects.values_list(
+                "id", "expires_at"
+            )
+        }
+        self.assertEqual(state, {
+            revived.id: False,  # expired by the backfill
+            live.id: True,  # an active issuer's link is untouched
+            dead.id: False,  # already expired
+            used.id: True,  # accepted rows are not touched
+        })
+
+        # The re-enable must not bring the link back: GET /invite/<token>
+        # may never redirect to signup.
+        models.User.objects.filter(pk=admin.pk).update(is_active=True)
+        response = self.client.get(f"/invite/{revived_token}")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, reverse("account_login"))
+        # The active issuer's untouched link still admits its invitee.
+        response = self.client.get(f"/invite/{live_token}")
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.url.startswith(f"{reverse('account_signup')}?"))
 
     def tearDown(self):
         executor = MigrationExecutor(connection)
