@@ -62,8 +62,11 @@ def copyThirdPartyNotices = tasks.register("copyThirdPartyNotices", CopyThirdPar
 }
 
 def robolectricAllIds = ["14-robolectric-10818077-i7", "15-robolectric-12650502-i7"]
-def robolectricDir = new File(gradle.gradleUserHomeDir,
-        "caches/clipshelf/robolectric-all/${robolectricAllIds.join('_')}")
+def xdgCacheHome = System.getenv("XDG_CACHE_HOME")
+def xdgCacheDir = xdgCacheHome ? new File(xdgCacheHome) : null
+def robolectricDir = xdgCacheDir?.isDirectory() && xdgCacheDir.canWrite()
+        ? new File(xdgCacheDir, "clipshelf/robolectric-all/${robolectricAllIds.join('_')}")
+        : layout.buildDirectory.dir("robolectric-all").get().asFile
 
 android {
     namespace "dev.clipshelf.app"
