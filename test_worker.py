@@ -1,6 +1,6 @@
 """Worker coordinator regressions: claims, recovery, pauses, finite failures."""
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -2296,6 +2296,30 @@ class TranscribeTests(SimpleTestCase):
                          Path(transcription.__file__).resolve().parent.parent)
         self.assertEqual(set(child_kw["env"]), {"PATH", "HOME", "LANG"})
         self.assertFalse(Path(decode_argv[-1]).exists(), "PCM temp dir outlived the run")
+
+    def test_child_env_carries_worker_path_and_pinned_locale(self):
+        """The child PATH is the worker's PATH (never os.defpath); HOME is the
+        scratch dir and LANG stays C.UTF-8."""
+        custom_path = "/custom/clipshelf-bin:/opt/asr/bin"
+        self.assertNotEqual(custom_path, os.defpath)
+        result, calls = self.run_transcribe(
+            lambda argv: _completed(argv, stdout=b'{"text": " hi  there "}\n'),
+            env={transcription.MODEL_ENV: str(self.model), "PATH": custom_path})
+        self.assertEqual(result, "hi there")
+        (decode_argv, _), (child_argv, child_kw) = calls
+        self.assertNotEqual(child_kw["env"]["PATH"], os.defpath)
+        self.assertEqual(child_kw["env"],
+                         {"PATH": custom_path, "HOME": str(Path(decode_argv[-1]).parent),
+                          "LANG": "C.UTF-8"})
+
+    def test_child_main_rejects_wrong_argument_count(self):
+        """transcription.main with the wrong argument count prints the usage
+        and returns 2."""
+        for argv in (["one"], ["one", "two", "three"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(transcription.main(argv), 2)
+            self.assertIn("usage: python -m clipshelf.transcription <model> <pcm>",
+                          err.getvalue())
 
     def test_simultaneous_transcribes_share_one_decode_and_child_slot(self):
         start = threading.Barrier(4)
