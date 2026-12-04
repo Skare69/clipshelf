@@ -164,10 +164,10 @@ The LLM **Concurrent requests** setting does not change this bound.
 Other transcription calls wait for the slot and still occupy worker threads.
 The cap does not reserve worker threads for other jobs.
 
-## LLM spend ceilings
+## LLM request rate limits
 
 Interpretation bills the operator's LLM key, so the endpoints that create
-work run under per-user budgets.
+work run under per-user request rate limits.
 
 One capture POST creates one job per URL in the text
 (`clipshelf/services.py`), and the budgets count requests, not URLs. One
@@ -196,6 +196,12 @@ the same machinery as the invitation and tag-suggestion budgets):
   follow create POST. The first listing of a follow queues one capture
   per capped post; an unfollow drops the seen ledger, so a recreate
   loop would re-queue the same posts.
+
+The request counts do not bound the model work that one admitted request
+can queue. A capture holds up to 50 URLs (`MAX_URLS`,
+`clipshelf/services.py`). An import holds up to 5000 items
+(`MAX_IMPORT_ITEMS`). A full backfill of a new follow queues up to 200
+posts (`PROFILE_LIST_MAX`, `clipshelf/acquisition.py`).
 
 An over-budget request answers HTTP 429 and admits no work. The values
 are code defaults read with `getattr` in `clipshelf/views.py`. The token
