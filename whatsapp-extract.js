@@ -42,6 +42,8 @@ const MEDIA_ITEM_BUDGET = 1000;
 // mirrors clipshelf services.MAX_IMPORT_MEDIA_FILES: the server rejects an
 // upload with more images in total than this
 const MEDIA_FILE_BUDGET = 16000;
+// mirrors clipshelf lib.MAX_URL_LENGTH: the server refuses a longer URL
+const MAX_URL_LENGTH = 2048;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const iso = (t) => new Date(t * 1000).toISOString();
@@ -61,10 +63,26 @@ function cleanUrl(match) {
   return url;
 }
 
+// mirrors clipshelf services._require_url: the server refuses a URL with no
+// host, one urlsplit cannot parse ("https://[x"), or one longer than
+// MAX_URL_LENGTH, and one refused URL fails the whole upload with a 400.
+// Drop those rows here, like the budgets do, so one bad link cannot sink
+// the messages this run already marks as seen.
+function serverTakes(url) {
+  if (url.length > MAX_URL_LENGTH) return false;
+  try {
+    const { protocol } = new URL(url);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false; // no host, or a host the URL parser refuses
+  }
+}
+
 // one message -> [section, key, entry] rows of the library.json import
 function entriesFor({ id, t, text = "", title = "", imageB64 = null }) {
   const found = iso(t);
-  const urls = [...new Set((text.match(URL_RE) || []).map(cleanUrl))];
+  const urls = [...new Set((text.match(URL_RE) || []).map(cleanUrl))]
+    .filter(serverTakes);
   const desc = text.replace(URL_RE, "").trim() ? text : undefined;
   const rows = urls.map((url) => [
     "links", url, { title: (urls.length === 1 && title) || undefined, desc, found },
@@ -246,6 +264,21 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
   assert.strictEqual(cleanUrl("https://a.example/x)."), "https://a.example/x");
   assert.strictEqual(cleanUrl("https://w.example/Foo_(bar))"), "https://w.example/Foo_(bar)");
   assert.strictEqual(cleanUrl('https://a.example/x?q=1",'), "https://a.example/x?q=1");
+  // the server refuses a host-less, unparseable or oversized URL and fails
+  // the whole upload with a 400: entriesFor drops those rows; a text of
+  // only bad URLs stays a prompt, so its text is not lost
+  assert.strictEqual(serverTakes("https://a.example/x"), true);
+  assert.strictEqual(serverTakes("https://"), false);
+  assert.strictEqual(serverTakes("https://[x"), false);
+  const longUrl = `https://g.example/?q=${"x".repeat(2100)}`;
+  assert.strictEqual(serverTakes(longUrl), false);
+  assert.deepStrictEqual(rows({ text: `broken (https://) and ${longUrl}` }),
+    [["prompts", "ID", { text: `broken (https://) and ${longUrl}`, found }]]);
+  // good links in the same message still export, with the full text as desc
+  assert.deepStrictEqual(
+    rows({ text: `good https://d.example and broken (https://) and ${longUrl}` }),
+    [["links", "https://d.example",
+      { desc: `good https://d.example and broken (https://) and ${longUrl}`, found }]]);
   // a bare link: no desc, the preview title rides along
   assert.deepStrictEqual(rows({ text: "https://vm.tiktok.com/Z1/", title: "Clip" }),
     [["links", "https://vm.tiktok.com/Z1/", { title: "Clip", found }]]);

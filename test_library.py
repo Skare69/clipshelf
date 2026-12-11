@@ -2718,6 +2718,23 @@ class ImportTests(ApiTestCase):
         with self.assertRaises(services.ValidationError):
             imports.parse_upload({"links": {"tel:+15551234": {}}})
 
+    def test_refused_url_detail_names_the_url(self):
+        # One refused URL fails the whole upload, and the WhatsApp exporter
+        # has already marked its messages seen: an anonymous 400 over
+        # thousands of rows is unfixable by hand, so the detail names the
+        # offending URL, cut short.
+        alice = self._login(self.alice)
+        long_url = f"https://e.example/?q={'x' * 2100}"
+        for refused, reason in ((long_url, "Invalid http(s) URL."),
+                                ("https://[x", "Invalid URL.")):
+            with self.subTest(url=refused[:20]):
+                response = self._post_import(
+                    alice, json.dumps({"links": {refused: {}}}).encode())
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["detail"],
+                                 f"url: {reason}: {refused[:200]}")
+        self.assertFalse(ImportRecord.objects.filter(user=self.alice).exists())
+
     def test_entries_api_never_returns_non_http_url(self):
         # A pre-fix row can still carry a non-http key in the database.
         # Entry reads hide it like the web safeUrl gate instead of handing

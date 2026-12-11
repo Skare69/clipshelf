@@ -37,6 +37,20 @@ function isTikTokUrl(value) {
   }
 }
 
+// mirrors clipshelf services._require_url: the server refuses a URL with no
+// host, one urlsplit cannot parse ("https://[x"), or one longer than
+// MAX_URL_LENGTH, and one refused passthrough link fails the whole upload
+// with a 400. Drop it here, like the budgets do.
+function serverTakes(url) {
+  if (url.length > MAX_URL_LENGTH) return false;
+  try {
+    const { protocol } = new URL(url);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false; // no host, or a host the URL parser refuses
+  }
+}
+
 async function boundedBlob(response) {
   // ponytail: 80MB is the existing video ceiling; use it for images too.
   const limit = 80e6;
@@ -77,6 +91,8 @@ const MEDIA_ITEM_BUDGET = 1000;
 // mirrors clipshelf services.MAX_IMPORT_MEDIA_FILES: the server rejects an
 // upload whose images + videos total more than this
 const MEDIA_FILE_BUDGET = 16000;
+// mirrors clipshelf lib.MAX_URL_LENGTH: the server refuses a longer URL
+const MAX_URL_LENGTH = 2048;
 
 async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
   const toB64 = async (blob) =>
@@ -102,6 +118,7 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     i++;
     onProgress?.(i, urls.length, url);
     if (!isTikTokUrl(url)) {
+      if (!serverTakes(url)) continue; // refused upstream: keep it out of the file
       out.push({ url, passthrough: true }); // clipshelf ingests it directly
       continue;
     }
@@ -405,6 +422,17 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         { url: passthroughUrl, passthrough: true },
       ]);
       assert.strictEqual(popupCalls, 1);
+      // the server refuses a host-less, unparseable or oversized passthrough
+      // URL and fails the whole upload with a 400: tiktokExtract drops it
+      const refusedUrls = [
+        "https://",
+        "https://[x",
+        `https://g.example/?q=${"x".repeat(2100)}`,
+      ];
+      assert.deepStrictEqual(
+        await tiktokExtract([...refusedUrls, "https://ok.example/page"]),
+        [{ url: "https://ok.example/page", passthrough: true }]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, []);
       await tiktokExtract(["https://www.tiktok.com/@test/video/1"]);
       assert.strictEqual(popupCalls, 2);
       assert.strictEqual(openerWasCleared, true);

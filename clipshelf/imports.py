@@ -255,7 +255,16 @@ def _url_item(item):
     """The engine's one per-item rule: a dict carrying an http(s) url."""
     if not isinstance(item, dict) or not item.get("url"):
         raise ValidationError("every import item needs a dict with a url")
-    services._require_url(str(item["url"]))
+    url = str(item["url"])
+    try:
+        services._require_url(url)
+    except ValidationError as exc:
+        # Name the refused URL, cut short: one refused URL fails the whole
+        # upload, and an anonymous 400 over thousands of rows is unfixable.
+        # A dict-message ValidationError carries no code; api_guard answers
+        # 400 for it, as _require_url's refusals always did.
+        raise ValidationError(
+            {"url": f"{'; '.join(exc.messages)}: {url[:200]}"}) from exc
 
 
 # json.load() is not a streaming parser: it builds every element before the
