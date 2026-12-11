@@ -37,18 +37,122 @@ function isTikTokUrl(value) {
   }
 }
 
-// mirrors clipshelf services._require_url: the server refuses a URL with no
-// host, one urlsplit cannot parse ("https://[x"), or one longer than
-// MAX_URL_LENGTH, and one refused passthrough link fails the whole upload
-// with a 400. Drop it here, like the budgets do.
+// mirrors clipshelf services._require_url, which runs Python's urlsplit on
+// the raw string: urlsplit must not raise, the scheme must be http(s) and
+// the netloc must be non-empty. WHATWG new URL is NOT a mirror: it skips
+// extra slashes ("https:///foo" parses with host "foo"; urlsplit reads an
+// empty netloc and refuses), so this ports the string extraction instead,
+// including urlsplit's bracket, IPv6 and NFKC refusals.
 function serverTakes(url) {
   if (url.length > MAX_URL_LENGTH) return false;
-  try {
-    const { protocol } = new URL(url);
-    return protocol === "http:" || protocol === "https:";
-  } catch {
-    return false; // no host, or a host the URL parser refuses
+  // urlsplit lstrips C0 controls and spaces, then strips tabs, CR and LF
+  url = url.replace(/^[\x00-\x1f ]+/, "").replace(/[\t\r\n]/g, "");
+  const colon = url.indexOf(":");
+  let scheme = "";
+  if (colon > 0 && /^[A-Za-z]$/.test(url[0]) &&
+      /^[A-Za-z0-9+.-]*$/.test(url.slice(0, colon))) {
+    scheme = url.slice(0, colon).toLowerCase();
+    url = url.slice(colon + 1);
   }
+  let netloc = "";
+  if (url.startsWith("//")) {
+    netloc = url.slice(2).split(/[/?#]/, 1)[0];
+    // urlsplit raises "Invalid IPv6 URL" on one bracket kind only
+    if (netloc.includes("[") !== netloc.includes("]")) return false;
+    if (netloc.includes("[") && !bracketedNetlocValid(netloc)) return false;
+  }
+  if (!netlocNFKCValid(netloc)) return false;
+  return (scheme === "http" || scheme === "https") && netloc !== "";
+}
+
+// urlsplit's _checknetloc: a non-ASCII netloc that NFKC-normalizes into one
+// of / ? # @ : is refused (e.g. a fullwidth solidus expands to "/")
+function netlocNFKCValid(netloc) {
+  if (!netloc || /^[\x00-\x7f]*$/.test(netloc)) return true;
+  const stripped = netloc.replace(/[@#?:]/g, "");
+  const norm = stripped.normalize("NFKC");
+  if (stripped === norm) return true;
+  return !/[/?#@:]/.test(norm);
+}
+
+// urlsplit's _check_bracketed_netloc + _check_bracketed_host; called only
+// with a netloc that carries both brackets. The userinfo part rides along
+// (up to the last @); the bracketed host must be an IPv6 address or an
+// IPvFuture "v<hex>.<anything>" — an IPv4 one inside brackets is refused.
+function bracketedNetlocValid(netloc) {
+  const hostPort = netloc.slice(netloc.lastIndexOf("@") + 1);
+  const br = hostPort.indexOf("[");
+  if (hostPort.slice(0, br) !== "") return false; // no data before the bracket
+  const after = hostPort.slice(br + 1);
+  const close = after.indexOf("]");
+  const hostname = close < 0 ? after : after.slice(0, close);
+  const port = close < 0 ? "" : after.slice(close + 1);
+  if (port && !port.startsWith(":")) return false; // no data between ] and :
+  if (hostname.startsWith("v")) return /^v[0-9a-fA-F]+\.[\s\S]+$/.test(hostname);
+  return parseIpKind(hostname) === "v6";
+}
+
+// Python ipaddress.ip_address: "v4", "v6", or null when neither parses
+function parseIpKind(s) {
+  if (ipv4Valid(s)) return "v4";
+  return ipv6Valid(s) ? "v6" : null;
+}
+
+// Python IPv4Address: four decimal octets, 1-3 chars, no leading zeros,
+// each at most 255
+function ipv4Valid(s) {
+  const parts = s.split(".");
+  if (parts.length !== 4) return false;
+  for (const p of parts)
+    if (!/^[0-9]{1,3}$/.test(p) || (p.length > 1 && p[0] === "0") || +p > 255)
+      return false;
+  return true;
+}
+
+// Python IPv6Address, zone id after the first '%' included
+function ipv6Valid(s) {
+  if (s.includes("/")) return false; // refused before anything else
+  let addr = s;
+  const pct = s.indexOf("%");
+  if (pct >= 0) {
+    addr = s.slice(0, pct);
+    const scope = s.slice(pct + 1);
+    if (!scope || scope.includes("%")) return false;
+  }
+  if (!addr.length || addr.length > 45) return false;
+  let parts = addr.split(":");
+  if (parts.length < 3 || parts.length > 10) return false;
+  if (parts[parts.length - 1].includes(".")) {
+    const tail = parts[parts.length - 1];
+    if (!ipv4Valid(tail)) return false;
+    const o = tail.split(".");
+    parts = parts.slice(0, -1).concat(
+      [(+o[0] * 256 + +o[1]).toString(16), (+o[2] * 256 + +o[3]).toString(16)]);
+  }
+  if (parts.length > 9) return false;
+  let skip = -1;
+  for (let i = 1; i < parts.length - 1; i++)
+    if (parts[i] === "") {
+      if (skip >= 0) return false; // at most one '::'
+      skip = i;
+    }
+  let hi = 0, lo = 0;
+  if (skip >= 0) {
+    hi = skip;
+    lo = parts.length - skip - 1;
+    if (parts[0] === "") { hi -= 1; if (hi > 0) return false; }
+    if (parts[parts.length - 1] === "") { lo -= 1; if (lo > 0) return false; }
+    if (8 - (hi + lo) < 1) return false;
+  } else {
+    if (parts.length !== 8) return false;
+    if (parts[0] === "" || parts[parts.length - 1] === "") return false;
+    hi = 8;
+  }
+  const hextet = (p) => /^[0-9A-Fa-f]{1,4}$/.test(p);
+  for (let i = 0; i < hi; i++) if (!hextet(parts[i])) return false;
+  for (let i = 0; i < lo; i++)
+    if (!hextet(parts[parts.length - 1 - i])) return false;
+  return true;
 }
 
 async function boundedBlob(response) {
@@ -99,7 +203,13 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     new Uint8Array(await blob.arrayBuffer()).toBase64();
   tiktokExtract.lastFile = null;
   tiktokExtract.lastUrls = [];
-  const needsWorker = urls.some(isTikTokUrl);
+  // the server refuses a host-less, unparseable or oversized URL and would
+  // fail the whole upload with a 400 (services._require_url): drop those
+  // before any branch carries them into the file — passthrough rows, worker
+  // entries and error rows all key on this url. TikTok-host refused links
+  // open no worker popup.
+  const pending = urls.filter(serverTakes);
+  const needsWorker = pending.some(isTikTokUrl);
   const worker = needsWorker
     ? window.open("about:blank", "cs_worker", "width=1000,height=800")
     : null;
@@ -109,16 +219,15 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
   const out = [];
   const rest = [];
   let i = 0, bytes = 0, mediaItems = 0, mediaFiles = 0;
-  for (const url of urls) {
+  for (const url of pending) {
     if (out.length >= ITEM_BUDGET) {
-      rest.push(...urls.slice(i));
+      rest.push(...pending.slice(i));
       break;
     }
     // no onProgress?.(++i, ...): an optional call skips argument evaluation
     i++;
-    onProgress?.(i, urls.length, url);
+    onProgress?.(i, pending.length, url);
     if (!isTikTokUrl(url)) {
-      if (!serverTakes(url)) continue; // refused upstream: keep it out of the file
       out.push({ url, passthrough: true }); // clipshelf ingests it directly
       continue;
     }
@@ -232,14 +341,14 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       // the first entry always fits: dropping it too would just hit the same
       // oversized post again on the next run
       if (bytes && bytes + size > budget) {
-        rest.push(...urls.slice(i - 1));
+        rest.push(...pending.slice(i - 1));
         break;
       }
       // media caps: the first media entry always fits, same as the bytes rule
       const files = entry.images.length + (entry.video ? 1 : 0);
       if (files && mediaItems &&
           (mediaItems + 1 > MEDIA_ITEM_BUDGET || mediaFiles + files > MEDIA_FILE_BUDGET)) {
-        rest.push(...urls.slice(i - 1));
+        rest.push(...pending.slice(i - 1));
         break;
       }
       if (files) { mediaItems++; mediaFiles += files; }
@@ -422,10 +531,14 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         { url: passthroughUrl, passthrough: true },
       ]);
       assert.strictEqual(popupCalls, 1);
-      // the server refuses a host-less, unparseable or oversized passthrough
-      // URL and fails the whole upload with a 400: tiktokExtract drops it
+      // the server refuses a host-less, unparseable or oversized URL and
+      // fails the whole upload with a 400: dropped before any branch, so a
+      // refused tiktok.com link opens no popup and emits no row
       const refusedUrls = [
         "https://",
+        "https:///foo",
+        "https:///www.tiktok.com/@u/video/1",
+        "https://www.tiktok.com/@u/video/1?" + "x".repeat(2100),
         "https://[x",
         `https://g.example/?q=${"x".repeat(2100)}`,
       ];
@@ -433,6 +546,12 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         await tiktokExtract([...refusedUrls, "https://ok.example/page"]),
         [{ url: "https://ok.example/page", passthrough: true }]);
       assert.deepStrictEqual(tiktokExtract.lastUrls, []);
+      assert.strictEqual(popupCalls, 1);
+      // a run of only refused tiktok.com links: no popup, no rows
+      assert.deepStrictEqual(
+        await tiktokExtract(["https://www.tiktok.com/@u/video/2?" + "x".repeat(2100)]),
+        []);
+      assert.strictEqual(popupCalls, 1);
       await tiktokExtract(["https://www.tiktok.com/@test/video/1"]);
       assert.strictEqual(popupCalls, 2);
       assert.strictEqual(openerWasCleared, true);
