@@ -17,8 +17,10 @@ import scripts.lock_deps as lock_deps
 PINS = {"demo": "1.0", "other-pkg": "2.0"}
 
 
-def fake_pip(broken_platform, mode):
-    """subprocess.run stand-in for `pip download`: one platform fails or skips a wheel."""
+def fake_pip(broken_platform, mode, normalized=None):
+    """subprocess.run stand-in for `pip download`: one platform fails or skips a wheel.
+    `normalized` maps a pin name to the wheel-filename version pip actually
+    writes (PEP 440 normalized, e.g. metadata 1.0 releases as demo-1.0.0-...whl)."""
     def run(cmd, **kwargs):
         dest = Path(cmd[cmd.index("-d") + 1])
         dest.mkdir(parents=True, exist_ok=True)
@@ -31,7 +33,8 @@ def fake_pip(broken_platform, mode):
         for n, v in PINS.items():
             if broken and n == "other-pkg":
                 continue
-            (dest / f"{n.replace('-', '_')}-{v}-{cp}-{cp}-{tag}.whl").write_bytes(
+            fv = (normalized or {}).get(n, v)
+            (dest / f"{n.replace('-', '_')}-{fv}-{cp}-{cp}-{tag}.whl").write_bytes(
                 f"{py}:{tag}".encode())
         return subprocess.CompletedProcess(cmd, 0, "", "")
     return run
@@ -75,6 +78,16 @@ class MakeTests(unittest.TestCase):
                 self.assertIsNone(lock)
                 self.assertIn("aarch64", err)
                 self.assertIn("lock not written", err)
+
+    def test_wheel_filename_normalization_matches_pin(self):
+        # pip writes PEP 440 normalized versions into wheel filenames: the
+        # metadata pin 1.0 releases as demo-1.0.0-...whl (PyPI case:
+        # pin 2026.12.06, filename 2026.12.6). make must still collect the
+        # pin's hashes and write the lock with the metadata pin.
+        lock, err = self.make(fake_pip("no-such-platform", "fail",
+                                       normalized={"demo": "1.0.0"}))
+        self.assertIsNone(err)
+        self.assertIn("demo==1.0 \\", lock.splitlines())
 
     def test_all_platforms_hash_every_pin(self):
         lock, err = self.make(fake_pip("no-such-platform", "fail"))
