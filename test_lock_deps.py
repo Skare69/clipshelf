@@ -40,17 +40,35 @@ def fake_pip(broken_platform, mode):
 
 
 class MakeTests(unittest.TestCase):
-    def make(self, run):
+    def make(self, run, pins=None):
+        pins = dict(PINS) if pins is None else dict(pins)
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "requirements.lock"
             with patch.object(lock_deps, "resolve", return_value=lock_deps.Resolution(
-                    pins=dict(PINS), yanked=set(), gated=dict(PINS))), \
+                    pins=pins, yanked=set(), gated=pins)), \
                     patch.object(lock_deps.subprocess, "run", side_effect=run):
                 try:
                     lock_deps.make("python", Path("requirements.txt"), out)
                 except SystemExit as e:
                     return None, str(e.code)
             return out.read_text(encoding="utf-8"), None
+
+    def wheel_pip(self, filename_version):
+        """subprocess.run stand-in whose wheel FILENAME spells demo's version
+        differently from the resolved pin (yt-dlp uploaded 2026.12.06 but
+        named the wheel file 2026.12.6); the other pins keep their spelling."""
+        def run(cmd, **kwargs):
+            dest = Path(cmd[cmd.index("-d") + 1])
+            dest.mkdir(parents=True, exist_ok=True)
+            tag = "-".join(p for i, p in enumerate(cmd) if cmd[i - 1] == "--platform")
+            py = cmd[cmd.index("--python-version") + 1]
+            cp = f"cp{py.replace('.', '')}"
+            for n, v in PINS.items():
+                spelling = filename_version if n == "demo" else v
+                (dest / f"{n.replace('-', '_')}-{spelling}-{cp}-{cp}-{tag}.whl").write_bytes(
+                    f"{py}:{tag}".encode())
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return run
 
     def test_any_platform_without_wheels_aborts_before_writing(self):
         for mode in ("fail", "skip"):
@@ -72,6 +90,41 @@ class MakeTests(unittest.TestCase):
                 start += 1
             # one distinct wheel hash per (python, platform) set
             self.assertEqual(len(hashes), len(lock_deps.PY_PLATFORM_SETS))
+
+    def test_filename_version_spelled_differently_still_hashes(self):
+        # yt-dlp uploaded 2026.12.06 but names the wheel file 2026.12.6: the
+        # PEP 440-equal spellings must collect hashes and write the pin in
+        # the resolver's spelling, never abort with "no wheel"
+        pins = dict(PINS, demo="2026.12.06")
+        lock, err = self.make(self.wheel_pip("2026.12.6"), pins=pins)
+        self.assertIsNone(err)
+        self.assertIn("demo==2026.12.06 \\", lock)
+        lines = lock.splitlines()
+        start = lines.index("demo==2026.12.06 \\") + 1
+        hashes = []
+        while start < len(lines) and lines[start].lstrip().startswith("--hash=sha256:"):
+            hashes.append(lines[start])
+            start += 1
+        self.assertEqual(len(hashes), len(lock_deps.PY_PLATFORM_SETS))
+
+    def test_filename_version_other_release_still_aborts(self):
+        # a wheel file of a genuinely different version is no wheel for the
+        # pin: the lock stays unwritten
+        pins = dict(PINS, demo="2026.12.06")
+        lock, err = self.make(self.wheel_pip("2026.12.7"), pins=pins)
+        self.assertIsNone(lock)
+        self.assertIn("demo", err)
+        self.assertIn("no wheel", err)
+        self.assertIn("lock not written", err)
+
+    def test_filename_version_not_pep440_falls_back_to_string(self):
+        # a non-PEP 440 filename version cannot match anything: the string
+        # fallback refuses it instead of raising
+        pins = dict(PINS, demo="2.0")
+        lock, err = self.make(self.wheel_pip("2.0notapep440"), pins=pins)
+        self.assertIsNone(lock)
+        self.assertIn("no wheel", err)
+        self.assertIn("lock not written", err)
 
     def test_reports_pin_count_on_stdout(self):
         out = io.StringIO()
