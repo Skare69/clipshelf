@@ -37,6 +37,7 @@ from typing import NamedTuple
 # interpreter that can run this script (each subcommand shells out to
 # `python -m pip`).
 from pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
+from pip._vendor.packaging.version import InvalidVersion, Version
 
 # CI resolves on 3.13 and tests on 3.13 and 3.15; the image base (Dockerfile)
 # runs 3.15. The lock must install with --require-hashes on every pair below:
@@ -87,6 +88,17 @@ def dry_run(python: str, req: Path, tmp: Path, extra: list[str]) -> tuple[dict[s
         if item.get("is_yanked"):
             yanked.add(canon(meta["name"]))
     return pins, yanked
+
+
+def _same_version(a: str, b: str) -> bool:
+    """PEP 440-equal (yt-dlp uploaded 2026.12.06 but named the wheel file
+    2026.12.6); string equality fallback for non-PEP 440 version strings."""
+    if a == b:
+        return True
+    try:
+        return Version(a) == Version(b)
+    except InvalidVersion:
+        return False
 
 
 def release(version: str) -> tuple[int, ...]:
@@ -294,11 +306,13 @@ def collect_hashes(python: str, pins: dict[str, str], tmp: Path) -> dict:
             if not m:
                 continue
             n, v = canon(m.group(1)), m.group(2)
-            if n not in pins or pins[n] != v:
+            # the artifact filename may spell the version differently from
+            # pip's resolved pin (yt-dlp 2026.12.06 vs 2026.12.6)
+            if n not in pins or not _same_version(pins[n], v):
                 continue
             found.add(n)
             h = hashlib.sha256(f.read_bytes()).hexdigest()
-            hashes.setdefault((n, v), set()).add(f"sha256:{h}")
+            hashes.setdefault((n, pins[n]), set()).add(f"sha256:{h}")
         if missing := sorted(pins.keys() - found):
             sys.exit(f"no wheel for python {py} on {plats}: {missing}; lock not written")
     return hashes
