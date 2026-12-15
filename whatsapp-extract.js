@@ -5,6 +5,7 @@
 //   node whatsapp-extract.js bookmarklet
 // writes whatsapp-bookmarklet.html; open it and drag its button to the
 // bookmarks bar, then click the bookmark in the WhatsApp tab.
+// The bookmark ignores repeat clicks while an export is active.
 //
 // Engine: WhatsApp Web's own message store (window.require), not the DOM:
 // full text, exact timestamps and media keys, no scrolling or "Read more"
@@ -25,6 +26,7 @@
 // the next run exports only messages it has not exported yet. Logging out of
 // WhatsApp Web clears that list. To export everything again, run
 //   localStorage.removeItem("clipshelf-wa-seen")
+// Close on either confirmation has the same effect as the negative button.
 // Messages count as exported only after you confirm that the browser saved
 // the file: Chrome holds a tab's second automatic download until you allow
 // it, and a Save dialog can be cancelled. WhatsApp changes its internals
@@ -32,6 +34,7 @@
 
 const URL_RE = /https?:\/\/[^\s<>"'`]+/gi; // clipshelf services.URL_PATTERN
 const SEEN_KEY = "clipshelf-wa-seen";
+const RUN_KEY = Symbol.for("clipshelf.whatsappExport.running");
 // ponytail: one run stays below the default 32 MiB import ceiling
 // (CLIPSHELF_MAX_IMPORT_BYTES); the rest waits for the next run. Lower this
 // if your server's ceiling is smaller.
@@ -143,7 +146,7 @@ function applyRows(rows, out, bytes, nItems) {
 // block head, bold field names, dashed perforation, red only on errors,
 // parcel yellow only on the next action. actions: [label, onClick, signal],
 // or [label, {href, download}] for a download link.
-function show(now, stats = {}, { error = false, actions = [] } = {}) {
+function show(now, stats = {}, { error = false, actions = [], onClose } = {}) {
   const make = (name, style, text = "") => {
     const node = document.createElement(name);
     Object.assign(node.style, style);
@@ -168,7 +171,6 @@ function show(now, stats = {}, { error = false, actions = [] } = {}) {
       borderRadius: "4px", background: "none", color: "inherit", fontSize: "20px", cursor: "pointer",
     }, "×");
     close.setAttribute("aria-label", "Close");
-    close.onclick = () => box.remove();
     head.append(make("div", {
       fontSize: "20px", fontWeight: "800", fontStretch: "70%", textTransform: "uppercase",
       letterSpacing: ".02em", lineHeight: "1",
@@ -184,7 +186,9 @@ function show(now, stats = {}, { error = false, actions = [] } = {}) {
     box.append(head, status, fields, buttons);
     document.body.append(box);
   }
-  const [, status, fields, buttons] = box.children;
+  const [head, status, fields, buttons] = box.children;
+  const [, close] = head.children;
+  close.onclick = () => { box.remove(); onClose?.(); };
   status.textContent = now.charAt(0).toUpperCase() + now.slice(1);
   status.style.color = error ? "light-dark(#C0172B, #FF7A7A)" : "";
   const rows = Object.entries(stats);
@@ -213,8 +217,10 @@ function show(now, stats = {}, { error = false, actions = [] } = {}) {
 }
 
 // the card's own yes/no in place of confirm(): true = the signal button
-const ask = (now, stats, yes, no, more = []) => new Promise((resolve) =>
-  show(now, stats, { actions: [[yes, () => resolve(true), true], [no, () => resolve(false)], ...more] }));
+const ask = (now, stats, yes, no, more = []) => new Promise((resolve) => {
+  const cancel = () => resolve(false);
+  show(now, stats, { onClose: cancel, actions: [[yes, () => resolve(true), true], [no, cancel], ...more] });
+});
 
 // the button WhatsApp renders above the first message while older history
 // stays on the phone; found by position, not by its localized text
@@ -353,30 +359,37 @@ async function whatsappExtract() {
 
 // every end state offers the next run: after an error, a cancel, a full
 // file, or the phone's older messages
-const run = () => whatsappExtract().then(
-  (s) => show(s.note ?? "done", s.note ? {} : {
-    file: s.file ?? "none", messages: s.messages, links: s.links, prompts: s.prompts,
-    skipped: s.skipped.length, "failed (retried next run)": s.failed.length,
-    // distinct reasons without the "image <time>: " prefix: one bad module
-    // fails every image the same way
-    ...(s.failed.length && { "why it failed": [...new Set(
-      s.failed.map((f) => f.replace(/^\S+ \S+: /, "")))].slice(0, 3).join("\n") }),
-    "whole chat": s.complete ? "yes" : "no: keep the phone online and run again",
-    ...(s.budgetReached && { "file full": "run again for the rest" }),
-  }, { actions: [["Run again", run, true], ...(s.download ? [["Download", s.download]] : []),
-    // an image the phone no longer has fails with the same 404 on every
-    // run; on the user's click this marks it done without exporting it
-    ...(s.failedIds.length ? [[`Skip ${s.failedIds.length} failed`, () => {
-      const seen = JSON.parse(localStorage.getItem(SEEN_KEY) || "[]");
-      localStorage.setItem(SEEN_KEY, JSON.stringify([...new Set([...seen, ...s.failedIds])]));
-      show(`${s.failedIds.length} failed message(s) will not be tried again`, {},
-        { actions: [["Run again", run, true]] });
-    }]] : [])] }),
-  (e) => {
+const run = async () => {
+  if (window[RUN_KEY]) return;
+  window[RUN_KEY] = true;
+  try {
+    const s = await whatsappExtract();
+    show(s.note ?? "done", s.note ? {} : {
+      file: s.file ?? "none", messages: s.messages, links: s.links, prompts: s.prompts,
+      skipped: s.skipped.length, "failed (retried next run)": s.failed.length,
+      // distinct reasons without the "image <time>: " prefix: one bad module
+      // fails every image the same way
+      ...(s.failed.length && { "why it failed": [...new Set(
+        s.failed.map((f) => f.replace(/^\S+ \S+: /, "")))].slice(0, 3).join("\n") }),
+      "whole chat": s.complete ? "yes" : "no: keep the phone online and run again",
+      ...(s.budgetReached && { "file full": "run again for the rest" }),
+    }, { actions: [["Run again", run, true], ...(s.download ? [["Download", s.download]] : []),
+      // an image the phone no longer has fails with the same 404 on every
+      // run; on the user's click this marks it done without exporting it
+      ...(s.failedIds?.length ? [[`Skip ${s.failedIds.length} failed`, () => {
+        const seen = JSON.parse(localStorage.getItem(SEEN_KEY) || "[]");
+        localStorage.setItem(SEEN_KEY, JSON.stringify([...new Set([...seen, ...s.failedIds])]));
+        show(`${s.failedIds.length} failed message(s) will not be tried again`, {},
+          { actions: [["Run again", run, true]] });
+      }]] : [])] });
+  } catch (e) {
     console.error("whatsapp-extract:", e);
     show(`${e?.message ?? e}`, {}, { error: true, actions: [["Retry", run, true]] });
-  });
-if (typeof document !== "undefined") run();
+  } finally {
+    delete window[RUN_KEY];
+  }
+};
+if (typeof document !== "undefined") void run();
 
 // self-test: node whatsapp-extract.js   (pure helpers, no WhatsApp needed)
 if (typeof document === "undefined" && typeof module !== "undefined") {

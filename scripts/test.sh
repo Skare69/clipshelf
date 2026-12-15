@@ -35,6 +35,7 @@ node test_dom_events.mjs
 node test_web_assets.mjs
 node tiktok-extract.js
 node whatsapp-extract.js
+node test_whatsapp_extract.mjs
 $PY mutate.py self-check
 # Inbox tracking line: each job state maps to its route and status text.
 node test_inbox_status.mjs
