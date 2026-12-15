@@ -167,6 +167,7 @@ function entryLabel(e, grouped) {
       prompt && e.text ? copyBtn(() => e.text, "Copy prompt") : null,
       e.install ? copyBtn(() => e.install, "Copy install") : null));
 }
+// List rows mirror the card: the title button opens details, the host label links to the source.
 function entryRow(e, grouped) {
   const url = safeUrl(e.url), prompt = e.kind === "prompt";
   const title = prompt ? (e.title || "Untitled prompt") : (e.title || (url ? hostOf(e.url) : "Untitled"));
@@ -175,9 +176,10 @@ function entryRow(e, grouped) {
     el("div", { class: "rmain" },
       el("div", { class: "rline" },
         !grouped && note(e) ? el("span", { class: "rb small", text: note(e) }) : null,
-        url ? el("a", { class: "ltitle", href: url, target: "_blank", rel: "noopener noreferrer nofollow", text: title })
-          : el("span", { class: "ltitle", text: title }),
-        url ? el("span", { class: "from", text: shortHost(e.url) }) : null),
+        el("button", { class: "rt", type: "button", "data-detail": e.id },
+          el("span", { class: "ltitle", text: title })),
+        url ? el("a", { class: "from src", href: url, title: url, target: "_blank", rel: "noopener noreferrer nofollow",
+          "aria-label": `Open the original on ${shortHost(e.url)} (new tab)` }, shortHost(e.url)) : null),
       line ? el("p", { class: "contents", text: line }) : null),
     el("div", { class: "rside" },
       e.found ? el("time", { class: "date", datetime: e.found, text: fmtDate(e.found) }) : null,

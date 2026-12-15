@@ -186,8 +186,9 @@ h1{font:800 var(--t5)/1.1 var(--sans);font-stretch:88%;letter-spacing:-.015em}
   background:var(--label);border:1px solid var(--edge);border-radius:var(--r-label);
   transition:border-color .15s var(--ease)}
 .label:hover,.label:focus-within{border-color:var(--field)}
-/* The title button opens details; its ::after stretches the hit area over the whole card. */
-.lt{background:none;border:0;padding:0;margin:0;text-align:left;font:inherit;color:inherit;cursor:pointer}
+/* The title button opens details; in cards its ::after stretches the hit area over the whole card.
+   .rt shares the reset for the list rows, where no overlay is wanted. */
+.lt,.rt{background:none;border:0;padding:0;margin:0;text-align:left;font:inherit;color:inherit;cursor:pointer}
 .lt::after{content:"";position:absolute;inset:0;border-radius:var(--r-label)}
 .lt:focus-visible{outline:none}
 .label:has(.lt:focus-visible){outline:2px solid var(--ink);outline-offset:2px}
@@ -233,6 +234,10 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .rmain{display:flex;flex-direction:column;gap:2px;min-width:0}
 .rline{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;min-width:0}
 .rline .ltitle{-webkit-line-clamp:1}
+.rt{min-width:0}
+.rt:hover .ltitle{text-decoration:underline}
+a.from{text-decoration:none}
+a.from:hover{text-decoration:underline}
 .rows .contents{font-size:var(--t2);color:var(--ink2);-webkit-line-clamp:1}
 .rside{display:flex;align-items:center;gap:8px}
 .rside .date{font-size:var(--t1);color:var(--ink3);min-width:6.5em;text-align:right}
