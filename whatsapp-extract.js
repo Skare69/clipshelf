@@ -1,7 +1,10 @@
 // whatsapp-extract.js — paste into the DevTools console of a web.whatsapp.com
 // tab with the chat open (your "message yourself" chat, or any other). To
 // re-run later, save it once as a DevTools snippet (Sources → Snippets) and
-// run it with Ctrl+Enter.
+// run it with Ctrl+Enter. Or use it as a bookmark:
+//   node whatsapp-extract.js bookmarklet
+// writes whatsapp-bookmarklet.html; open it and drag its button to the
+// bookmarks bar, then click the bookmark in the WhatsApp tab.
 //
 // Engine: WhatsApp Web's own message store (window.require), not the DOM:
 // full text, exact timestamps and media keys, no scrolling or "Read more"
@@ -129,6 +132,84 @@ function applyRows(rows, out, bytes, nItems) {
   return [add, size];
 }
 
+// on-page status box: a bookmark run has no console open. Drawn as a
+// clipshelf label (DESIGN.md tokens): white label, 1 px edge, routing
+// block head, bold field names, dashed perforation, red only on errors,
+// parcel yellow only on the next action. actions: [label, onClick, signal],
+// or [label, {href, download}] for a download link.
+function show(now, stats = {}, { error = false, actions = [] } = {}) {
+  const make = (name, style, text = "") => {
+    const node = document.createElement(name);
+    Object.assign(node.style, style);
+    node.textContent = text;
+    return node;
+  };
+  let box = document.getElementById("clipshelf-wa");
+  if (!box) {
+    box = make("section", {
+      position: "fixed", right: "24px", bottom: "24px", zIndex: 2147483647, width: "320px",
+      boxSizing: "border-box", padding: "12px 12px 14px 16px", colorScheme: "light dark",
+      background: "light-dark(#FFFFFF, #1A1D22)", color: "light-dark(#15171A, #EEF0F3)",
+      border: "1px solid light-dark(#BCC2CA, #454C56)", borderRadius: "6px",
+      fontFamily: 'Archivo, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+      fontSize: "14px", lineHeight: "1.4", textAlign: "left",
+    });
+    box.id = "clipshelf-wa";
+    box.setAttribute("aria-label", "clipshelf export");
+    const head = make("div", { display: "flex", alignItems: "center", justifyContent: "space-between" });
+    const close = make("button", {
+      width: "32px", height: "32px", padding: "0", border: "1px solid transparent",
+      borderRadius: "4px", background: "none", color: "inherit", fontSize: "20px", cursor: "pointer",
+    }, "×");
+    close.setAttribute("aria-label", "Close");
+    close.onclick = () => box.remove();
+    head.append(make("div", {
+      fontSize: "20px", fontWeight: "800", fontStretch: "70%", textTransform: "uppercase",
+      letterSpacing: ".02em", lineHeight: "1",
+    }, "WhatsApp export"), close);
+    const status = make("div", { fontWeight: "500", margin: "6px 0 10px" });
+    status.setAttribute("role", "status");
+    const fields = make("dl", {
+      gridTemplateColumns: "auto 1fr", gap: "4px 12px", margin: "0", paddingTop: "10px",
+      borderTop: "1px dashed light-dark(#BCC2CA, #454C56)", fontSize: "13px",
+      fontVariantNumeric: "tabular-nums",
+    });
+    const buttons = make("div", { flexWrap: "wrap", gap: "8px", marginTop: "12px" });
+    box.append(head, status, fields, buttons);
+    document.body.append(box);
+  }
+  const [, status, fields, buttons] = box.children;
+  status.textContent = now.charAt(0).toUpperCase() + now.slice(1);
+  status.style.color = error ? "light-dark(#C0172B, #FF7A7A)" : "";
+  const rows = Object.entries(stats);
+  fields.replaceChildren(...rows.flatMap(([k, v]) => [
+    make("dt", { fontWeight: "700", color: "light-dark(#4A5059, #B2B9C3)" }, k),
+    make("dd", { margin: "0", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }, String(v)),
+  ]));
+  fields.style.display = rows.length ? "grid" : "none";
+  buttons.replaceChildren(...actions.map(([label, onClick, signal]) => {
+    const link = typeof onClick !== "function";
+    const button = make(link ? "a" : "button", {
+      display: "inline-flex", alignItems: "center", boxSizing: "border-box",
+      minHeight: "32px", padding: "0 14px", borderRadius: "4px", cursor: "pointer",
+      font: "inherit", fontWeight: signal ? "700" : "600", textDecoration: "none",
+      border: `1px solid ${signal ? "light-dark(#15171A, #FFC629)" : "light-dark(#767E88, #7D8590)"}`,
+      background: signal ? "#FFC629" : "light-dark(#FFFFFF, #1A1D22)",
+      color: signal ? "#15171A" : "inherit",
+    }, label);
+    if (link) return Object.assign(button, onClick);
+    // one answer per question: the buttons go away on the first click
+    button.onclick = () => { buttons.replaceChildren(); onClick(); };
+    return button;
+  }));
+  buttons.style.display = actions.length ? "flex" : "none";
+  console.log(`whatsapp-extract: ${now}`);
+}
+
+// the card's own yes/no in place of confirm(): true = the signal button
+const ask = (now, stats, yes, no, more = []) => new Promise((resolve) =>
+  show(now, stats, { actions: [[yes, () => resolve(true), true], [no, () => resolve(false)], ...more] }));
+
 // the button WhatsApp renders above the first message while older history
 // stays on the phone; found by position, not by its localized text
 async function olderMessagesButton() {
@@ -149,12 +230,16 @@ async function olderMessagesButton() {
 // false = stopped early (phone offline or no button)
 async function loadWholeChat(chat) {
   const { loadEarlierMsgs } = window.require("WAWebChatLoadMessages");
+  const loaded = () => ({ "messages loaded": chat.msgs.length,
+    "back to": chat.msgs.length ? iso(chat.msgs.at(0).t).slice(0, 10) : "-" });
   for (;;) {
-    while ((await loadEarlierMsgs({ chat }))?.length) {}
+    show("loading this browser's history", loaded());
+    while ((await loadEarlierMsgs({ chat }))?.length) show("loading this browser's history", loaded());
     if (chat.msgs.msgLoadState.noEarlierMsgs) return true;
     const button = await olderMessagesButton();
     if (!button) return false;
     const oldest = chat.msgs.at(0)?.t;
+    show("asking the phone for older messages", loaded());
     button.click();
     let more = false;
     for (let s = 0; s < 30 && !more; s++) {
@@ -163,7 +248,6 @@ async function loadWholeChat(chat) {
       more = chat.msgs.at(0)?.t < oldest;
     }
     if (!more) return false;
-    console.log(`loaded ${chat.msgs.length} messages, back to ${iso(chat.msgs.at(0).t)}`);
   }
 }
 
@@ -190,23 +274,28 @@ async function imageBytes(m) {
 
 async function whatsappExtract() {
   if (typeof window.require !== "function")
-    throw new Error("run this in the console of an open web.whatsapp.com tab");
+    throw new Error("run this in an open web.whatsapp.com tab");
   const chat = window.require("WAWebCollections").Chat.getModelsArray().find((c) => c.active);
   if (!chat) throw new Error("open the chat first, then run this again");
   const complete = await loadWholeChat(chat);
-  if (!complete)
-    console.warn("older messages stay on the phone; exporting back to " +
-      `${chat.msgs.length ? iso(chat.msgs.at(0).t) : "nothing"}. Keep the phone online and run again for the rest.`);
   const seen = new Set(JSON.parse(localStorage.getItem(SEEN_KEY) || "[]"));
   const fresh = chat.msgs.getModelsArray().filter((m) => !seen.has(m.id.id));
   if (!fresh.length) return { file: null, note: "nothing new since the last export" };
-  if (!confirm(`Export ${fresh.length} new message(s) from "${chat.formattedTitle}" for clipshelf?`))
+  if (!await ask(`Export ${fresh.length} new message(s) for clipshelf?`, {
+    chat: chat.formattedTitle, "back to": chat.msgs.length ? iso(chat.msgs.at(0).t).slice(0, 10) : "-",
+    "whole chat": complete ? "yes" : "no: older messages stay on the phone",
+  }, "Export", "Cancel"))
     return { file: null, note: "cancelled" };
 
   const out = { links: {}, prompts: {} };
-  const done = [], skipped = [], failed = [];
+  const done = [], skipped = [], failed = [], failedIds = [];
   let bytes = 0, nItems = 0, full = false;
-  for (const m of fresh) {
+  const stats = () => ({
+    links: Object.keys(out.links).length, prompts: Object.keys(out.prompts).length,
+    "file size": `${(bytes / 1e6).toFixed(1)} MB`, skipped: skipped.length, failed: failed.length,
+  });
+  for (const [i, m] of fresh.entries()) {
+    show(`message ${i + 1} of ${fresh.length}${m.type === "image" ? ", downloading the image" : ""}`, stats());
     let rows;
     if (m.type !== "chat" && m.type !== "image") {
       skipped.push(`${m.type} ${iso(m.t)}`); // reported once, then marked done
@@ -214,11 +303,11 @@ async function whatsappExtract() {
     } else {
       let imageB64 = null;
       if (m.type === "image") {
-        console.log(`image ${iso(m.t)}`);
         try {
           imageB64 = new Uint8Array(await imageBytes(m)).toBase64();
         } catch (e) {
           failed.push(`image ${iso(m.t)}: ${e?.message ?? e}`); // not done: retried next run
+          failedIds.push(m.id.id);
           continue;
         }
       }
@@ -231,31 +320,57 @@ async function whatsappExtract() {
     done.push(m.id.id);
   }
 
-  let file = null;
+  let file = null, download = null;
   if (Object.keys(out.links).length || Object.keys(out.prompts).length) {
     file = `whatsapp-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.json`;
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: "application/json" }));
-    a.download = file;
-    a.click();
+    // shortcut: the blob URL lives until the tab reloads, so the card's
+    // link works after the run; revoke it if runs ever pile up
+    download = { href: URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)],
+      { type: "application/json" })), download: file };
+    Object.assign(document.createElement("a"), download).click();
     // ponytail: the browser never reports a blocked or cancelled save, so ask
-    if (!confirm(`Did your browser save ${file}? OK marks ${done.length} message(s) as ` +
-        "exported. Cancel exports them again next run."))
+    if (!await ask(`Did your browser save ${file}? "Saved" marks ${done.length} message(s) ` +
+        "as exported. \"Not saved\" exports them again next run.", stats(), "Saved", "Not saved",
+        [["Download", download]]))
       return { file: null, note: "not saved: nothing marked as exported" };
   }
   localStorage.setItem(SEEN_KEY, JSON.stringify([...seen, ...done]));
   const summary = {
     file, messages: done.length, links: Object.keys(out.links).length,
-    prompts: Object.keys(out.prompts).length, skipped, failed,
-    complete, budgetReached: full,
+    prompts: Object.keys(out.prompts).length, skipped, failed, failedIds,
+    complete, budgetReached: full, download,
   };
   console.log("whatsapp-extract:", summary);
   if (full) console.warn("budget reached (items or bytes): run again for the remaining messages");
   return summary;
 }
 
-if (typeof document !== "undefined")
-  whatsappExtract().catch((e) => console.error("whatsapp-extract:", e));
+// every end state offers the next run: after an error, a cancel, a full
+// file, or the phone's older messages
+const run = () => whatsappExtract().then(
+  (s) => show(s.note ?? "done", s.note ? {} : {
+    file: s.file ?? "none", messages: s.messages, links: s.links, prompts: s.prompts,
+    skipped: s.skipped.length, "failed (retried next run)": s.failed.length,
+    // distinct reasons without the "image <time>: " prefix: one bad module
+    // fails every image the same way
+    ...(s.failed.length && { "why it failed": [...new Set(
+      s.failed.map((f) => f.replace(/^\S+ \S+: /, "")))].slice(0, 3).join("\n") }),
+    "whole chat": s.complete ? "yes" : "no: keep the phone online and run again",
+    ...(s.budgetReached && { "file full": "run again for the rest" }),
+  }, { actions: [["Run again", run, true], ...(s.download ? [["Download", s.download]] : []),
+    // an image the phone no longer has fails with the same 404 on every
+    // run; on the user's click this marks it done without exporting it
+    ...(s.failedIds.length ? [[`Skip ${s.failedIds.length} failed`, () => {
+      const seen = JSON.parse(localStorage.getItem(SEEN_KEY) || "[]");
+      localStorage.setItem(SEEN_KEY, JSON.stringify([...new Set([...seen, ...s.failedIds])]));
+      show(`${s.failedIds.length} failed message(s) will not be tried again`, {},
+        { actions: [["Run again", run, true]] });
+    }]] : [])] }),
+  (e) => {
+    console.error("whatsapp-extract:", e);
+    show(`${e?.message ?? e}`, {}, { error: true, actions: [["Retry", run, true]] });
+  });
+if (typeof document !== "undefined") run();
 
 // self-test: node whatsapp-extract.js   (pure helpers, no WhatsApp needed)
 if (typeof document === "undefined" && typeof module !== "undefined") {
@@ -376,4 +491,28 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
     assert.deepStrictEqual(applyRows(cap("no url here"), out, 1, 1), [0, 2]);
   }
   console.log("whatsapp-extract self-test ok");
+  if (process.argv[2] === "bookmarklet") {
+    const fs = require("fs");
+    // the IIFE keeps a second click from redeclaring the top-level consts;
+    // void keeps the WhatsApp tab from navigating to the result
+    const href = "javascript:" + encodeURIComponent(
+      `void (() => {\n${fs.readFileSync(__filename, "utf8")}\n})();`);
+    fs.writeFileSync(require("path").join(__dirname, "whatsapp-bookmarklet.html"), `<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>clipshelf WhatsApp export bookmarklet</title>
+<body style="font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem">
+<h1>clipshelf WhatsApp export</h1>
+<ol>
+<li>Show the bookmarks bar (Ctrl+Shift+B).</li>
+<li>Drag this button to the bookmarks bar:
+<a href="${href}" style="display: inline-block; padding: .5rem 1rem; border-radius: .5rem; background: #25d366; color: #000; text-decoration: none; font-weight: 600">WhatsApp → clipshelf</a></li>
+<li>Open the chat in web.whatsapp.com, then click the bookmark.</li>
+<li>Import the downloaded file in clipshelf: Add → Import.</li>
+</ol>
+<p>Each run exports only messages that the earlier runs did not export.
+After you change <code>whatsapp-extract.js</code>, run
+<code>node whatsapp-extract.js bookmarklet</code> again and replace the bookmark.</p>
+</body></html>
+`);
+    console.log("wrote whatsapp-bookmarklet.html");
+  }
 }
