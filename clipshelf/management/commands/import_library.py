@@ -66,5 +66,8 @@ class Command(BaseCommand):
                 f"{result['collection_id']} (interpret_cmd recorded, not activated)")
         else:
             self.stdout.write(
-                f"unchanged: identical input already imported "
+                f"unchanged: accepted import data already imported "
                 f"(digest={result['digest'][:16]}, counts={counts})")
+        refused = manifest["refused"]
+        if refused:
+            self.stdout.write(f"refused URLs: {json.dumps(refused)}")

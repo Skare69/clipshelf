@@ -485,7 +485,8 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
     ValidationError for rejected payloads; returns a result dict.
     Links without media are not fetched here: their jobs start pending and
     the job loop fetches them, as for a capture.
-    A URL the server refuses skips its item; the manifest names it.
+    The import skips items with refused URLs and excludes them from its digest.
+    The manifest reports refusals for the current upload, even on replay.
     """
     if not isinstance(items, list):
         raise ValidationError("import payload must be a list of items")
@@ -521,14 +522,19 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
         # only repeat the stored record's own destination, otherwise the
         # requested collection would silently receive nothing. Records with
         # no stored destination fail closed.
-        stored = (existing.manifest or {}).get("collection_id")
+        prior_manifest = existing.manifest or {}
+        stored = prior_manifest.get("collection_id")
         if not isinstance(stored, str) or not stored:
             stored = _cli_record_destination(user, digest)
         if stored != str(collection.id):
             raise ValidationError(
                 "file was already imported to a different collection",
                 code="conflict")
-        return {"created": False, "digest": digest, "manifest": existing.manifest,
+        # A staged replay reports refusals without copying the prior file's data.
+        manifest = dict(prior_manifest) if record is None else {}
+        manifest["counts"] = {**manifest.get("counts", {}), "refused": len(refused)}
+        manifest["refused"] = refused
+        return {"created": False, "digest": digest, "manifest": manifest,
                 "notice": notice, "collection_id": str(collection.id)}
 
     staging = _data("staging", f"import-{uuid.uuid4().hex}")
@@ -580,8 +586,7 @@ def _dedupe(items, removed_keys):
     """Exact-duplicate and removal suppression across both recognized key
     forms: a cased URL must match a legacy all-lowercase seen/removed key.
 
-    Returns (items, refused); refused holds the verbatim URL of every item
-    the server refuses, for the manifest's warning list.
+    Return the accepted items and the first 200 characters of each refused URL.
     """
     seen_keys = set()
     refused = []
@@ -589,7 +594,7 @@ def _dedupe(items, removed_keys):
     for item in items:
         url = _url_item(item)
         if url is None:
-            refused.append(str(item["url"]))
+            refused.append(str(item["url"])[:200])
             continue
         key = publication.link_key(url)
         keys = publication.link_keys(key)
@@ -664,7 +669,7 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin,
         },
         "media_files": files_record["files"],
         "missing_media": files_record["missing"],
-        "refused": [str(url)[:200] for url in refused],
+        "refused": refused or [],
         "seen": seen,  # verbatim: includes redirect aliases recorded as seen
         "removed": sorted(removed_keys),
         "legacy_settings": {"interpret_cmd_recorded_only": True},

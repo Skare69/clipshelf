@@ -979,8 +979,12 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
 
     def test_digest_replay_finalizes_the_claimed_record(self):
         items = [{"url": "https://example.com/replayed", "title": "Legacy clip"}]
-        cli = self._cli_import(items)
-        record = self._staged_replay_record(items, self.personal)
+        cli_refused = "ftp://example.com/cli-refused"
+        staged_refused = "ftp://example.com/staged-refused"
+        cli = self._cli_import([*items, {"url": cli_refused}])
+        self.assertEqual(cli["manifest"]["refused"], [cli_refused])
+        record = self._staged_replay_record(
+            [*items, {"url": staged_refused}], self.personal)
         # One coordinator pass: claim the record, hit the digest replay in
         # import_items, and still reach the terminal state.
         self.run_worker()
@@ -1003,6 +1007,12 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
                 now=timezone.now() + timedelta(
                     days=worker.STAGING_RETENTION_DAYS + 1))
         self.assertIn(spool, eligible)
+        staged_manifest = record.manifest["result"]["manifest"]
+        self.assertEqual(staged_manifest["refused"], [staged_refused])
+        self.assertEqual(staged_manifest["counts"]["refused"], 1)
+        cli_record = models.ImportRecord.objects.get(
+            user=self.user, input_digest=cli["digest"])
+        self.assertEqual(cli_record.manifest["refused"], [cli_refused])
 
     def test_digest_replay_to_another_collection_conflicts(self):
         items = [{"url": "https://example.com/elsewhere", "title": "Legacy clip"}]
@@ -1189,7 +1199,7 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
             # one "done" writer; a fake engine must stamp it to complete.
             record.update_manifest({"status": models.ImportRecord.Status.DONE,
                                     "result": {"counts": {}}})
-            return {"counts": {}}
+            return {"created": True, "counts": {}}
 
         with override_settings(DATA_DIR=str(self.tmp)), \
                 mock.patch.object(worker, "_concurrency", lambda: concurrency), \

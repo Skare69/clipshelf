@@ -150,6 +150,49 @@ class ManifestTests(MigrationMixin, TestCase):
         self.assertEqual(result["counts"]["entries"], 1)
         self.assertEqual(models.Entry.objects.count(), 1)
 
+    def test_command_reports_only_current_refusals_on_canonical_replay(self):
+        accepted = "https://github.com/a/b"
+        first_refused = "https://[x"
+        second_refused = "https://[y"
+        self.library = {"links": {accepted: {}, first_refused: {}}}
+        self.write_library()
+        first = self.run_import_command()
+        record = models.ImportRecord.objects.get(user=self.user)
+
+        self.library = {"links": {accepted: {}, second_refused: {}}}
+        self.write_library()
+        second = self.run_import_command()
+
+        self.assertTrue(second.startswith("unchanged:"))
+        prefix = "refused URLs: "
+        for output, refused in ((first, first_refused), (second, second_refused)):
+            with self.subTest(refused=refused):
+                self.assertRegex(output, r"counts=\{[^}\n]*'refused': 1[,}]")
+                self.assertEqual([
+                    json.loads(line.removeprefix(prefix))
+                    for line in output.splitlines() if line.startswith(prefix)
+                ], [[refused]])
+        self.assertEqual(list(models.Entry.objects.values_list("key", flat=True)), [accepted])
+        self.assertEqual(models.ImportRecord.objects.count(), 1)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["refused"], [first_refused])
+
+    def test_empty_canonical_import_replays_report_current_refusals(self):
+        empty = {"prompts": [], "seen": {}, "removed": {}}
+        refused = "https://[x"
+        first = self.direct_import(items=[], **empty)
+        with_refusal = self.direct_import(items=[{"url": refused}], **empty)
+        without_refusal = self.direct_import(items=[], **empty)
+
+        self.assertTrue(first["created"])
+        for replay, urls in ((with_refusal, [refused]), (without_refusal, [])):
+            with self.subTest(refused=urls):
+                self.assertEqual(replay["digest"], first["digest"])
+                self.assertFalse(replay["created"])
+                self.assertEqual(replay["manifest"]["counts"]["refused"], len(urls))
+                self.assertEqual(replay["manifest"]["refused"], urls)
+        self.assertFalse(models.Entry.objects.exists())
+
     def test_dry_run_leaves_settings_unactivated(self):
         self.run_import_command("--dry-run")
         self.assertFalse(services.get_settings().llm_base_url,

@@ -480,6 +480,7 @@ def _run_import(record, say=None):
                 "status": models.ImportRecord.Status.DONE,
                 "completed_at": timezone.now().isoformat(),
                 "result": {"created": False, "digest": result.get("digest"),
+                           "manifest": result["manifest"],
                            "note": "already imported under a prior record"}})
         except Exception:
             log.exception("import %s: status write failed; status unchanged",
