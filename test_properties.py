@@ -17,6 +17,7 @@ import gzip
 import io
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -937,11 +938,11 @@ def prop_url_form_case(rng):
 
 
 def prop_rate_env_validator(rng):
-    """settings._env_rate accepts exactly the per-user rate strings allauth
-    parses: accepted implies allauth's parse_rate succeeds with per="user";
-    anything allauth refuses is refused with ImproperlyConfigured, never a
-    silent default. The candidate travels in the environment, the real
-    code path, never as the default argument."""
+    """An accepted rate has per-user scope and a finite, positive duration.
+
+    Allauth supplies the parsed duration. Invalid environment values cause
+    ImproperlyConfigured instead of a default.
+    """
     from allauth.core.internal import ratelimit as allauth_ratelimit
 
     def validate(raw):
@@ -966,6 +967,7 @@ def prop_rate_env_validator(rng):
         parsed = allauth_ratelimit.parse_rate(raw)
         assert validate(raw) == raw, raw
         assert parsed.per == "user" and parsed.amount == int(amount), (raw, parsed)
+        assert math.isfinite(parsed.duration) and parsed.duration > 0, (raw, parsed)
 
     # Mutations of a valid string: every scope the six budgets cannot run
     # (they are per-user) and every shape allauth refuses must be refused.
@@ -983,9 +985,8 @@ def prop_rate_env_validator(rng):
     ):
         assert refused(raw), raw
 
-    # Random junk: refusal must agree with allauth's parser in the strict
-    # direction (allauth-unparseable implies refused; accepted implies
-    # allauth parses it as per-user).
+    # Random junk: values allauth cannot parse must fail. Accepted values
+    # must have per-user scope and a finite, positive duration.
     alphabet = "/0123456789.smhduserkey ip"
     for _ in range(RUNS):
         junk = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
@@ -999,6 +1000,23 @@ def prop_rate_env_validator(rng):
             if refused(junk):
                 continue
             assert parsed.per == "user", (junk, parsed)
+            assert math.isfinite(parsed.duration) and parsed.duration > 0, (junk, parsed)
+
+    # All four windows have valid syntax. The day multiplier is finite
+    # until allauth converts the window to seconds.
+    for _ in range(RUNS):
+        amount = rng.randint(1, 999)
+        unit = rng.choice("smhd")
+        for window in (
+            f"0.{'0' * rng.randint(1, 32)}{unit}",
+            f"{10 ** rng.randint(309, 320)}s",
+            f"{10 ** rng.randint(306, 308)}d",
+            f"0.{'0' * rng.randint(324, 350)}1{unit}",
+        ):
+            raw = f"{amount}/{window}/user"
+            parsed = allauth_ratelimit.parse_rate(raw)
+            assert parsed.duration == 0 or math.isinf(parsed.duration), (raw, parsed)
+            assert refused(raw), raw
 
 
 PROPERTIES = [

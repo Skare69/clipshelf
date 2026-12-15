@@ -1980,16 +1980,16 @@ class CaptureTests(ApiTestCase):
         self.assertEqual(other.status_code, 201)
         self.assertEqual(Capture.objects.filter(user=self.bob).count(), 1)
 
-    def test_capture_rate_1_per_hour_answers_429_on_the_second_post(self):
-        # The acceptance case for the env-configured rate: at 1/h/user the
-        # second distinct capture POST answers 429 and creates nothing.
-        with override_settings(CLIPSHELF_CAPTURE_RATE="1/h/user"):
-            alice = self._login(self.alice)
-            first = self._post_capture(alice, self._capture_body(self.alice))
-            second = self._post_capture(alice, self._capture_body(self.alice))
-        self.assertEqual(first.status_code, 201)
-        self.assertEqual(second.status_code, 429)
-        self.assertEqual(Capture.objects.filter(user=self.alice).count(), 1)
+    def test_capture_rate_answers_429_on_the_second_post(self):
+        # Each rate starts with a separate user's budget and no captures.
+        for rate, user in (("1/h/user", self.alice), ("1/0.5h/user", self.bob)):
+            with self.subTest(rate=rate), override_settings(CLIPSHELF_CAPTURE_RATE=rate):
+                client = self._login(user)
+                first = self._post_capture(client, self._capture_body(user))
+                second = self._post_capture(client, self._capture_body(user))
+                self.assertEqual(first.status_code, 201)
+                self.assertEqual(second.status_code, 429)
+                self.assertEqual(Capture.objects.filter(user=user).count(), 1)
 
     def test_resend_of_accepted_capture_skips_the_budget(self):
         # The Android outbox retries a timed-out POST with the same
@@ -3464,12 +3464,18 @@ class RateEnvSettingsTests(TestCase):
         })
 
     def test_exported_value_lands_in_settings(self):
-        out = self._boot_settings(CLIPSHELF_CAPTURE_RATE="1/h/user")
+        for rate in ("1/h/user", "1/0.5h/user"):
+            with self.subTest(rate=rate):
+                out = self._boot_settings(CLIPSHELF_CAPTURE_RATE=rate)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                rates = json.loads(out.stdout)
+                self.assertEqual(rates["CLIPSHELF_CAPTURE_RATE"], rate)
+                self.assertEqual(rates["CLIPSHELF_JOB_RETRY_RATE"], "20/h/user")
+
+    def test_blank_rate_boots_with_the_documented_default(self):
+        out = self._boot_settings(CLIPSHELF_CAPTURE_RATE="")
         self.assertEqual(out.returncode, 0, out.stderr)
-        rates = json.loads(out.stdout)
-        self.assertEqual(rates["CLIPSHELF_CAPTURE_RATE"], "1/h/user")
-        # Only the exported name moves; the others keep their defaults.
-        self.assertEqual(rates["CLIPSHELF_JOB_RETRY_RATE"], "20/h/user")
+        self.assertEqual(json.loads(out.stdout)["CLIPSHELF_CAPTURE_RATE"], "30/h/user")
 
     def test_invalid_rate_stops_the_boot(self):
         # The reported defect was a silent no-op; an invalid value must fail
@@ -3478,6 +3484,13 @@ class RateEnvSettingsTests(TestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("CLIPSHELF_CAPTURE_RATE", out.stderr)
         self.assertIn("ImproperlyConfigured", out.stderr)
+
+    def test_zero_rate_window_stops_the_boot(self):
+        for rate in ("1/0s/user", "1/0.0h/user"):
+            with self.subTest(rate=rate):
+                out = self._boot_settings(CLIPSHELF_CAPTURE_RATE=rate)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn("ImproperlyConfigured: CLIPSHELF_CAPTURE_RATE", out.stderr)
 
 
 class SqliteFloorTests(TestCase):

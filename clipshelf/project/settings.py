@@ -7,6 +7,7 @@ CLIPSHELF_CSRF=1 and CLIPSHELF_ORIGIN; browser forms always check the CSRF
 token (accounts.py, setup.py). One web process + one worker
 coordinator; caches are process-local on purpose (see CACHES).
 """
+import math
 import os
 import re
 import sqlite3
@@ -250,18 +251,24 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
 # refused, because these budgets are per-user and an IP scope would
 # silently collapse a LAN behind one proxy address into one bucket.
 # An invalid value stops the boot instead of silently keeping the default.
-_RATE_PATTERN = re.compile(r"^\d+/(?:\d+(?:\.\d+)?)?[smhd]/user$")
+_RATE_PATTERN = re.compile(r"^\d+/(\d+(?:\.\d+)?)?([smhd])/user$")
+_RATE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 def _env_rate(name, default):
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
-    if not _RATE_PATTERN.match(raw):
+    match = _RATE_PATTERN.match(raw)
+    if not match:
         raise ImproperlyConfigured(
             f"{name} must be a rate string \"count/period/user\" such as "
             f"\"30/h/user\" (period s, m, h or d); got {raw!r}."
         )
+    multiplier, unit = match.groups()
+    seconds = float(multiplier or "1") * _RATE_UNIT_SECONDS[unit]
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ImproperlyConfigured(f"{name} must have a finite, positive rate window.")
     return raw
 
 
