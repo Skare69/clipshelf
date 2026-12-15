@@ -518,6 +518,21 @@ dialog .field select{width:100%}
   .rside .date{text-align:left;min-width:0}
   #addDlg,dialog.sheet{width:100%;max-width:100%;height:100%;max-height:100%;margin:0;border:0;border-radius:0;
     padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
+  /* ui-ux-check 13: 44x44 hit targets on touch layouts. Controls with a visible
+     box grow to 44px; tag chips keep their 24px look and take a ::before hit
+     area instead: the inset sits on the padding box (the chip border eats 1px
+     each way), so -11px puts the hit area 10px past the border box, 44px tall.
+     The toolbar rules cover the controls that the Filters button opens on
+     phones and that tablets show directly. */
+  .colsel{height:44px}
+  .btn.small.filters{min-height:44px}
+  .acts .btn{min-height:44px}
+  .catrow button{min-height:44px}
+  .seg button{min-height:44px}
+  .seg button.ico{min-width:44px}
+  .toolbar select{height:44px}
+  button.tag{position:relative}
+  button.tag::before{content:"";position:absolute;inset:-11px -2px}
 }
 @media (max-width:520px){
   .brand-name,.key{display:none}
