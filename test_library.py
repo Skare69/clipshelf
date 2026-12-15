@@ -1980,6 +1980,26 @@ class CaptureTests(ApiTestCase):
         self.assertEqual(other.status_code, 201)
         self.assertEqual(Capture.objects.filter(user=self.bob).count(), 1)
 
+    def test_resend_of_accepted_capture_skips_the_budget(self):
+        # The Android outbox retries a timed-out POST with the same
+        # client_request_id and treats 429 as a retry reason. The resend
+        # replays the accepted capture and must not spend the budget, or
+        # the replay would answer 429 for work the server already accepted.
+        with override_settings(CLIPSHELF_CAPTURE_RATE="1/h/user"):
+            alice = self._login(self.alice)
+            body = self._capture_body(self.alice)
+            first = self._post_capture(alice, body)
+            self.assertEqual(first.status_code, 201)
+            resend = self._post_capture(alice, body)
+            self.assertEqual(resend.status_code, 200)
+            self.assertEqual(
+                resend.json()["receipt"]["id"], first.json()["receipt"]["id"])
+            # The resend spent nothing: the next distinct capture still
+            # answers 429, and only one capture exists.
+            over = self._post_capture(alice, self._capture_body(self.alice))
+        self.assertEqual(over.status_code, 429)
+        self.assertEqual(Capture.objects.filter(user=self.alice).count(), 1)
+
     def test_retry_budget_answers_429_without_requeue(self):
         alice = self._login(self.alice)
         response = self._post_capture(
@@ -3183,6 +3203,65 @@ class ImportTests(ApiTestCase):
             len(os.listdir(os.path.join(os.path.realpath(self._data_dir()),
                                         "staging"))),
             2,
+        )
+
+    def test_resend_of_accepted_import_skips_the_budget(self):
+        # Same fix as the capture budget: the outbox retry of a timed-out
+        # upload replays the accepted record and must not spend the budget.
+        with override_settings(CLIPSHELF_IMPORT_RATE="1/h/user"):
+            alice = self._login(self.alice)
+            content = json.dumps(
+                [{"id": "1", "desc": "clip one",
+                  "url": "https://example.com/clip-one"}]
+            ).encode()
+            crid = str(uuid.uuid4())
+            first = self._post_import(alice, content, crid=crid)
+            self.assertEqual(first.status_code, 201)
+            record_id = first.json()["import"]["id"]
+            resend = self._post_import(alice, content, crid=crid)
+            self.assertEqual(resend.status_code, 200)
+            self.assertEqual(resend.json()["import"]["id"], record_id)
+            # The resend spent nothing: the next distinct upload still
+            # answers 429, and its refused spool is unlinked (the sweep
+            # only reaches files a record names).
+            over = self._post_import(
+                alice,
+                json.dumps(
+                    [{"id": "9", "url": "https://example.com/clip-9"}]
+                ).encode(),
+            )
+        self.assertEqual(over.status_code, 429)
+        self.assertEqual(ImportRecord.objects.count(), 1)
+        self.assertEqual(
+            len(os.listdir(os.path.join(os.path.realpath(self._data_dir()),
+                                        "staging"))),
+            1,
+        )
+
+    def test_errored_reupload_still_spends_the_budget(self):
+        # A re-queued import runs the worker again, so it is new work: the
+        # budget gate stays on the requeue path, not only on first
+        # admission.
+        with override_settings(CLIPSHELF_IMPORT_RATE="1/h/user"):
+            alice = self._login(self.alice)
+            content = json.dumps(
+                [{"id": "1", "desc": "clip one",
+                  "url": "https://example.com/clip-one"}]
+            ).encode()
+            self.assertEqual(self._post_import(alice, content).status_code, 201)
+            record = ImportRecord.objects.get()
+            record.manifest["status"] = "error"
+            record.manifest["error"] = "offline"
+            record.save(update_fields=["manifest"])
+            retry = self._post_import(alice, content)
+        self.assertEqual(retry.status_code, 429)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "error")
+        # The refused retry leaves no spool of its own behind.
+        self.assertEqual(
+            len(os.listdir(os.path.join(os.path.realpath(self._data_dir()),
+                                        "staging"))),
+            1,
         )
 
 

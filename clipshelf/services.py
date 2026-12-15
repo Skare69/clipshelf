@@ -130,12 +130,12 @@ def destination_for(user, requested_id):
 # Capture intake
 # ---------------------------------------------------------------------------
 
-def accept_capture(user, client_request_id, text, collection_id, follow=None):
-    """Validate and durably accept a capture: one transaction writes the
-    receipt and queued jobs. Identical retries return the existing capture
-    unchanged (created=False); conflicting reuse of the request ID raises
-    ValidationError(code="conflict"). follow records followed-source
-    provenance on the capture (null for ordinary captures)."""
+def capture_intake(user, client_request_id, text):
+    """Validate capture intake and resolve the replay: returns (existing,
+    request_id, request_hash, urls), where existing is the Capture a
+    same-payload retry replays and None admits a new capture. Raises the
+    same ValidationError codes as accept_capture, including conflict when
+    the request id was already used for different content."""
     if not isinstance(text, str) or not text.strip():
         raise ValidationError({"text": "Text is required."}, code="invalid")
     encoded = text.encode("utf-8")
@@ -153,7 +153,33 @@ def accept_capture(user, client_request_id, text, collection_id, follow=None):
 
     existing = Capture.objects.filter(user=user, client_request_id=request_id).first()
     if existing is not None:
-        return _replay(existing, request_hash)
+        # Raises conflict when the payload differs; the same payload replays.
+        _replay(existing, request_hash)
+    return existing, request_id, request_hash, urls
+
+
+def capture_replay(user, client_request_id, text):
+    """The accepted capture this POST replays, or None when it may create
+    new work. The capture budget spends only when this returns None: the
+    Android outbox retries a timed-out POST with the same
+    client_request_id, and that resend must replay without spending."""
+    existing, _request_id, _request_hash, _urls = capture_intake(
+        user, client_request_id, text
+    )
+    return existing
+
+
+def accept_capture(user, client_request_id, text, collection_id, follow=None):
+    """Validate and durably accept a capture: one transaction writes the
+    receipt and queued jobs. Identical retries return the existing capture
+    unchanged (created=False); conflicting reuse of the request ID raises
+    ValidationError(code="conflict"). follow records followed-source
+    provenance on the capture (null for ordinary captures)."""
+    existing, request_id, request_hash, urls = capture_intake(
+        user, client_request_id, text
+    )
+    if existing is not None:
+        return existing, False
 
     collection, notice = destination_for(user, collection_id)
     requested = _requested_uuid(collection_id)

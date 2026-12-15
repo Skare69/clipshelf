@@ -713,25 +713,32 @@ def api_captures(request):
             "count": captures.count(),
         })
 
-    # Every capture creates a Job the worker bills to the operator's LLM
-    # key, so each POST spends one per-user budget before any body is
-    # parsed. Same machinery as the invite and tag-suggestion budgets.
-    allowed = ratelimit.consume(
-        request,
-        app="clipshelf",
-        action="capture",
-        config={"capture": getattr(
-            settings, "CLIPSHELF_CAPTURE_RATE", "30/h/user")},
-        user=user,
-    )
-    if not allowed:
-        raise ApiError(429, detail="too many captures; try again soon")
     body = json_body(request)
     request_id = _uuid_or_400(body.get("client_request_id"), "client_request_id")
     _check_identity(body, user)
     collection_id = body.get("collection_id") or None
     try:
-        # services.accept_capture is the sole text/URL policy authority.
+        # services.accept_capture is the sole text/URL policy authority; its
+        # intake (services.capture_replay) runs before the budget. Every new
+        # capture creates a Job the worker bills to the operator's LLM key,
+        # so each create spends one per-user budget; same machinery as the
+        # invite and tag-suggestion budgets. A resend of an accepted request
+        # replays the existing capture and spends nothing: the Android
+        # outbox retries a timed-out POST with the same client_request_id,
+        # and that retry must not drive the replay against the budget into
+        # a 429.
+        replay = services.capture_replay(user, request_id, body.get("text"))
+        if replay is None:
+            allowed = ratelimit.consume(
+                request,
+                app="clipshelf",
+                action="capture",
+                config={"capture": getattr(
+                    settings, "CLIPSHELF_CAPTURE_RATE", "30/h/user")},
+                user=user,
+            )
+            if not allowed:
+                raise ApiError(429, detail="too many captures; try again soon")
         capture, created = services.accept_capture(
             user,
             str(request_id),
@@ -823,19 +830,6 @@ def _import_replay(record, spooled):
 @accounts.api_multipart
 def api_import(request):
     user = request.user
-    # An admitted import queues one job per URL-only item and the job
-    # loop interprets each on the operator's LLM key, so every upload
-    # spends the same kind of per-user budget as a capture POST.
-    allowed = ratelimit.consume(
-        request,
-        app="clipshelf",
-        action="import",
-        config={"import": getattr(
-            settings, "CLIPSHELF_IMPORT_RATE", "10/h/user")},
-        user=user,
-    )
-    if not allowed:
-        raise ApiError(429, detail="too many imports; try again soon")
     upload = request.FILES.get("file")
     if upload is None:
         raise ApiError(400, detail="multipart file required")
@@ -876,6 +870,24 @@ def api_import(request):
         )
         if existing is not None and not requeue:
             return _import_replay(existing, spooled)
+
+        # New work only: a first admission or an errored record's re-run
+        # queues one job per URL-only item the worker interprets on the
+        # operator's LLM key, so it spends the per-user budget here, after
+        # the digest replay above. A resend of an accepted import replays
+        # without spending, so the outbox retry of a timed-out upload
+        # cannot drive the replay into a 429. A refused upload must not
+        # leave its spool behind; the handler below unlinks it.
+        allowed = ratelimit.consume(
+            request,
+            app="clipshelf",
+            action="import",
+            config={"import": getattr(
+                settings, "CLIPSHELF_IMPORT_RATE", "10/h/user")},
+            user=user,
+        )
+        if not allowed:
+            raise ApiError(429, detail="too many imports; try again soon")
 
         with open(spooled, "rb") as fh:
             imports.check_element_budget(fh)
