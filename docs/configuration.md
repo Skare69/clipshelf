@@ -30,6 +30,30 @@ one request cannot buffer more than that bound into a temp file. Raise the
 ceiling only together with the memory headroom for one import (see
 [operations.md](operations.md)).
 
+## Rate limits
+
+Six POST endpoints spend a per-user budget before they queue work that is
+billed to the operator's LLM key (see
+[operations.md](operations.md#llm-request-rate-limits)). Each budget is an
+environment variable holding a rate string `count/period/user`; the period
+is one of `s`, `m`, `h`, `d`, for example `30/h/user`:
+
+| Variable | Default | Spends one count per |
+| --- | --- | --- |
+| `CLIPSHELF_CAPTURE_RATE` | `30/h/user` | capture POST |
+| `CLIPSHELF_JOB_RETRY_RATE` | `20/h/user` | "Try again" press |
+| `CLIPSHELF_IMPORT_RATE` | `10/h/user` | import upload POST |
+| `CLIPSHELF_FOLLOW_RATE` | `10/h/user` | follow create POST |
+| `CLIPSHELF_COLLECTION_INVITE_RATE` | `20/h/user` | collection member invite |
+| `CLIPSHELF_SUGGEST_TAGS_RATE` | `3/m/user` | tag suggestion |
+
+Blank behaves as unset. An invalid value stops the boot with an error that
+names the variable: the server never silently keeps the default. The counts
+share the process-local cache, so like every limit in this image they are
+per process and reset on restart (see
+[operations.md](operations.md#llm-request-rate-limits)). An over-budget
+request answers HTTP 429.
+
 ## CLIPSHELF_WHISPER_MODEL
 
 `CLIPSHELF_WHISPER_MODEL` selects a local Whisper model file for videos without

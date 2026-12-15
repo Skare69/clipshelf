@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import unittest.mock as mock
 import zlib
 from pathlib import Path, PureWindowsPath
 from urllib.parse import quote, urlsplit
@@ -40,13 +41,14 @@ django.setup()
 
 from allauth.account.models import EmailAddress
 from django.contrib.auth import get_user_model
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.test import Client
 from django.test import runner as test_runner
 from django.test import utils as test_utils
 
 from clipshelf import acquisition, admin_views, follows, imports, interpretation
 from clipshelf import lib, models, network, services
+from clipshelf.project import settings as project_settings
 from clipshelf.api import ApiError, json_body
 
 
@@ -934,6 +936,71 @@ def prop_url_form_case(rng):
     ) != interpretation._url_form("https://github.com/o/r/readme.md")
 
 
+def prop_rate_env_validator(rng):
+    """settings._env_rate accepts exactly the per-user rate strings allauth
+    parses: accepted implies allauth's parse_rate succeeds with per="user";
+    anything allauth refuses is refused with ImproperlyConfigured, never a
+    silent default. The candidate travels in the environment, the real
+    code path, never as the default argument."""
+    from allauth.core.internal import ratelimit as allauth_ratelimit
+
+    def validate(raw):
+        with mock.patch.dict(os.environ, {"CLIPSHELF_TEST_RATE": raw}):
+            return project_settings._env_rate("CLIPSHELF_TEST_RATE", "unset")
+
+    def refused(raw):
+        try:
+            validate(raw)
+        except ImproperlyConfigured:
+            return True
+        return False
+
+    # Valid shapes: non-negative integer count, s/m/h/d period with an
+    # optional float multiplier, per-user scope.
+    amount = dur = unit = ""
+    for _ in range(RUNS):
+        amount = rng.choice(["0", "1", "3", "10", "30", str(rng.randint(0, 999))])
+        dur = rng.choice(["", "1", "2", "0.5", str(rng.randint(1, 720))])
+        unit = rng.choice("smhd")
+        raw = f"{amount}/{dur}{unit}/user"
+        parsed = allauth_ratelimit.parse_rate(raw)
+        assert validate(raw) == raw, raw
+        assert parsed.per == "user" and parsed.amount == int(amount), (raw, parsed)
+
+    # Mutations of a valid string: every scope the six budgets cannot run
+    # (they are per-user) and every shape allauth refuses must be refused.
+    base = f"{amount}/{dur}{unit}/user"
+    for raw in (
+        base.replace("/user", ""),
+        base.replace("/user", "/ip"),
+        base.replace("/user", "/key"),
+        base.replace("/user", "/users"),
+        f"-{amount}/{dur}{unit}/user",
+        f"{amount}x/{dur}{unit}/user",
+        f"{amount}/{dur}w/user",
+        f"{amount}/{dur}{unit}/user/extra",
+        f"{amount}/{dur}{unit}",
+    ):
+        assert refused(raw), raw
+
+    # Random junk: refusal must agree with allauth's parser in the strict
+    # direction (allauth-unparseable implies refused; accepted implies
+    # allauth parses it as per-user).
+    alphabet = "/0123456789.smhduserkey ip"
+    for _ in range(RUNS):
+        junk = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
+        if not junk:
+            continue
+        try:
+            parsed = allauth_ratelimit.parse_rate(junk)
+        except ValueError:
+            assert refused(junk), junk
+        else:
+            if refused(junk):
+                continue
+            assert parsed.per == "user", (junk, parsed)
+
+
 PROPERTIES = [
     ("norm", prop_norm),
     ("legacy_media_path", prop_legacy_media_path),
@@ -946,6 +1013,7 @@ PROPERTIES = [
     ("validated", prop_validated),
     ("validate_url", prop_validate_url),
     ("url_form_case", prop_url_form_case),
+    ("rate_env_validator", prop_rate_env_validator),
     ("profile_url", prop_profile_url),
     ("profile_url_fixed_point", prop_profile_url_fixed_point),
     ("list_profile_posts", prop_list_profile_posts),

@@ -8,6 +8,7 @@ token (accounts.py, setup.py). One web process + one worker
 coordinator; caches are process-local on purpose (see CACHES).
 """
 import os
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -239,6 +240,41 @@ CLIPSHELF_MAX_IMPORT_BYTES = int(
 DATA_UPLOAD_MAX_MEMORY_SIZE = CLIPSHELF_MAX_IMPORT_BYTES
 FILE_UPLOAD_MAX_MEMORY_SIZE = CLIPSHELF_MAX_IMPORT_BYTES
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
+
+# --- Per-user request budgets: env-overridable rate limits ---
+# Six views spend a per-user budget through allauth's ratelimit machinery
+# (allauth.core.internal.ratelimit, consumed in clipshelf/views.py). The
+# values are allauth rate strings "count/period/user". Blank behaves as
+# unset: compose.yaml passes "" when the .env omits it. Deliberately
+# stricter than allauth's parser: "30/h" (per-IP) and "ip"/"key" scopes are
+# refused, because these budgets are per-user and an IP scope would
+# silently collapse a LAN behind one proxy address into one bucket.
+# An invalid value stops the boot instead of silently keeping the default.
+_RATE_PATTERN = re.compile(r"^\d+/(?:\d+(?:\.\d+)?)?[smhd]/user$")
+
+
+def _env_rate(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not _RATE_PATTERN.match(raw):
+        raise ImproperlyConfigured(
+            f"{name} must be a rate string \"count/period/user\" such as "
+            f"\"30/h/user\" (period s, m, h or d); got {raw!r}."
+        )
+    return raw
+
+
+CLIPSHELF_CAPTURE_RATE = _env_rate("CLIPSHELF_CAPTURE_RATE", "30/h/user")
+CLIPSHELF_JOB_RETRY_RATE = _env_rate("CLIPSHELF_JOB_RETRY_RATE", "20/h/user")
+CLIPSHELF_IMPORT_RATE = _env_rate("CLIPSHELF_IMPORT_RATE", "10/h/user")
+CLIPSHELF_FOLLOW_RATE = _env_rate("CLIPSHELF_FOLLOW_RATE", "10/h/user")
+CLIPSHELF_COLLECTION_INVITE_RATE = _env_rate(
+    "CLIPSHELF_COLLECTION_INVITE_RATE", "20/h/user"
+)
+CLIPSHELF_SUGGEST_TAGS_RATE = _env_rate(
+    "CLIPSHELF_SUGGEST_TAGS_RATE", "3/m/user"
+)
 
 # --- Email: console backend until real SMTP is configured ---
 _SMTP_HOST = os.environ.get("CLIPSHELF_SMTP_HOST", "")

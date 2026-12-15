@@ -203,8 +203,9 @@ can queue. A capture holds up to 50 URLs (`MAX_URLS`,
 (`MAX_IMPORT_ITEMS`). A full backfill of a new follow queues up to 200
 posts (`PROFILE_LIST_MAX`, `clipshelf/acquisition.py`).
 
-An over-budget request answers HTTP 429 and admits no work. The values
-are code defaults read with `getattr` in `clipshelf/views.py`. The token
+An over-budget request answers HTTP 429 and admits no work. The values are
+environment variables with the defaults above; the rate-string grammar and
+the two older budgets are in [configuration.md](configuration.md#rate-limits). The token
 counters have no spending limit; sum the job rows yourself when you need
 a per-user daily figure.
 

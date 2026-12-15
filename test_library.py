@@ -1980,6 +1980,17 @@ class CaptureTests(ApiTestCase):
         self.assertEqual(other.status_code, 201)
         self.assertEqual(Capture.objects.filter(user=self.bob).count(), 1)
 
+    def test_capture_rate_1_per_hour_answers_429_on_the_second_post(self):
+        # The acceptance case for the env-configured rate: at 1/h/user the
+        # second distinct capture POST answers 429 and creates nothing.
+        with override_settings(CLIPSHELF_CAPTURE_RATE="1/h/user"):
+            alice = self._login(self.alice)
+            first = self._post_capture(alice, self._capture_body(self.alice))
+            second = self._post_capture(alice, self._capture_body(self.alice))
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(Capture.objects.filter(user=self.alice).count(), 1)
+
     def test_resend_of_accepted_capture_skips_the_budget(self):
         # The Android outbox retries a timed-out POST with the same
         # client_request_id and treats 429 as a retry reason. The resend
@@ -3388,6 +3399,73 @@ class ShellAndHealthTests(ApiTestCase):
         hosts = json.loads(out.stdout)
         self.assertEqual(hosts[0], "nas.example")
         self.assertIn("127.0.0.1", hosts)
+
+
+class RateEnvSettingsTests(TestCase):
+    """The documented rate-limit env names must really configure the server.
+    The settings module loads once per process, so these subprocess boots
+    check the env-to-settings path directly: defaults when unset, an
+    exported value lands in settings, an invalid value stops the boot.
+    """
+
+    def _boot_settings(self, **extra_env):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as data_dir:
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("CLIPSHELF_")
+            }
+            env.update(
+                CLIPSHELF_DATA_DIR=data_dir,
+                CLIPSHELF_DEBUG="1",
+                DJANGO_SETTINGS_MODULE="clipshelf.project.settings",
+                **extra_env,
+            )
+            names = (
+                "CLIPSHELF_CAPTURE_RATE", "CLIPSHELF_JOB_RETRY_RATE",
+                "CLIPSHELF_IMPORT_RATE", "CLIPSHELF_FOLLOW_RATE",
+                "CLIPSHELF_COLLECTION_INVITE_RATE",
+                "CLIPSHELF_SUGGEST_TAGS_RATE",
+            )
+            code = (
+                "import json, django; django.setup();"
+                "from django.conf import settings as s;"
+                f"print(json.dumps({{n: getattr(s, n) for n in {names!r}}}))"
+            )
+            return subprocess.run(
+                [sys.executable, "-c", code], env=env, capture_output=True,
+                text=True,
+            )
+
+    def test_unset_names_boot_with_the_documented_defaults(self):
+        out = self._boot_settings()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {
+            "CLIPSHELF_CAPTURE_RATE": "30/h/user",
+            "CLIPSHELF_JOB_RETRY_RATE": "20/h/user",
+            "CLIPSHELF_IMPORT_RATE": "10/h/user",
+            "CLIPSHELF_FOLLOW_RATE": "10/h/user",
+            "CLIPSHELF_COLLECTION_INVITE_RATE": "20/h/user",
+            "CLIPSHELF_SUGGEST_TAGS_RATE": "3/m/user",
+        })
+
+    def test_exported_value_lands_in_settings(self):
+        out = self._boot_settings(CLIPSHELF_CAPTURE_RATE="1/h/user")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        rates = json.loads(out.stdout)
+        self.assertEqual(rates["CLIPSHELF_CAPTURE_RATE"], "1/h/user")
+        # Only the exported name moves; the others keep their defaults.
+        self.assertEqual(rates["CLIPSHELF_JOB_RETRY_RATE"], "20/h/user")
+
+    def test_invalid_rate_stops_the_boot(self):
+        # The reported defect was a silent no-op; an invalid value must fail
+        # loudly at boot instead.
+        out = self._boot_settings(CLIPSHELF_CAPTURE_RATE="5/hour")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("CLIPSHELF_CAPTURE_RATE", out.stderr)
+        self.assertIn("ImproperlyConfigured", out.stderr)
 
 
 class SqliteFloorTests(TestCase):
