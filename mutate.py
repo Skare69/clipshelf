@@ -91,24 +91,25 @@ CHEAP_FIRST = (0, 1, 3, 2)
 # Ratchet: 116 evenly spaced sites of the default scope. The old stride
 # sampler changed both count and membership when the scope grew: 921 sites /
 # stride 8 gave 116; 950 sites / stride 9 gave only 106.
-# Floor = the measured clean score, rounded down to a whole percent and
-# capped at 90 (the global mutation guideline: a score above 90 buys no
-# stronger gate). Measured 2026-12-01 on this tree: 91/116 = 78.4% on the
-# 1208-site scope, 0 timeouts (suite baseline 146.9s, per-command timeout
-# 441s). The 25 unpinned sites (22 survivors + 3 NO_COVERAGE) are string
-# constants no test pins (messages, prompt and dict keys, role and kind
-# tags, the PIL draft hint, the "www." prefix strip, the asset error
-# strings), bound constants whose values no test exercises (the usage
-# garbage filter, the warnings and title caps, the CJK range end), and the
-# unreached error paths at judgment.py:65, interpretation.py:138 and
-# interpretation.py:631. Re-measure whenever the scope changes: membership
-# drift is large (956 -> 971 sites moved the score from 66.4% to 79.3%),
-# and defect-inflated earlier readings (stale bytecode, 76.7%) are not
+# Floor = 90, the global mutation guideline's cap (a score above 90 buys no
+# stronger gate). Measured 2026-12-15 on this tree after the CLIP-214
+# survivor pins: 111/116 = 95.7% on the 1208-site scope, 0 timeouts (suite
+# baseline 106.7s, per-command timeout 321s). The five remaining survivors
+# are behaviorally equivalent, each with evidence: the "" hostname fallback
+# at lib.py:80 (its only consumer is the TERMINAL membership test, which
+# neither value can satisfy), the dict-form ValidationError code="invalid"
+# at asset_files.py:109 and :117 (Django's ValidationError discards the code
+# kwarg for dict messages, so the code never surfaces), the PIL draft hint
+# mode at interpretation.py:453 (PIL ignores unknown draft modes and the
+# later convert("RGB") normalizes the result; a probe showed byte-identical
+# output), and the invisible-range end at interpretation.py:83 (chr(0xE01F0)
+# fails isprintable(), which the only _INVISIBLE_CHARS consumer checks
+# first). Re-measure whenever the scope changes: membership drift is large
+# (956 -> 971 sites moved the score from 66.4% to 79.3%), and
+# defect-inflated earlier readings (stale bytecode, 76.7%) are not
 # baselines. A timeout counts like a survivor, not a kill, so load can
 # only lower a score; rerun on a quiet host instead of moving the floor.
-# ponytail: margin is rounding only; pin the remaining survivors to raise
-# the floor further.
-DEFAULT_FAIL_UNDER = 78
+DEFAULT_FAIL_UNDER = 90
 
 CMP = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.GtE, ast.GtE: ast.Lt,
        ast.Gt: ast.LtE, ast.LtE: ast.Gt, ast.In: ast.NotIn, ast.NotIn: ast.In,

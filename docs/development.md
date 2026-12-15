@@ -104,10 +104,10 @@ suite still passes is a survived mutant — a behavior no test guards.
   the target. A line no test reaches reports NO_COVERAGE and counts like a
   survived mutant. For site count `S`, the chosen
   indices are `floor(i*S/116)` for `i = 0..115`; use the same commit and target
-  list to repeat a score. The `DEFAULT_FAIL_UNDER` floor is 78%: the last
-  measured clean score on this scope, rounded down and capped at 90.
-  Re-measure after every scope or target-list change, and move the floor
-  with the new score.
+  list to repeat a score. The `DEFAULT_FAIL_UNDER` floor is 90%, the
+  mutation guideline's cap. Re-measure after every scope or target-list
+  change: a score below the floor fails the gate and needs new or
+  strengthened tests, never a lower floor.
 - The old stride sampler did **not** select the requested count: 950 sites with
   `--max-mutants 116` gave stride 9 and just 106 mutants (73/106 = 68.9% in
   the release review). The earlier 94/116 = 81.0% record cannot come from
@@ -118,18 +118,25 @@ suite still passes is a survived mutant — a behavior no test guards.
 - A suite that exits non-zero kills the mutant. A timeout is inconclusive:
   it counts like a survivor, never a kill, so a loaded host can only lower
   a score. The clean baseline of the fixed harness on the 1208-site scope
-  is 91/116 = 78.4% (measured 2026-12-01, 0 timeouts). Earlier readings
-  must not be the baseline: the review's 76.7% was inflated by a
-  stale-bytecode defect (a mutant could inherit the previous same-size
-  mutant's `__pycache__` entry and fail on bytecode it never generated —
-  false kills), and it ran on a 946-site sample sharing only 17/116 sites
-  with this one; the 956-site tree measured 66.4% before the transport,
-  admin-endpoint and CSRF tests landed. The 25 baseline survivors are
-  documented coverage gaps (string constants no test pins: messages, prompt
-  and dict keys, role and kind tags, the PIL draft hint, the asset error
-  strings; bound constants whose values no test exercises; and 3 unreached
-  error paths); pin them with tests, then re-measure and move the floor
-  with the score. Inspect `KILLED` diagnostics before raising it.
+  is 111/116 = 95.7% (measured 2026-12-15, 0 timeouts, after the CLIP-214
+  survivor pins). Earlier readings must not be the baseline: the review's
+  76.7% was inflated by a stale-bytecode defect (a mutant could inherit the
+  previous same-size mutant's `__pycache__` entry and fail on bytecode it
+  never generated — false kills), and it ran on a 946-site sample sharing
+  only 17/116 sites with this one; the 956-site tree measured 66.4% before
+  the transport, admin-endpoint and CSRF tests landed, and the 2026-12-01
+  tree measured 78.4% before its 25 unpinned sites were pinned. The five
+  remaining survivors are behaviorally equivalent, each with evidence: the
+  "" hostname fallback at lib.py:80 (its only consumer is the TERMINAL
+  membership test, which neither value can satisfy), the dict-form
+  ValidationError `code="invalid"` at asset_files.py:109 and :117 (Django's
+  ValidationError discards the code kwarg for dict messages), the PIL draft
+  hint mode at interpretation.py:453 (PIL ignores unknown draft modes; the
+  later convert("RGB") normalizes the result), and the invisible-range end
+  at interpretation.py:83 (chr(0xE01F0) fails isprintable(), which the only
+  `_INVISIBLE_CHARS` consumer checks first). Inspect `KILLED` diagnostics
+  before raising the floor; a score below 90 after re-measuring needs new
+  or strengthened tests, not a lower floor.
 - `python mutate.py self-check` verifies the harness. A sample is a practical
   gate, not the full-scope score; use `python mutate.py` for all sites.
 
