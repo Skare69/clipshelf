@@ -2777,34 +2777,39 @@ class ImportTests(ApiTestCase):
                          ["tel:+15551234"])
 
     def test_upload_with_refused_url_imports_the_rest_and_warns(self):
-        # Acceptance: an upload with one good and one refused URL imports the
-        # good entry and records a manifest warning that names the refused
-        # URL, instead of failing the whole upload with a 400.
+        # A refused URL must not fail the upload or expose its full text.
         alice = self._login(self.alice)
-        refused = "https://[x"
+        prefix = "https://[x".ljust(200, "a")
+        refused = prefix + "/discarded-tail"
         content = json.dumps([
             {"url": "https://good.example/page", "desc": "good"},
             {"url": refused},
         ]).encode()
-        self.assertEqual(self._post_import(alice, content).status_code, 201)
 
         def fake_acquire(url, directory):
             return {"url": url, "original_url": url, "title": "t", "desc": "d",
                     "text": "x", "status": "complete"}
-        with mock.patch.object(
+        with (
+            self.assertLogs("clipshelf.imports", "WARNING") as warnings,
+            mock.patch.object(
                 acquisition, "import_export",
                 side_effect=lambda batch, directory, budget=None:
-                    [fake_acquire(item["url"], directory) for item in batch]):
+                    [fake_acquire(item["url"], directory) for item in batch]),
+        ):
+            self.assertEqual(self._post_import(alice, content).status_code, 201)
             claimed = worker._claim_imports(1)
             self.assertEqual(len(claimed), 1)
             worker._run_import(claimed[0])
+        expected_warning = f"import: skipped refused url {prefix!r} (Invalid URL.)"
+        for warning in warnings.records:
+            self.assertEqual(warning.getMessage(), expected_warning)
         record = ImportRecord.objects.get()
         self.assertEqual(record.manifest["status"], "done")
         self.assertIsNone(record.manifest.get("error"))
         self.assertEqual(
             record.manifest["result"]["manifest"]["counts"]["refused"], 1)
         self.assertEqual(record.manifest["result"]["manifest"]["refused"],
-                         [refused])
+                         [prefix])
         self.assertTrue(
             Entry.objects.filter(key="https://good.example/page").exists())
         self.assertFalse(Entry.objects.filter(key=refused).exists())
