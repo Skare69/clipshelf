@@ -73,7 +73,13 @@ function cleanUrl(match) {
 // record's manifest instead of failing the whole upload, so a mismatch here
 // costs one skipped row, never a lost upload.
 function serverTakes(url) {
-  if (url.length > MAX_URL_LENGTH) return false;
+  // Python's len counts Unicode code points, not UTF-16 code units.
+  if (url.length > MAX_URL_LENGTH) {
+    let length = 0;
+    for (const _ of url) {
+      if (++length > MAX_URL_LENGTH) return false;
+    }
+  }
   try {
     const { protocol, hostname } = new URL(url);
     return (protocol === "http:" || protocol === "https:") && hostname !== "";
@@ -394,6 +400,14 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
   assert.strictEqual(serverTakes(longUrl), false);
   assert.deepStrictEqual(rows({ text: `broken (https://) and ${longUrl}` }),
     [["prompts", "ID", { text: `broken (https://) and ${longUrl}`, found }]]);
+  const unicodePrefix = "https://e.example/";
+  const unicodeUrl = unicodePrefix + "😀".repeat(1050);
+  const limitUrl = unicodePrefix + "😀".repeat(2048 - unicodePrefix.length);
+  const overLimitUrl = limitUrl + "😀";
+  assert.deepStrictEqual(rows({ text: unicodeUrl }), [["links", unicodeUrl, { found }]]);
+  assert.deepStrictEqual(rows({ text: limitUrl }), [["links", limitUrl, { found }]]);
+  assert.deepStrictEqual(rows({ text: overLimitUrl }),
+    [["prompts", "ID", { text: overLimitUrl, found }]]);
   // urlsplit reads an empty netloc where WHATWG reads a host: the row ships
   // and the server skips it with a manifest warning
   assert.strictEqual(serverTakes("https:///foo"), true);

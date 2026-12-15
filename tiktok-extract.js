@@ -44,7 +44,13 @@ function isTikTokUrl(value) {
 // record's manifest instead of failing the whole upload, so a mismatch here
 // costs one skipped row, never a lost upload.
 function serverTakes(url) {
-  if (url.length > MAX_URL_LENGTH) return false;
+  if (url.length > MAX_URL_LENGTH) {
+    // Python's len counts Unicode code points, not UTF-16 code units.
+    let codePoints = 0;
+    for (const _ of url) {
+      if (++codePoints > MAX_URL_LENGTH) return false;
+    }
+  }
   try {
     const { protocol, hostname } = new URL(url);
     return (protocol === "http:" || protocol === "https:") && hostname !== "";
@@ -427,6 +433,14 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const passthroughUrl = "https://evil.example/?next=tiktok.com";
       assert.deepStrictEqual(await tiktokExtract([passthroughUrl]), [
         { url: passthroughUrl, passthrough: true },
+      ]);
+      const emojiUrlPrefix = "https://e.example/";
+      const emojiUrl = emojiUrlPrefix + "😀".repeat(1050);
+      const exactLimitUrl = emojiUrlPrefix + "😀".repeat(2048 - emojiUrlPrefix.length);
+      const overLimitUrl = exactLimitUrl + "😀";
+      assert.deepStrictEqual(await tiktokExtract([emojiUrl, exactLimitUrl, overLimitUrl]), [
+        { url: emojiUrl, passthrough: true },
+        { url: exactLimitUrl, passthrough: true },
       ]);
       assert.strictEqual(popupCalls, 1);
       // the server skips a refused URL and names it in the manifest instead
