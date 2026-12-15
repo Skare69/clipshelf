@@ -63,122 +63,20 @@ function cleanUrl(match) {
   return url;
 }
 
-// mirrors clipshelf services._require_url, which runs Python's urlsplit on
-// the raw string: urlsplit must not raise, the scheme must be http(s) and
-// the netloc must be non-empty. WHATWG new URL is NOT a mirror: it skips
-// extra slashes ("https:///foo" parses with host "foo"; urlsplit reads an
-// empty netloc and refuses), so this ports the string extraction instead,
-// including urlsplit's bracket, IPv6 and NFKC refusals.
+// Pre-drop of rows the server obviously refuses (services._require_url:
+// http(s) with a non-empty host, at most lib.MAX_URL_LENGTH). WHATWG new URL
+// is stricter and looser than Python's urlsplit in places, but that no longer
+// matters: the server skips a refused URL and names it in the import
+// record's manifest instead of failing the whole upload, so a mismatch here
+// costs one skipped row, never a lost upload.
 function serverTakes(url) {
   if (url.length > MAX_URL_LENGTH) return false;
-  // urlsplit lstrips C0 controls and spaces, then strips tabs, CR and LF
-  url = url.replace(/^[\x00-\x1f ]+/, "").replace(/[\t\r\n]/g, "");
-  const colon = url.indexOf(":");
-  let scheme = "";
-  if (colon > 0 && /^[A-Za-z]$/.test(url[0]) &&
-      /^[A-Za-z0-9+.-]*$/.test(url.slice(0, colon))) {
-    scheme = url.slice(0, colon).toLowerCase();
-    url = url.slice(colon + 1);
+  try {
+    const { protocol, hostname } = new URL(url);
+    return (protocol === "http:" || protocol === "https:") && hostname !== "";
+  } catch {
+    return false;
   }
-  let netloc = "";
-  if (url.startsWith("//")) {
-    netloc = url.slice(2).split(/[/?#]/, 1)[0];
-    // urlsplit raises "Invalid IPv6 URL" on one bracket kind only
-    if (netloc.includes("[") !== netloc.includes("]")) return false;
-    if (netloc.includes("[") && !bracketedNetlocValid(netloc)) return false;
-  }
-  if (!netlocNFKCValid(netloc)) return false;
-  return (scheme === "http" || scheme === "https") && netloc !== "";
-}
-
-// urlsplit's _checknetloc: a non-ASCII netloc that NFKC-normalizes into one
-// of / ? # @ : is refused (e.g. a fullwidth solidus expands to "/")
-function netlocNFKCValid(netloc) {
-  if (!netloc || /^[\x00-\x7f]*$/.test(netloc)) return true;
-  const stripped = netloc.replace(/[@#?:]/g, "");
-  const norm = stripped.normalize("NFKC");
-  if (stripped === norm) return true;
-  return !/[/?#@:]/.test(norm);
-}
-
-// urlsplit's _check_bracketed_netloc + _check_bracketed_host; called only
-// with a netloc that carries both brackets. The userinfo part rides along
-// (up to the last @); the bracketed host must be an IPv6 address or an
-// IPvFuture "v<hex>.<anything>" — an IPv4 one inside brackets is refused.
-function bracketedNetlocValid(netloc) {
-  const hostPort = netloc.slice(netloc.lastIndexOf("@") + 1);
-  const br = hostPort.indexOf("[");
-  if (hostPort.slice(0, br) !== "") return false; // no data before the bracket
-  const after = hostPort.slice(br + 1);
-  const close = after.indexOf("]");
-  const hostname = close < 0 ? after : after.slice(0, close);
-  const port = close < 0 ? "" : after.slice(close + 1);
-  if (port && !port.startsWith(":")) return false; // no data between ] and :
-  if (hostname.startsWith("v")) return /^v[0-9a-fA-F]+\.[\s\S]+$/.test(hostname);
-  return parseIpKind(hostname) === "v6";
-}
-
-// Python ipaddress.ip_address: "v4", "v6", or null when neither parses
-function parseIpKind(s) {
-  if (ipv4Valid(s)) return "v4";
-  return ipv6Valid(s) ? "v6" : null;
-}
-
-// Python IPv4Address: four decimal octets, 1-3 chars, no leading zeros,
-// each at most 255
-function ipv4Valid(s) {
-  const parts = s.split(".");
-  if (parts.length !== 4) return false;
-  for (const p of parts)
-    if (!/^[0-9]{1,3}$/.test(p) || (p.length > 1 && p[0] === "0") || +p > 255)
-      return false;
-  return true;
-}
-
-// Python IPv6Address, zone id after the first '%' included
-function ipv6Valid(s) {
-  if (s.includes("/")) return false; // refused before anything else
-  let addr = s;
-  const pct = s.indexOf("%");
-  if (pct >= 0) {
-    addr = s.slice(0, pct);
-    const scope = s.slice(pct + 1);
-    if (!scope || scope.includes("%")) return false;
-  }
-  if (!addr.length || addr.length > 45) return false;
-  let parts = addr.split(":");
-  if (parts.length < 3 || parts.length > 10) return false;
-  if (parts[parts.length - 1].includes(".")) {
-    const tail = parts[parts.length - 1];
-    if (!ipv4Valid(tail)) return false;
-    const o = tail.split(".");
-    parts = parts.slice(0, -1).concat(
-      [(+o[0] * 256 + +o[1]).toString(16), (+o[2] * 256 + +o[3]).toString(16)]);
-  }
-  if (parts.length > 9) return false;
-  let skip = -1;
-  for (let i = 1; i < parts.length - 1; i++)
-    if (parts[i] === "") {
-      if (skip >= 0) return false; // at most one '::'
-      skip = i;
-    }
-  let hi = 0, lo = 0;
-  if (skip >= 0) {
-    hi = skip;
-    lo = parts.length - skip - 1;
-    if (parts[0] === "") { hi -= 1; if (hi > 0) return false; }
-    if (parts[parts.length - 1] === "") { lo -= 1; if (lo > 0) return false; }
-    if (8 - (hi + lo) < 1) return false;
-  } else {
-    if (parts.length !== 8) return false;
-    if (parts[0] === "" || parts[parts.length - 1] === "") return false;
-    hi = 8;
-  }
-  const hextet = (p) => /^[0-9A-Fa-f]{1,4}$/.test(p);
-  for (let i = 0; i < hi; i++) if (!hextet(parts[i])) return false;
-  for (let i = 0; i < lo; i++)
-    if (!hextet(parts[parts.length - 1 - i])) return false;
-  return true;
 }
 
 // one message -> [section, key, entry] rows of the library.json import
@@ -367,27 +265,25 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
   assert.strictEqual(cleanUrl("https://a.example/x)."), "https://a.example/x");
   assert.strictEqual(cleanUrl("https://w.example/Foo_(bar))"), "https://w.example/Foo_(bar)");
   assert.strictEqual(cleanUrl('https://a.example/x?q=1",'), "https://a.example/x?q=1");
-  // the server refuses a host-less, unparseable or oversized URL and fails
-  // the whole upload with a 400: entriesFor drops those rows; a text of
-  // only bad URLs stays a prompt, so its text is not lost
+  // the server skips a refused URL and names it in the manifest instead of
+  // failing the whole upload: entriesFor pre-drops only what WHATWG already
+  // rejects (no host, oversized); a WHATWG-parsed row ships and the server
+  // decides, so a text of only dropped URLs stays a prompt
   assert.strictEqual(serverTakes("https://a.example/x"), true);
   assert.strictEqual(serverTakes("https://"), false);
-  // urlsplit reads an empty netloc where WHATWG reads a host: refused
-  assert.strictEqual(serverTakes("https:///foo"), false);
-  assert.strictEqual(serverTakes("https:///www.tiktok.com/x"), false);
+  assert.strictEqual(serverTakes("tel:+15551234"), false);
   assert.strictEqual(serverTakes("https://[x"), false);
-  // urlsplit's bracket rules: the bracketed host must parse as an IPv6
-  // address or an IPvFuture — an IPv4 or junk host in brackets is refused
   assert.strictEqual(serverTakes("https://[1.2.3.4]/x"), false);
-  assert.strictEqual(serverTakes("https://[zz]/x"), false);
   assert.strictEqual(serverTakes("https://[::1]/x"), true);
-  assert.strictEqual(serverTakes("https://[v1a.x]/x"), true);
   const longUrl = `https://g.example/?q=${"x".repeat(2100)}`;
   assert.strictEqual(serverTakes(longUrl), false);
   assert.deepStrictEqual(rows({ text: `broken (https://) and ${longUrl}` }),
     [["prompts", "ID", { text: `broken (https://) and ${longUrl}`, found }]]);
+  // urlsplit reads an empty netloc where WHATWG reads a host: the row ships
+  // and the server skips it with a manifest warning
+  assert.strictEqual(serverTakes("https:///foo"), true);
   assert.deepStrictEqual(rows({ text: "see https:///foo bar" }),
-    [["prompts", "ID", { text: "see https:///foo bar", found }]]);
+    [["links", "https:///foo", { desc: "see https:///foo bar", found }]]);
   // good links in the same message still export, with the full text as desc
   assert.deepStrictEqual(
     rows({ text: `good https://d.example and broken (https://) and ${longUrl}` }),

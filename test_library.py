@@ -2698,42 +2698,73 @@ class ImportTests(ApiTestCase):
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.json()["entry"]["tags"], [])
 
-    def test_import_refuses_non_http_url(self):
+    def test_import_skips_refused_url_and_warns_in_manifest(self):
         # tel:, intent:, javascript: and file: URLs rode imports into Entry
-        # keys verbatim and reached every member's Android app as an
-        # ACTION_VIEW target. The engine's per-item rule now refuses them
-        # before any acquisition or write.
-        with mock.patch("clipshelf.acquisition.import_export") as ie:
-            with self.assertRaises(services.ValidationError):
-                imports.import_items(
-                    user=self.alice, collection_id=None,
-                    items=[{"url": "tel:+15551234"}])
-        self.assertFalse(ie.called)
+        # keys verbatim; the engine refuses them (7443e2d), but a refusal no
+        # longer fails the whole upload: the item is skipped, the manifest
+        # names the URL, and the refused URL never reaches acquisition or an
+        # Entry row.
+        def fake_acquire(url, directory):
+            return {"url": url, "original_url": url, "title": "t", "desc": "d",
+                    "text": "x", "status": "complete"}
+        with mock.patch.object(
+                acquisition, "import_export",
+                side_effect=lambda batch, directory, budget=None:
+                    [fake_acquire(item["url"], directory) for item in batch]):
+            result = imports.import_items(
+                user=self.alice, collection_id=None,
+                items=[{"url": "https://good.example/x"},
+                       {"url": "tel:+15551234"}])
+        manifest = result["manifest"]
+        self.assertEqual(manifest["counts"]["refused"], 1)
+        self.assertEqual(manifest["refused"], ["tel:+15551234"])
+        self.assertEqual(result["counts"]["entries"], 1)
+        self.assertTrue(
+            Entry.objects.filter(key="https://good.example/x").exists())
         self.assertFalse(Entry.objects.filter(key="tel:+15551234").exists())
 
-    def test_parse_upload_refuses_non_http_legacy_link(self):
-        # Admission shares the same per-item rule: a legacy library.json
-        # link key that is not an http(s) URL is a 400 the uploader sees,
-        # never a staged record the worker would store later.
-        with self.assertRaises(services.ValidationError):
-            imports.parse_upload({"links": {"tel:+15551234": {}}})
+    def test_parse_upload_admits_refused_legacy_link_for_the_engine(self):
+        # Admission shares the engine's per-item rule, but a refused URL is
+        # no longer a 400 at admission: parse_upload passes the item on and
+        # import_items skips it with a manifest warning (the exporter already
+        # marked the source messages seen, so a 400 would lose them).
+        fmt, args = imports.parse_upload({"links": {"tel:+15551234": {}}})
+        self.assertEqual(fmt, "legacy")
+        self.assertEqual([item["url"] for item in args["items"]],
+                         ["tel:+15551234"])
 
-    def test_refused_url_detail_names_the_url(self):
-        # One refused URL fails the whole upload, and the WhatsApp exporter
-        # has already marked its messages seen: an anonymous 400 over
-        # thousands of rows is unfixable by hand, so the detail names the
-        # offending URL, cut short.
+    def test_upload_with_refused_url_imports_the_rest_and_warns(self):
+        # Acceptance: an upload with one good and one refused URL imports the
+        # good entry and records a manifest warning that names the refused
+        # URL, instead of failing the whole upload with a 400.
         alice = self._login(self.alice)
-        long_url = f"https://e.example/?q={'x' * 2100}"
-        for refused, reason in ((long_url, "Invalid http(s) URL."),
-                                ("https://[x", "Invalid URL.")):
-            with self.subTest(url=refused[:20]):
-                response = self._post_import(
-                    alice, json.dumps({"links": {refused: {}}}).encode())
-                self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json()["detail"],
-                                 f"url: {reason}: {refused[:200]}")
-        self.assertFalse(ImportRecord.objects.filter(user=self.alice).exists())
+        refused = "https://[x"
+        content = json.dumps([
+            {"url": "https://good.example/page", "desc": "good"},
+            {"url": refused},
+        ]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+
+        def fake_acquire(url, directory):
+            return {"url": url, "original_url": url, "title": "t", "desc": "d",
+                    "text": "x", "status": "complete"}
+        with mock.patch.object(
+                acquisition, "import_export",
+                side_effect=lambda batch, directory, budget=None:
+                    [fake_acquire(item["url"], directory) for item in batch]):
+            claimed = worker._claim_imports()
+            self.assertEqual(len(claimed), 1)
+            worker._run_import(claimed[0])
+        record = ImportRecord.objects.get()
+        self.assertEqual(record.manifest["status"], "done")
+        self.assertIsNone(record.manifest.get("error"))
+        self.assertEqual(
+            record.manifest["result"]["manifest"]["counts"]["refused"], 1)
+        self.assertEqual(record.manifest["result"]["manifest"]["refused"],
+                         [refused])
+        self.assertTrue(
+            Entry.objects.filter(key="https://good.example/page").exists())
+        self.assertFalse(Entry.objects.filter(key=refused).exists())
 
     def test_entries_api_never_returns_non_http_url(self):
         # A pre-fix row can still carry a non-http key in the database.

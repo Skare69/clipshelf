@@ -128,7 +128,7 @@ class ManifestTests(MigrationMixin, TestCase):
         manifest = result["manifest"]
         self.assertEqual(manifest["counts"], {
             "links": 2, "prompts": 1, "seen": 1, "removed": 1,
-            "media_files": 1, "missing_media": 0})
+            "media_files": 1, "missing_media": 0, "refused": 0})
         self.assertEqual(sorted(manifest["links"]),
                          ["https://example.com/pending", "https://github.com/a/b"])
         self.assertNotIn("https://removed.example/x", manifest["links"])
@@ -137,6 +137,18 @@ class ManifestTests(MigrationMixin, TestCase):
         self.assertTrue(all(v["fields_sha256"] for v in manifest["links"].values()))
         self.assertEqual(self.library_path.read_bytes(), self.input_bytes, "input mutated")
         self.assertEqual(models.Entry.objects.count(), 0, "dry run imported data")
+
+    def test_manifest_names_refused_urls_and_imports_the_rest(self):
+        result = self.direct_import(
+            items=[{"url": "https://github.com/a/b"},
+                   {"url": "https://[x"}],
+            prompts=[])
+        manifest = result["manifest"]
+        self.assertEqual(manifest["counts"]["refused"], 1)
+        self.assertEqual(manifest["refused"], ["https://[x"])
+        self.assertEqual(sorted(manifest["links"]), ["https://github.com/a/b"])
+        self.assertEqual(result["counts"]["entries"], 1)
+        self.assertEqual(models.Entry.objects.count(), 1)
 
     def test_dry_run_leaves_settings_unactivated(self):
         self.run_import_command("--dry-run")
@@ -186,7 +198,7 @@ class ManifestTests(MigrationMixin, TestCase):
         # value is computed with the pre-unification media walk (inlined
         # below) against this run's own cache_dir. An exact repeat of an
         # import made before the unification must still dedupe.
-        items = imports._dedupe(
+        items, _ = imports._dedupe(
             [{"url": u, **e} for u, e in self.library["links"].items()],
             {lib.norm(url) or url for url in self.library["removed"]})
         h = hashlib.sha256()

@@ -252,19 +252,23 @@ def legacy_payload(data):
 
 
 def _url_item(item):
-    """The engine's one per-item rule: a dict carrying an http(s) url."""
+    """The engine's one per-item rule: a dict carrying an http(s) url.
+
+    Returns the url of an accepted item, None for a URL the server refuses:
+    the caller skips that item and the manifest names it, because one bad
+    URL must not fail a whole export whose sender already marked its source
+    messages seen. A broken shape still raises: no export means to send it.
+    """
     if not isinstance(item, dict) or not item.get("url"):
         raise ValidationError("every import item needs a dict with a url")
     url = str(item["url"])
     try:
         services._require_url(url)
     except ValidationError as exc:
-        # Name the refused URL, cut short: one refused URL fails the whole
-        # upload, and an anonymous 400 over thousands of rows is unfixable.
-        # A dict-message ValidationError carries no code; api_guard answers
-        # 400 for it, as _require_url's refusals always did.
-        raise ValidationError(
-            {"url": f"{'; '.join(exc.messages)}: {url[:200]}"}) from exc
+        log.warning("import: skipped refused url %r (%s)",
+                    url[:200], "; ".join(exc.messages))
+        return None
+    return url
 
 
 # json.load() is not a streaming parser: it builds every element before the
@@ -478,6 +482,7 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
     ValidationError for rejected payloads; returns a result dict.
     Links without media are not fetched here: their jobs start pending and
     the job loop fetches them, as for a capture.
+    A URL the server refuses skips its item; the manifest names it.
     """
     if not isinstance(items, list):
         raise ValidationError("import payload must be a list of items")
@@ -501,7 +506,7 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
                 f"{lib.MAX_URL_LENGTH} characters")
     removed_urls = list(removed)
     removed_keys = {lib.norm(url) or url for url in removed_urls}
-    items = _dedupe(items, removed_keys)
+    items, refused = _dedupe(items, removed_keys)
     _check_media_cap(items)
 
     digest = _input_digest(items, prompts, seen, removed, cache_dir)
@@ -529,7 +534,8 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
         for item in items:  # read-only: hash referenced cache files in place
             for _field, value in _media_refs(item):
                 _resolve_media(value, cache_dir, None, files_record, copy=False)
-        manifest = _manifest(items, prompts, seen, removed_keys, files_record, origin)
+        manifest = _manifest(items, prompts, seen, removed_keys, files_record,
+                             origin, refused)
         return {"created": False, "dry_run": True, "digest": digest, "manifest": manifest,
                 "notice": notice, "collection_id": str(collection.id)}
 
@@ -561,7 +567,7 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
         result = _commit_import(user, collection, plans, prompt_plans, digest, origin,
                                 client_request_id, record, notice, staging, files_record,
                                 seen_map=seen, removed_keys=removed_keys,
-                                removed_urls=removed_urls)
+                                removed_urls=removed_urls, refused=refused)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return result
@@ -569,12 +575,20 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
 
 def _dedupe(items, removed_keys):
     """Exact-duplicate and removal suppression across both recognized key
-    forms: a cased URL must match a legacy all-lowercase seen/removed key."""
+    forms: a cased URL must match a legacy all-lowercase seen/removed key.
+
+    Returns (items, refused); refused holds the verbatim URL of every item
+    the server refuses, for the manifest's warning list.
+    """
     seen_keys = set()
+    refused = []
     out = []
     for item in items:
-        _url_item(item)
-        key = publication.link_key(str(item["url"]))
+        url = _url_item(item)
+        if url is None:
+            refused.append(str(item["url"]))
+            continue
+        key = publication.link_key(url)
         keys = publication.link_keys(key)
         if keys & removed_keys or keys & seen_keys:
             continue
@@ -582,7 +596,7 @@ def _dedupe(items, removed_keys):
         item = dict(item)
         item["url"] = key
         out.append(item)
-    return out
+    return out, refused
 
 
 def _input_digest(items, prompts, seen, removed, cache_dir):
@@ -612,7 +626,8 @@ def _input_digest(items, prompts, seen, removed, cache_dir):
     return h.hexdigest()
 
 
-def _manifest(items, prompts, seen, removed_keys, files_record, origin):
+def _manifest(items, prompts, seen, removed_keys, files_record, origin,
+              refused=()):
     links = {}
     for item in items:
         url = str(item["url"])
@@ -642,9 +657,11 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin):
             "seen": len(seen), "removed": len(removed_keys),
             "media_files": len(files_record["files"]),
             "missing_media": len(files_record["missing"]),
+            "refused": len(refused),
         },
         "media_files": files_record["files"],
         "missing_media": files_record["missing"],
+        "refused": [str(url)[:200] for url in refused],
         "seen": seen,  # verbatim: includes redirect aliases recorded as seen
         "removed": sorted(removed_keys),
         "legacy_settings": {"interpret_cmd_recorded_only": True},
@@ -728,7 +745,7 @@ def _screen_plans(plans):
 
 def _commit_import(user, collection, plans, prompt_plans, digest, origin,
                    client_request_id, record, notice, staging, files_record,
-                   seen_map=None, removed_keys=(), removed_urls=()):
+                   seen_map=None, removed_keys=(), removed_urls=(), refused=()):
     """Publish the staged files, screen the legacy findings, then let
     services.commit_import_rows create every row in one transaction. The
     account and destination are rechecked after staging: a lost destination
@@ -740,7 +757,8 @@ def _commit_import(user, collection, plans, prompt_plans, digest, origin,
         uuid.NAMESPACE_URL, f"clipshelf-import:{user.id}:{digest}"))
     manifest = _manifest([p["item"] for p in plans],
                          [p["data"] for p in prompt_plans],
-                         seen_map or {}, removed_keys, files_record, origin)
+                         seen_map or {}, removed_keys, files_record, origin,
+                         refused=refused)
     return services.commit_import_rows(
         user, collection, plans, prompt_plans, crid=crid, digest=digest,
         origin=origin, manifest=manifest, notice=notice, record=record,

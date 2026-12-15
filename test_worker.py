@@ -1031,8 +1031,8 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
         # A CLI-shaped record with no stored destination and no Capture to
         # resolve one from must not silently apply to a new destination.
         items = [{"url": "https://example.com/cli-only", "title": "CLI clip"}]
-        digest = imports._input_digest(
-            imports._dedupe(items, set()), [], {}, {}, None)
+        deduped, _ = imports._dedupe(items, set())
+        digest = imports._input_digest(deduped, [], {}, {}, None)
         models.ImportRecord.objects.create(
             user=self.user, input_digest=digest,
             manifest={"generated_at": timezone.now().isoformat(),
