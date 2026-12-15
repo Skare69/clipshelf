@@ -513,8 +513,12 @@ dialog .field select{width:100%}
   .ver{order:-1;flex:none;margin:0;padding:10px 16px;border-top:0;border-bottom:1px solid var(--edge)}
   .ver:not(:has(.upd)){display:none}
   .ver .rel{display:none}
-  /* Touch target: the strip button keeps the 44px minimum on phones. */
-  .ver a.upd{min-height:44px;margin:0}
+  /* One Signal Rule (DESIGN.md): on touch layouts the Add button keeps the
+     parcel-yellow fill; the update notice is outlined. */
+  .ver a.upd{min-height:44px;margin:0;background:var(--label);border-color:var(--field);
+    color:var(--ink);font-weight:600}
+  .ver a.upd:hover{background:var(--hover);border-color:var(--ink)}
+  .ver a.upd:active{background:var(--press)}
   /* The strip makes the bar about 65px taller: clear the last row and lift the floating Add button above the strip. */
   .shell:has(.ver .upd)>main{padding-bottom:calc(215px + env(safe-area-inset-bottom))}
   .top:has(~ .shell .ver .upd) .add{bottom:calc(141px + env(safe-area-inset-bottom))}
