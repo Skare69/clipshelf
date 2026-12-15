@@ -1174,11 +1174,36 @@ class LlmModelPickerTests(AccountTestCase):
         s.refresh_from_db()
         self.assertEqual(s.llm_output_tokens, 6000)
         self.assertIsNotNone(s.llm_verified_at)
-        for bad in (499, 8001, "x", None):
+        for bad in (499, 8001, "x", None, 4550.5, True):
             r = self.admin_post("/api/admin/llm", {"output_tokens": bad}, reauth=True)
             self.assertEqual(r.status_code, 400, bad)
             s.refresh_from_db()
             self.assertEqual(s.llm_output_tokens, 6000)
+
+    def test_output_tokens_json_infinity_answers_400(self):
+        """The JSON literal Infinity parses to float("inf"); int() on it raised
+        OverflowError and escaped as an unhandled HTTP 500."""
+        s = admin_views.get_settings()
+        s.llm_output_tokens = 6000
+        s.save()
+        r = self.admin_post("/api/admin/llm", {"output_tokens": float("inf")},
+                            reauth=True)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["detail"], "output_tokens must be an integer.")
+        s.refresh_from_db()
+        self.assertEqual(s.llm_output_tokens, 6000)
+
+    def test_concurrency_json_infinity_answers_400(self):
+        """Same OverflowError escape on the older concurrency field."""
+        s = admin_views.get_settings()
+        s.llm_concurrency = 4
+        s.save()
+        r = self.admin_post("/api/admin/llm", {"concurrency": float("inf")},
+                            reauth=True)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["detail"], "concurrency must be an integer.")
+        s.refresh_from_db()
+        self.assertEqual(s.llm_concurrency, 4)
 
     def test_check_probe_sends_typed_output_tokens(self):
         """The connection probe derives its limit from the typed output tokens

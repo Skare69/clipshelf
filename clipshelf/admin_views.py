@@ -387,18 +387,19 @@ def llm_config(request, user):
         base_url = str(body["base_url"] or "").strip()
         if base_url and not base_url.startswith(("http://", "https://")):
             raise ApiError(400, detail="base_url must be an http(s) URL.")
+    # Both limited fields take strict ints only: int() would truncate 4550.5,
+    # accept True as 1, and raise OverflowError (an unhandled 500) on the JSON
+    # literal Infinity.
     if "concurrency" in body:
-        try:
-            concurrency = int(body["concurrency"])
-        except (TypeError, ValueError):
+        concurrency = body["concurrency"]
+        if not isinstance(concurrency, int) or isinstance(concurrency, bool):
             raise ApiError(400, detail="concurrency must be an integer.")
         if not 1 <= concurrency <= 8:
             raise ApiError(400, detail="concurrency must be between 1 and 8.")
         s.llm_concurrency = concurrency
     if "output_tokens" in body:
-        try:
-            output_tokens = int(body["output_tokens"])
-        except (TypeError, ValueError):
+        output_tokens = body["output_tokens"]
+        if not isinstance(output_tokens, int) or isinstance(output_tokens, bool):
             raise ApiError(400, detail="output_tokens must be an integer.")
         if not 500 <= output_tokens <= 8000:
             raise ApiError(400, detail="output_tokens must be between 500 and 8000.")
