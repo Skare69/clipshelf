@@ -32,27 +32,35 @@ ceiling only together with the memory headroom for one import (see
 
 ## Rate limits
 
-Six POST endpoints spend a per-user budget before they queue work that is
-billed to the operator's LLM key (see
-[operations.md](operations.md#llm-request-rate-limits)). Each budget is an
-environment variable holding a rate string `count/period/user`; the period
-is one of `s`, `m`, `h`, `d`, for example `30/h/user`:
+Six POST endpoints use per-user rate limits. Five limit requests that can
+use the operator's LLM key (see [operations.md](operations.md#llm-request-rate-limits)).
+The collection invitation endpoint queues mail, not model work. Each limit
+uses an environment variable with a rate string `count/period/user`. The
+period is one of `s`, `m`, `h`, `d`, for example `30/h/user`:
 
 | Variable | Default | Spends one count per |
 | --- | --- | --- |
-| `CLIPSHELF_CAPTURE_RATE` | `30/h/user` | capture POST |
+| `CLIPSHELF_CAPTURE_RATE` | `30/h/user` | new capture request |
 | `CLIPSHELF_JOB_RETRY_RATE` | `20/h/user` | "Try again" press |
-| `CLIPSHELF_IMPORT_RATE` | `10/h/user` | import upload POST |
+| `CLIPSHELF_IMPORT_RATE` | `10/h/user` | new or requeued import request |
 | `CLIPSHELF_FOLLOW_RATE` | `10/h/user` | follow create POST |
 | `CLIPSHELF_COLLECTION_INVITE_RATE` | `20/h/user` | collection member invite |
 | `CLIPSHELF_SUGGEST_TAGS_RATE` | `3/m/user` | tag suggestion |
+
+A replay of an already accepted capture or import does not spend a count.
+A request to requeue a failed import spends one count.
 
 Blank behaves as unset. An invalid value stops the boot with an error that
 names the variable: the server never silently keeps the default. The counts
 share the process-local cache, so like every limit in this image they are
 per process and reset on restart (see
-[operations.md](operations.md#llm-request-rate-limits)). An over-budget
-request answers HTTP 429.
+[operations.md](operations.md#llm-request-rate-limits)).
+
+Clipshelf returns HTTP 429 when a request exceeds its limit, except for
+collection invitations. A throttled invitation returns the same HTTP 202
+as an invitation within the limit. Clipshelf does not create an invitation
+record or send mail for a throttled invitation. HTTP 202 does not tell you
+whether Clipshelf queued mail.
 
 ## CLIPSHELF_WHISPER_MODEL
 
