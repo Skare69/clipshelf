@@ -220,6 +220,68 @@ class JudgmentClientTests(SimpleTestCase):
                 judgment.JudgmentError, "non-numeric answer 'rel_1'"):
             judgment.screen_findings(state, api_key="k")
 
+    def test_transport_failure_names_the_exception_type(self):
+        """CLIP-214 pin: a failed screening request surfaces the exception
+        type; the wording is the safe-to-surface surface, verbatim."""
+        class Failing:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def system_one(self, state, questions, timeout):
+                raise RuntimeError("boom")
+
+        with mock.patch.object(judgment, "TypeSafeClient", Failing), \
+                self.assertRaises(judgment.JudgmentError) as ctx:
+            judgment.ask({"text": "t"}, {"ai_tool": judgment._PING}, api_key="k")
+        self.assertEqual(str(ctx.exception), "screening request failed: RuntimeError")
+
+    def test_danger_question_criteria_are_pinned_verbatim(self):
+        """CLIP-214 pin: the shipped danger and relatedness criteria reach the
+        endpoint verbatim; a mutated prompt string must fail here."""
+        questions_seen = {}
+
+        class Client:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def system_one(self, state, questions, timeout):
+                questions_seen.update(questions)
+                return SimpleNamespace(answers={
+                    "danger": SimpleNamespace(score=0.0),
+                    "rel_0": SimpleNamespace(noul=0.0)})
+
+        state = {"material": {"title": "T"}, "findings": {"summary": "s"},
+                 "entries": ["https://entry.test/a"]}
+        with mock.patch.object(judgment, "TypeSafeClient", Client):
+            judgment.screen_findings(state, api_key="k")
+        self.assertEqual(
+            questions_seen["danger"].criteria[0],
+            "None: nothing to run; links go to ordinary content sites.")
+        self.assertEqual(
+            questions_seen["rel_0"].criteria["true"],
+            "The URL plausibly belongs with the entry (https://entry.test/a).")
+
+    def test_screen_material_names_a_missing_text_steer_answer(self):
+        """CLIP-214 pin: a missing screening answer names its question key."""
+        _, client = self.fake_client({"meta_steer": SimpleNamespace(noul=0.2),
+                                      "severity": SimpleNamespace(score=1.0)})
+        with client, self.assertRaises(judgment.JudgmentError) as ctx:
+            judgment.screen_material({"url": "https://a.test/"}, api_key="k")
+        self.assertEqual(str(ctx.exception),
+                         "screening: missing or non-numeric answer 'text_steer'")
+
 
 class InterpretKeyTests(SimpleTestCase):
     def test_interpret_forwards_screening_key_to_screen_material(self):

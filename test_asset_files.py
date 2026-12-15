@@ -65,8 +65,15 @@ class ResolvePathTests(CustodyMixin, SimpleTestCase):
             self.skipTest("foreign-path rejection applies when running on POSIX")
         for bad in ("C:/Windows/evil.txt", "C:evil.txt", "\\\\server\\share\\x.txt",
                     "//server/share/x.txt"):
-            with self.assertRaises(ValidationError, msg=bad):
+            with self.assertRaises(ValidationError, msg=bad) as ctx:
                 asset_files.resolve_path(bad)
+            # CLIP-214 pin: the validation code stays "invalid" verbatim
+            self.assertEqual(ctx.exception.code, "invalid")
+        with self.assertRaises(ValidationError) as drive_ctx:
+            asset_files.resolve_path("C:/Windows/evil.txt")
+        self.assertEqual(
+            drive_ctx.exception.message,
+            "windows drive or UNC path is not a valid data-directory path")
 
     def test_symlink_escape_is_rejected(self):
         outside_dir = Path(tempfile.mkdtemp(prefix="clipshelf-outside-"))
@@ -266,6 +273,17 @@ class PrepareTests(CustodyMixin, SimpleTestCase):
                                   "position": "soon"}])
         self.assertEqual(cm.exception.message_dict["assets"][0],
                          "Invalid asset position.")
+
+    def test_prepare_non_list_and_missing_path_wording_is_pinned(self):
+        """CLIP-214 pin: the first two prepare rejections name their exact
+        wording; a mutated message must fail here."""
+        with self.assertRaises(ValidationError) as cm:
+            asset_files.prepare("nope")
+        self.assertEqual(cm.exception.message_dict["assets"][0], "Expected a list.")
+        with self.assertRaises(ValidationError) as cm:
+            asset_files.prepare([{"kind": "page"}])
+        self.assertEqual(cm.exception.message_dict["assets"][0],
+                         "Asset path is required.")
 
 
 class LinkKeyTests(SimpleTestCase):

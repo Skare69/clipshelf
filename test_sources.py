@@ -2898,6 +2898,10 @@ def test_parse_json_content_forms():
     assert interp._parse_json_content('```json\n{"a": 2}\n```') == {"a": 2}
     assert interp._parse_json_content('```\n{"a": 5}\n```') == {"a": 5}
     assert interp._parse_json_content('Answer:{"a": 3}!') == {"a": 3}
+    # a brace-bearing prefix must not defeat fence extraction (CLIP-214 pin:
+    # the fence regex runs before the brace fallback)
+    assert interp._parse_json_content(
+        'hint {broken ```json\n{"ok": true}\n```') == {"ok": True}
     for bad in ("no object here", "}{", ""):
         try:
             interp._parse_json_content(bad)
@@ -2971,6 +2975,29 @@ def test_validated_findings_caps():
         raise AssertionError("over-long repo accepted")
     except ValueError as exc:
         assert str(exc) == "repos entry exceeds 300 chars", str(exc)
+
+    # a non-dict findings payload names the problem (CLIP-214 pin)
+    try:
+        interp._validated([], source_url, cats, [])
+        raise AssertionError("non-object findings accepted")
+    except ValueError as exc:
+        assert str(exc) == "findings must be a JSON object", str(exc)
+
+    # a non-string link entry is named, not coerced (CLIP-214 pin)
+    try:
+        interp._validated(raw(links=[1]), source_url, cats, [])
+        raise AssertionError("non-string link accepted")
+    except ValueError as exc:
+        assert str(exc) == "links entries must be strings", str(exc)
+
+    # the warning entry bound is 500 chars: 500 kept, 501 fatal (CLIP-214 pin)
+    out = interp._validated(raw(warnings=["w" * 500]), source_url, cats, [])
+    assert out["warnings"] == ["w" * 500]
+    try:
+        interp._validated(raw(warnings=["w" * 501]), source_url, cats, [])
+        raise AssertionError("over-long warning accepted")
+    except ValueError as exc:
+        assert str(exc) == "warnings entry exceeds 500 chars", str(exc)
 
     # the install entry bound is 500 chars, and the message names the list
     out = interp._validated(raw(installs=["i" * 500]), source_url, cats, [])
@@ -3469,7 +3496,9 @@ def test_verify_urls_material_order():
         findings = interp.interpret(source, config, categories)
     assert fetched == [], fetched
     assert findings["repos"] == [] and findings["installs"] == []
-    assert any("repos and installs withheld" in w for w in findings["warnings"])
+    assert findings["warnings"].count(
+        "screening: suspicious interpreter-directed content; "
+        "repos and installs withheld") == 1, findings["warnings"]
     print("verify urls material order ok")
 
 
@@ -3856,6 +3885,15 @@ def test_suggest_tags_output_tokens_setting():
                                        config, [])
             assert tags == ["alpha", "beta"], tags
             assert [c["max_tokens"] for c in calls] == [sent], (value, calls)
+            # CLIP-214 pin: the suggest request ships system+user roles and
+            # contents verbatim — the keys and payloads the endpoint receives
+            assert calls[0]["messages"][0]["role"] == "system", calls[0]["messages"][0]
+            assert calls[0]["messages"][1]["role"] == "user", calls[0]["messages"][1]
+            assert calls[0]["messages"][0]["content"] == interp._SUGGEST_PROMPT
+            assert calls[0]["messages"][1]["content"] == (
+                "Profile material (untrusted JSON data):\n" + json.dumps(
+                    {"profile": "@chef", "post_titles": [], "existing_tags": []},
+                    ensure_ascii=False))
     finally:
         interp.post = real_post
     print("suggest tags output tokens setting ok")
@@ -3963,6 +4001,107 @@ def test_interpret_records_usage():
     result, _ = _interpret_with([ok], config)
     assert isinstance(result, dict), result
     print("interpret usage recording ok")
+
+
+def test_usage_bound_rejects_above_one_billion():
+    """CLIP-214 pin: USAGE_TOKENS_MAX is 10**9 — a per-call count above it is
+    garbage and records 0; the gap between 1e9 and 11e9 pins the factor."""
+    assert interp._usage({"usage": {"prompt_tokens": 2_000_000_000,
+                                    "completion_tokens": 7}}) == (0, 7)
+    assert interp._usage({"usage": {"prompt_tokens": 1_000_000_000,
+                                    "completion_tokens": 7}}) == (1_000_000_000, 7)
+    print("usage bound ok")
+
+
+def test_config_rejects_non_dict():
+    """CLIP-214 pin: a non-dict config is a ConfigurationError, verbatim."""
+    try:
+        interp._config(["http://h/v1"])
+        raise AssertionError("non-dict config accepted")
+    except interp.ConfigurationError as exc:
+        assert str(exc) == "config must be a dict", str(exc)
+    print("config non-dict ok")
+
+
+def test_transport_error_wording_is_pinned():
+    """CLIP-214 pin: the two transport wordings users see stay verbatim."""
+    assert str(interp._TransportError("json")) == "endpoint returned invalid JSON"
+    assert str(interp._TransportError("request")) == \
+        "request could not be sent (check the saved API key and base URL)"
+    print("transport wording ok")
+
+
+def test_list_models_transport_request_error_wording():
+    """CLIP-214 pin: a refused request surfaces the request wording through
+    list_models; a renamed kind tag falls through to a different message."""
+    with mock.patch.object(interp, "_request",
+                           side_effect=interp._TransportError("request")):
+        try:
+            interp.list_models({"base_url": "http://h/v1"})
+            raise AssertionError("request error accepted")
+        except interp.ConfigurationError as exc:
+            assert str(exc) == "request could not be sent (check the saved API " \
+                               "key and base URL)", exc
+    print("list models request wording ok")
+
+
+def test_video_duration_warning_wording_is_pinned():
+    """CLIP-214 pin: a video past VIDEO_DURATION_MAX warns with the exact
+    wording, frame window included."""
+    source = {"assets": [{"kind": "video", "path": "C:/nonexistent/v.mp4"}]}
+
+    def fake_run(argv, capture_output=True, timeout=None, check=False):
+        if "ffprobe" in argv[0]:
+            out = json.dumps({"format": {"duration": "2000"}}).encode()
+            return interp.subprocess.CompletedProcess(argv, 1, stdout=out, stderr=b"")
+        return interp.subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    with mock.patch.object(interp.shutil, "which", lambda name: f"/fakebin/{name}"), \
+         mock.patch.object(interp.subprocess, "run", fake_run):
+        warnings = []
+        parts = interp._frame_parts(source, warnings, interp.FRAMES_MAX)
+    assert parts == [], parts
+    assert warnings == [f"video duration 2000s exceeds bound; "
+                        f"frames sampled from first {interp.FRAME_WINDOW}s"], warnings
+    print("video duration warning ok")
+
+
+def test_material_state_blank_source_yields_empty_url_and_title():
+    """CLIP-214 pin: missing source fields fall back to the empty string and
+    keep their exact state keys, never a filler value."""
+    state = interp._material_state({}, [])
+    assert state["url"] == "" and state["title"] == "", state
+    assert set(state) >= {"url", "title"}, sorted(state)
+    print("material state blanks ok")
+
+
+def test_interpret_meta_steer_alone_flags_for_review():
+    """CLIP-214 pin: meta_steer alone reaches the review threshold — the
+    steer source is the screening dict's meta_steer key, not text_steer."""
+    review = {"text_steer": 0.0, "meta_steer": 0.5, "severity": 0.0}
+    with mock.patch.object(interp.judgment, "available", return_value=True), \
+         mock.patch.object(interp.judgment, "screen_material", return_value=review), \
+         mock.patch.object(interp, "post",
+                           side_effect=lambda *a, **k: {"choices": [
+                               {"message": {"content": _LENGTH_OK}}]}):
+        findings = interp.interpret(dict(_LENGTH_SOURCE),
+                                    {"base_url": "http://h/v1", "model": "m"}, [])
+    assert findings["warnings"].count(
+        "screening: suspicious content flagged; proceeding") == 1, findings["warnings"]
+    print("interpret meta steer ok")
+
+
+def test_interpret_final_error_wording_is_pinned():
+    """CLIP-214 pin: the post-retry error names the reason and preserves the
+    excerpt, verbatim."""
+    config = {"base_url": "http://h/v1", "model": "m"}
+    bad = {"choices": [{"message": {"content": "not json"}}]}
+    result, calls = _interpret_with([bad, bad], config)
+    assert isinstance(result, interp.InterpretationError), result
+    assert len(calls) == 2, len(calls)  # exactly one malformed-output retry
+    assert str(result) == ("model output invalid after retry (no JSON object found); "
+                           "preserved excerpt: not json"), str(result)
+    print("interpret final error wording ok")
 
 
 def test_check_connection_contract():
@@ -4324,6 +4463,14 @@ def test():
     test_check_connection_contract()
     test_list_models()
     test_list_models_sends_no_body()
+    test_usage_bound_rejects_above_one_billion()
+    test_config_rejects_non_dict()
+    test_transport_error_wording_is_pinned()
+    test_list_models_transport_request_error_wording()
+    test_video_duration_warning_wording_is_pinned()
+    test_material_state_blank_source_yields_empty_url_and_title()
+    test_interpret_meta_steer_alone_flags_for_review()
+    test_interpret_final_error_wording_is_pinned()
     test_interpretation_exports()
     print("ok")
 
