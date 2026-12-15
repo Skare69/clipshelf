@@ -2507,13 +2507,22 @@ class ImportTests(ApiTestCase):
 
         over = self._post_import(alice, legacy(6000, 4001))
         self.assertEqual(over.status_code, 400)
-        self.assertEqual(over.json()["detail"],
-                         "too many seen and removed URLs (10001 > 10000)")
+        self.assertEqual(
+            over.json()["detail"],
+            "too many seen and removed URLs (10001 > 10000). Split links, "
+            "seen and removed into more than one file below the caps")
         self.assertFalse(ImportRecord.objects.filter(user=self.alice).exists())
         self.assertEqual(
             os.listdir(os.path.join(os.path.realpath(self._data_dir()), "staging")),
             [],
         )
+        # A file past the cap must tell the user how to continue: a legacy
+        # payload with 10001 seen URLs alone carries the same instruction.
+        over_seen = self._post_import(alice, legacy(10001, 0))
+        self.assertEqual(over_seen.status_code, 400)
+        self.assertIn("Split links, seen and removed into more than one "
+                      "file below the caps", over_seen.json()["detail"])
+        self.assertFalse(ImportRecord.objects.filter(user=self.alice).exists())
         at_cap = self._post_import(alice, legacy(6000, 4000))
         self.assertEqual(at_cap.status_code, 201)
         self.assertEqual(at_cap.json()["import"]["status"], "pending")
@@ -2526,6 +2535,8 @@ class ImportTests(ApiTestCase):
         # interpreted legacy item does, because the import fetches its page.
         alice = self._login(self.alice)
         cap = services.MAX_IMPORT_MEDIA_ITEMS
+        split = (". Split links, seen and removed into more than one file "
+                 "below the caps")
 
         def tiktok(media, images=1, links=0):
             return json.dumps(
@@ -2537,14 +2548,15 @@ class ImportTests(ApiTestCase):
 
         staging = os.path.join(os.path.realpath(self._data_dir()), "staging")
         cases = [
-            (tiktok(cap + 1), f"too many items with media ({cap + 1} > {cap})"),
+            (tiktok(cap + 1),
+             f"too many items with media ({cap + 1} > {cap}){split}"),
             (tiktok(cap // 2, images=33),
              f"too many media files ({cap // 2 * 33} > "
-             f"{services.MAX_IMPORT_MEDIA_FILES})"),
+             f"{services.MAX_IMPORT_MEDIA_FILES}){split}"),
             (json.dumps({"links": {
                 f"https://i.example/{i}": {"interpreted": "2024-01-01"}
                 for i in range(cap + 1)}}).encode(),
-             f"too many items with media ({cap + 1} > {cap})"),
+             f"too many items with media ({cap + 1} > {cap}){split}"),
         ]
         for content, detail in cases:
             with self.subTest(detail=detail):

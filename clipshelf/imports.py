@@ -402,7 +402,8 @@ def _check_history_cap(seen, removed):
     if count > services.MAX_IMPORT_HISTORY:
         raise ValidationError(
             f"too many seen and removed URLs ({count} > "
-            f"{services.MAX_IMPORT_HISTORY})")
+            f"{services.MAX_IMPORT_HISTORY}). Split links, seen and removed "
+            "into more than one file below the caps")
 
 
 def _check_media_cap(items):
@@ -418,11 +419,13 @@ def _check_media_cap(items):
     if media_items > services.MAX_IMPORT_MEDIA_ITEMS:
         raise ValidationError(
             f"too many items with media ({media_items} > "
-            f"{services.MAX_IMPORT_MEDIA_ITEMS})")
+            f"{services.MAX_IMPORT_MEDIA_ITEMS}). Split links, seen and "
+            "removed into more than one file below the caps")
     if media_files > services.MAX_IMPORT_MEDIA_FILES:
         raise ValidationError(
             f"too many media files ({media_files} > "
-            f"{services.MAX_IMPORT_MEDIA_FILES})")
+            f"{services.MAX_IMPORT_MEDIA_FILES}). Split links, seen and "
+            "removed into more than one file below the caps")
 
 
 def _check_acquired_media(plans):

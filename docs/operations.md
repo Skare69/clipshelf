@@ -76,7 +76,9 @@ rows. Admission and the import engine refuse more than
 `MAX_IMPORT_HISTORY` (10000, clipshelf/services.py) `seen` and `removed`
 URLs together with a 400. The cap limits the count of history rows, not
 the lock time. The same transaction also writes the links and prompts of
-the import, and the lock time depends on the storage.
+the import, and the lock time depends on the storage. To import a legacy
+`library.json` over the caps, split `links`, `seen` and `removed` into
+more than one file below the caps.
 
 Measured on 2026-11-25 with
 `python3 scripts/bench_import_history.py <urls>` on the local disk of a
@@ -110,7 +112,9 @@ files (clipshelf/services.py). An item with media has images, a video or
 a cached page. An interpreted legacy item also counts, because the import
 fetches its page. The last row of the table is the largest import that
 admission accepts. The 10000 history URLs that admission also accepts add
-2 s to 3 s (measured separately, see above).
+2 s to 3 s (measured separately, see above). To import a legacy
+`library.json` over the caps, split `links`, `seen` and `removed` into
+more than one file below the caps.
 
 These caps budget for one import: about 16.6 s for media and links, plus
 the separately measured 2 s to 3 s for history. They cannot protect the
