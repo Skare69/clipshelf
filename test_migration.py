@@ -446,6 +446,9 @@ class ImportTests(MigrationMixin, TestCase):
         self.assertTrue(history.filter(
             collection=self.personal, kind=models.History.Kind.ALIAS,
             url=seen_alias, target_url="https://seen.example/1").exists())
+        manifest = models.ImportRecord.objects.get(user=self.user).manifest
+        self.assertEqual(manifest["seen"], args["seen"])
+        self.assertEqual(manifest["counts"]["seen"], 1)
         self.assertTrue(history.filter(
             collection=self.personal, kind=models.History.Kind.REMOVED,
             url="https://removed.example/x").exists())
