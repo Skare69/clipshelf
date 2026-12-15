@@ -496,7 +496,7 @@ dialog .field select{width:100%}
   .add{right:16px;bottom:calc(76px + env(safe-area-inset-bottom));width:48px;height:48px}
   .add svg{width:24px;height:24px}
   .shell{display:block}
-  .rail{position:fixed;z-index:25;inset:auto 0 0 0;height:auto;overflow:visible;display:block;
+  .rail{position:fixed;z-index:25;inset:auto 0 0 0;height:auto;overflow:visible;display:flex;flex-direction:column;gap:0;
     padding:0 0 env(safe-area-inset-bottom);background:var(--label);border-right:0;border-top:1px solid var(--edge)}
   .views{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0}
   .vw{flex-direction:column;justify-content:center;gap:4px;min-height:64px;padding:6px 2px 8px;
@@ -508,7 +508,16 @@ dialog .field select{width:100%}
   .vw .count{position:absolute;top:4px;left:calc(50% + 6px);margin:0}
   .vw .count:empty{display:none}
   .vw .count:not(.alert){display:none}
-  .cats,.ver{display:none}
+  .cats{display:none}
+  /* The update notice joins the bottom bar as a strip above the tabs; the version line stays a wide-screen detail. */
+  .ver{order:-1;flex:none;margin:0;padding:10px 16px;border-top:0;border-bottom:1px solid var(--edge)}
+  .ver:not(:has(.upd)){display:none}
+  .ver .rel{display:none}
+  /* Touch target: the strip button keeps the 44px minimum on phones. */
+  .ver a.upd{min-height:44px;margin:0}
+  /* The strip makes the bar about 65px taller: clear the last row and lift the floating Add button above the strip. */
+  .shell:has(.ver .upd)>main{padding-bottom:calc(215px + env(safe-area-inset-bottom))}
+  .top:has(~ .shell .ver .upd) .add{bottom:calc(141px + env(safe-area-inset-bottom))}
   .shell>main{padding:20px 16px calc(150px + env(safe-area-inset-bottom))}
   .catrow{display:flex}
   .vhead{margin-bottom:20px}
