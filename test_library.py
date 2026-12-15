@@ -2340,7 +2340,7 @@ class ImportTests(ApiTestCase):
                 acquisition, "import_export",
                 side_effect=lambda batch, directory, budget=None:
                     [fake_acquire(item["url"], directory) for item in batch]):
-            claimed = worker._claim_imports()
+            claimed = worker._claim_imports(1)
             self.assertEqual(len(claimed), 1)
             worker._run_import(claimed[0])
         record.refresh_from_db()

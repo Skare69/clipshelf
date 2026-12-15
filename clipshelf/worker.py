@@ -427,16 +427,15 @@ def _job_staging_cleanup_candidates(now=None):
 
 # ------------------------------------------------------------ browser import
 
-def _claim_imports(limit=None):
+def _claim_imports(limit):
     """Atomically claim pending ImportRecords queued by the upload endpoint.
 
-    The caller bounds the claim so at least one pool slot stays free for
-    capture jobs while imports run (a 1-slot pool still runs one import:
+    The caller bounds the claim. Imports run one at a time, so `main`
+    always passes at most 1: consecutive SQLite write holds then stay
+    inside the write-lock budget (a 1-slot pool still claims one import:
     never claiming would starve uploads instead). Inactive users' imports
     stay unclaimed.
     """
-    if limit is None:
-        limit = max(1, _concurrency() - 1)
     claimed = []
     with transaction.atomic():
         records = (models.ImportRecord.objects

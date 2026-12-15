@@ -872,7 +872,7 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
                       "format": "tiktok",
                       "client_request_id": str(uuid.uuid4())})
         # Simulate a coordinator crash after claiming but before importing.
-        worker._claim_imports()
+        worker._claim_imports(1)
         upstream = []
 
         def blocked_acquire(url, directory):
@@ -1137,7 +1137,7 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
             manifest={"status": "pending"})
         self.user.is_active = False
         self.user.save(update_fields=["is_active"])
-        self.assertEqual(worker._claim_imports(), [])
+        self.assertEqual(worker._claim_imports(1), [])
         self.assertEqual(
             models.ImportRecord.objects.get().manifest["status"], "pending")
 
