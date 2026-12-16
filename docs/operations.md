@@ -76,9 +76,23 @@ rows. Admission and the import engine refuse more than
 `MAX_IMPORT_HISTORY` (10000, clipshelf/services.py) `seen` and `removed`
 URLs together with a 400. The cap limits the count of history rows, not
 the lock time. The same transaction also writes the links and prompts of
-the import, and the lock time depends on the storage. To import a legacy
-`library.json` over the caps, split `links`, `seen` and `removed` into
-more than one file below the caps.
+the import, and the lock time depends on the storage.
+
+To split a legacy `library.json`:
+
+1. Split the export into files below all import limits.
+2. Put removed history in JSON files that contain no links or prompts.
+   Give each history file `"links": {}` and a `removed` object with its keys.
+   Keep every `removed` key, even if it is an alias.
+3. Use the same account and collection for all files.
+4. Import the history files first.
+   Wait for each history import to succeed before you import any links.
+
+Upload acceptance does not mean success. On the server, run
+`python3 clipshelf.py pending --user <email>`. This command lists open imports
+for the account, even imports with errors.
+Wait until the history import no longer appears in the list.
+A later history import does not delete links that the importer already added.
 
 Measured on 2026-11-25 with
 `python3 scripts/bench_import_history.py <urls>` on the local disk of a
@@ -112,9 +126,8 @@ files (clipshelf/services.py). An item with media has images, a video or
 a cached page. An interpreted legacy item also counts, because the import
 fetches its page. The last row of the table is the largest import that
 admission accepts. The 10000 history URLs that admission also accepts add
-2 s to 3 s (measured separately, see above). To import a legacy
-`library.json` over the caps, split `links`, `seen` and `removed` into
-more than one file below the caps.
+2 s to 3 s (measured separately, see above). When a legacy export exceeds a
+media cap, follow the split steps above.
 
 These caps budget for one import: about 16.6 s for media and links, plus
 the separately measured 2 s to 3 s for history. They cannot protect the

@@ -2382,6 +2382,39 @@ class ImportTests(ApiTestCase):
         self.assertEqual(record.manifest["result"]["counts"]["entries"], 1)
         self.assertEqual(Entry.objects.count(), 1)
 
+    def test_import_removed_history_before_links_keeps_links_removed(self):
+        alice = self._login(self.alice)
+        collection = self.alice_personal
+        removed = "https://example.com/removed"
+        control = "https://example.com/control"
+        history = {"links": {}, "removed": {
+            removed: "2024-01-01",
+            "https://github.com/foo/bar/blob/main/readme.md": "2024-01-01",
+        }}
+        links = {"links": {
+            removed: {},
+            "https://github.com/foo/bar/blob/Main/ReadMe.md": {},
+            control: {},
+        }}
+
+        for payload in (history, links):
+            upload = self._post_import(
+                alice, json.dumps(payload).encode(), collection=collection)
+            self.assertEqual(upload.status_code, 201)
+            claimed = worker._claim_imports(1)
+            self.assertEqual(len(claimed), 1)
+            record = claimed[0]
+            self.assertEqual(str(record.id), upload.json()["import"]["id"])
+            worker._run_import(record)
+            record.refresh_from_db()
+            self.assertEqual(record.manifest["status"], "done",
+                             record.manifest.get("error"))
+
+        response = alice.get("/api/entries", {"collection_id": str(collection.id)})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([entry["url"] for entry in response.json()["entries"]],
+                         [control])
+
     def test_requeue_only_moves_errored_records(self):
         record = ImportRecord.objects.create(
             user=self.alice,
@@ -2499,6 +2532,9 @@ class ImportTests(ApiTestCase):
         # write lock past the 30s busy_timeout and failed other users'
         # writes (scripts/bench_import_history.py). Both maps count.
         alice = self._login(self.alice)
+        split = (". Split the export into files below the limits. "
+                 "Import all removed history first. "
+                 "Wait for each history import to succeed before you import any links.")
 
         def legacy(seen, removed):
             return json.dumps({
@@ -2511,8 +2547,7 @@ class ImportTests(ApiTestCase):
         self.assertEqual(over.status_code, 400)
         self.assertEqual(
             over.json()["detail"],
-            "too many seen and removed URLs (10001 > 10000). Split links, "
-            "seen and removed into more than one file below the caps")
+            f"too many seen and removed URLs (10001 > 10000){split}")
         self.assertFalse(ImportRecord.objects.filter(user=self.alice).exists())
         self.assertEqual(
             os.listdir(os.path.join(os.path.realpath(self._data_dir()), "staging")),
@@ -2522,8 +2557,9 @@ class ImportTests(ApiTestCase):
         # payload with 10001 seen URLs alone carries the same instruction.
         over_seen = self._post_import(alice, legacy(10001, 0))
         self.assertEqual(over_seen.status_code, 400)
-        self.assertIn("Split links, seen and removed into more than one "
-                      "file below the caps", over_seen.json()["detail"])
+        self.assertEqual(
+            over_seen.json()["detail"],
+            f"too many seen and removed URLs (10001 > 10000){split}")
         self.assertFalse(ImportRecord.objects.filter(user=self.alice).exists())
         at_cap = self._post_import(alice, legacy(6000, 4000))
         self.assertEqual(at_cap.status_code, 201)
@@ -2537,8 +2573,13 @@ class ImportTests(ApiTestCase):
         # interpreted legacy item does, because the import fetches its page.
         alice = self._login(self.alice)
         cap = services.MAX_IMPORT_MEDIA_ITEMS
-        split = (". Split links, seen and removed into more than one file "
-                 "below the caps")
+        split = ". Split the export into files below the limits."
+        legacy_split = (f"{split} Import all removed history first. "
+                        "Wait for each history import to succeed before you import any links.")
+        media_count = cap // 2
+        images_per_item = 33
+        file_limit_error = (f"too many media files ({media_count * images_per_item} > "
+                            f"{services.MAX_IMPORT_MEDIA_FILES})")
 
         def tiktok(media, images=1, links=0):
             return json.dumps(
@@ -2552,13 +2593,18 @@ class ImportTests(ApiTestCase):
         cases = [
             (tiktok(cap + 1),
              f"too many items with media ({cap + 1} > {cap}){split}"),
-            (tiktok(cap // 2, images=33),
-             f"too many media files ({cap // 2 * 33} > "
-             f"{services.MAX_IMPORT_MEDIA_FILES}){split}"),
+            (tiktok(media_count, images=images_per_item),
+             f"{file_limit_error}{split}"),
             (json.dumps({"links": {
                 f"https://i.example/{i}": {"interpreted": "2024-01-01"}
                 for i in range(cap + 1)}}).encode(),
-             f"too many items with media ({cap + 1} > {cap}){split}"),
+             f"too many items with media ({cap + 1} > {cap}){legacy_split}"),
+            (json.dumps({"links": {
+                f"https://m.example/{i}": {
+                    "images": [f"cache/{i}-{k}.jpg" for k in range(images_per_item)],
+                }
+                for i in range(media_count)}}).encode(),
+             f"{file_limit_error}{legacy_split}"),
         ]
         for content, detail in cases:
             with self.subTest(detail=detail):

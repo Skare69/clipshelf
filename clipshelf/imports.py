@@ -393,8 +393,15 @@ def parse_upload(data):
             f"too many items ({count} > {services.MAX_IMPORT_ITEMS})")
     if fmt == "legacy":
         _check_history_cap(args["seen"], args["removed"])
-    _check_media_cap(args["items"])
+    _check_media_cap(args["items"], legacy=fmt == "legacy")
     return fmt, args
+
+
+_SPLIT_EXPORT = "Split the export into files below the limits."
+_SPLIT_LEGACY_EXPORT = (
+    _SPLIT_EXPORT + " Import all removed history first. "
+    "Wait for each history import to succeed before you import any links."
+)
 
 
 def _check_history_cap(seen, removed):
@@ -404,11 +411,10 @@ def _check_history_cap(seen, removed):
     if count > services.MAX_IMPORT_HISTORY:
         raise ValidationError(
             f"too many seen and removed URLs ({count} > "
-            f"{services.MAX_IMPORT_HISTORY}). Split links, seen and removed "
-            "into more than one file below the caps")
+            f"{services.MAX_IMPORT_HISTORY}). {_SPLIT_LEGACY_EXPORT}")
 
 
-def _check_media_cap(items):
+def _check_media_cap(items, *, legacy=True):
     """Refuse imports past MAX_IMPORT_MEDIA_ITEMS items with media or
     MAX_IMPORT_MEDIA_FILES media files: each such item writes its Job,
     source and Asset rows inside the import's one write transaction."""
@@ -418,16 +424,15 @@ def _check_media_cap(items):
         if files or item.get("interpreted"):
             media_items += 1
             media_files += files
+    split_advice = _SPLIT_LEGACY_EXPORT if legacy else _SPLIT_EXPORT
     if media_items > services.MAX_IMPORT_MEDIA_ITEMS:
         raise ValidationError(
             f"too many items with media ({media_items} > "
-            f"{services.MAX_IMPORT_MEDIA_ITEMS}). Split links, seen and "
-            "removed into more than one file below the caps")
+            f"{services.MAX_IMPORT_MEDIA_ITEMS}). {split_advice}")
     if media_files > services.MAX_IMPORT_MEDIA_FILES:
         raise ValidationError(
             f"too many media files ({media_files} > "
-            f"{services.MAX_IMPORT_MEDIA_FILES}). Split links, seen and "
-            "removed into more than one file below the caps")
+            f"{services.MAX_IMPORT_MEDIA_FILES}). {split_advice}")
 
 
 def _check_acquired_media(plans):
@@ -513,7 +518,10 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
     removed_urls = list(removed)
     removed_keys = {lib.norm(url) or url for url in removed_urls}
     items, refused = _dedupe(items, removed_keys)
-    _check_media_cap(items)
+    if origin == "legacy-import":
+        _check_media_cap(items)
+    else:
+        _check_media_cap(items, legacy=False)
 
     digest = _input_digest(items, prompts, seen, removed, cache_dir)
     existing = (None if dry_run else
