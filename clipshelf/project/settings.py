@@ -250,6 +250,9 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
 # stricter than allauth's parser: "30/h" (per-IP) and "ip"/"key" scopes are
 # refused, because these budgets are per-user and an IP scope would
 # silently collapse a LAN behind one proxy address into one bucket.
+# A zero-length or non-finite window is refused as well: allauth's
+# apply_rate drops every earlier hit in a zero window, so the budget
+# would admit every request.
 # An invalid value stops the boot instead of silently keeping the default.
 _RATE_PATTERN = re.compile(r"^\d+/(\d+(?:\.\d+)?)?([smhd])/user$")
 _RATE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}

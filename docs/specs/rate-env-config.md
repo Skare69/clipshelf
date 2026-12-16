@@ -22,6 +22,11 @@ real environment settings.
 - Grammar: `count/period/user`; period `s`, `m`, `h` or `d`; count a
   non-negative integer; a float period multiplier (`1.5h`) is allowed, as
   allauth's parser accepts.
+- The window (multiplier times the unit, in seconds) must be finite and
+  greater than zero (CLIP-230). allauth's `apply_rate` drops every earlier
+  hit when the window is zero, so a zero window admits every request. The
+  validator refuses `1/0s/user`, `1/0.0h/user`, a window that underflows
+  to zero, and a window that overflows to infinity.
 - Blank behaves as unset: compose.yaml passes `""` when the `.env` omits
   the name, like `CLIPSHELF_MAX_IMPORT_BYTES`.
 - An invalid value raises `ImproperlyConfigured` at boot: the server refuses
@@ -39,7 +44,8 @@ real environment settings.
 ## Error cases
 
 - Malformed value (wrong shape, unknown period, negative or non-integer
-  count): boot fails with `ImproperlyConfigured` naming the variable.
+  count) or a window that is zero or not finite: boot fails with
+  `ImproperlyConfigured` naming the variable.
 - Unset or blank value: documented default, no error.
 
 ## Acceptance checks
@@ -49,8 +55,12 @@ real environment settings.
 - Subprocess boot tests: unset keeps all six defaults; an exported value
   lands in settings; an invalid value fails the boot with the variable
   named (`test_library.py`).
-- Property: the validator accepts per-user rate strings allauth's
-  `parse_rate` accepts; anything allauth refuses is refused with
+- Subprocess boot tests: `1/0s/user` and `1/0.0h/user` fail the boot with
+  the variable named; `1/0.5h/user` boots and its second distinct capture
+  POST answers HTTP 429 (`test_library.py`).
+- Property: the validator accepts per-user rate strings that allauth's
+  `parse_rate` parses with a finite duration greater than zero; it refuses
+  anything allauth refuses, and every zero or non-finite window, with
   `ImproperlyConfigured` (`test_properties.py`).
 
 ## Non-goals

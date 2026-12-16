@@ -50,6 +50,11 @@ period is one of `s`, `m`, `h`, `d`, for example `30/h/user`:
 A replay of an already accepted capture or import does not spend a count.
 A request to requeue a failed import spends one count.
 
+The period can start with a number, for example `1.5h`. The window must be
+longer than zero seconds. A zero window lets every request pass. The server
+refuses to start with a zero window, for example `1/0s/user` or
+`1/0.0h/user`.
+
 Blank behaves as unset. An invalid value stops the boot with an error that
 names the variable: the server never silently keeps the default. The counts
 share the process-local cache, so like every limit in this image they are
