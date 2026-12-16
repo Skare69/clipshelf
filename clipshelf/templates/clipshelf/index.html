@@ -56,8 +56,8 @@
     <p class="hint">The capture goes to the Inbox at once. The server then fetches and reads each link.</p>
     <button id="capBtn" class="btn signal" type="button">Save capture</button>
   </div>
-  <details class="imp">
-    <summary>Import a TikTok export or a library.json</summary>
+  <details class="imp" id="impDetails">
+    <summary id="impSummary">Import a TikTok export or a library.json</summary>
     <div class="row">
       <label class="filebtn">Choose a file<input id="impFile" type="file" accept=".json,application/json"></label>
       <button id="impBtn" class="btn primary" type="button" disabled>Import</button>
@@ -66,6 +66,11 @@
     </div>
     <progress id="impProg" class="prog" max="100" value="0" aria-label="Import upload progress" hidden></progress>
     <p class="err" id="impErr" role="alert" hidden></p>
+    <div class="imp-result" id="impRefusals">
+      <p id="impCount" role="status" tabindex="-1"></p>
+      <ul id="impUrls" hidden></ul>
+      <p id="impOmitted" hidden></p>
+    </div>
     <p class="hint">Accepts a TikTok browser export (<code>tiktok.json</code>) or a legacy <code>library.json</code>. The server rejects an export above its import ceiling as a whole and never cuts it. A legacy library keeps its media only if its old <code>cache/</code> directory was first copied to <code>import-cache/</code> in the server data directory. Otherwise the entries come in without media, and the manifest lists what is missing.</p>
   </details>
 </dialog>

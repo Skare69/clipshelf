@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from datetime import timedelta
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.mail.backends.base import BaseEmailBackend
+from django.core.management import call_command
 from django.http import Http404
 from django.db import IntegrityError, connection, transaction
 from django.test import Client, TestCase, TransactionTestCase, override_settings
@@ -2813,6 +2815,134 @@ class ImportTests(ApiTestCase):
         self.assertTrue(
             Entry.objects.filter(key="https://good.example/page").exists())
         self.assertFalse(Entry.objects.filter(key=refused).exists())
+
+    def test_upload_receipt_reports_refused_url_to_the_uploader(self):
+        # WHATWG URL accepts the refused URL, but urlsplit finds no host.
+        shared = self._shared_with_member()
+        bob = self._login(self.bob)
+        accepted = "https://good.example/page"
+        refused = "https:refused.example/blocked"
+        content = json.dumps([
+            {"url": accepted, "desc": "good"},
+            {"url": refused},
+        ]).encode()
+        first = self._post_import(bob, content, collection=shared, user=self.bob)
+        self.assertEqual(first.status_code, 201)
+        record_id = first.json()["import"]["id"]
+        receipt_url = f"/api/import/{record_id}"
+        pending = bob.get(receipt_url)
+        self.assertEqual(pending.status_code, 200)
+        self.assertEqual(pending.json(), {"import": {"id": record_id, "status": "pending"}})
+
+        with mock.patch.object(acquisition, "import_export",
+                               side_effect=self._fake_import_export) as acquire:
+            claimed = worker._claim_imports(1)
+            self.assertEqual(len(claimed), 1)
+            worker._run_import(claimed[0])
+        self.assertEqual(
+            [item["url"] for call in acquire.call_args_list for item in call.args[0]],
+            [accepted],
+        )
+        record = ImportRecord.objects.get(pk=record_id)
+        self.assertEqual(record.manifest["status"], "done")
+        self.assertIsNone(record.manifest.get("error"))
+        self.assertEqual(
+            record.manifest["result"]["manifest"]["counts"]["refused"], 1)
+        self.assertEqual(record.manifest["result"]["manifest"]["refused"], [refused])
+        self.assertTrue(Entry.objects.filter(key=accepted).exists())
+        self.assertFalse(Entry.objects.filter(key=refused).exists())
+
+        done = bob.get(receipt_url)
+        self.assertEqual(done.status_code, 200)
+        self.assertEqual(done.headers["Cache-Control"], "no-store")
+        self.assertEqual(done.json(), {"import": {
+            "id": record_id, "status": "done",
+            "refusals": {"count": 1, "urls": [refused]},
+        }})
+        replay = self._post_import(bob, content, collection=shared, user=self.bob)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), done.json())
+
+        # The collection owner can read the entries, but not Bob's receipt.
+        alice = self._login(self.alice)
+        listing = alice.get("/api/entries", {"collection_id": str(shared.id)})
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual([entry["url"] for entry in listing.json()["entries"]], [accepted])
+        for client, status in ((alice, 404), (Client(), 401)):
+            with self.subTest(status=status):
+                denied = client.get(receipt_url)
+                self.assertNotContains(denied, refused, status_code=status)
+                self.assertNotIn("import", denied.json())
+
+    def test_refused_only_upload_caps_receipt_without_creating_entries(self):
+        alice = self._login(self.alice)
+        long_url = "https:refused.example/" + "x" * 250
+        short_urls = [f"https:refused.example/{i}" for i in range(24, 0, -1)]
+        urls = [long_url, *short_urls, long_url]
+        content = json.dumps([{"url": url} for url in urls]).encode()
+        first = self._post_import(alice, content)
+        self.assertEqual(first.status_code, 201)
+        record_id = first.json()["import"]["id"]
+
+        with mock.patch.object(acquisition, "import_export",
+                               side_effect=self._fake_import_export) as acquire:
+            claimed = worker._claim_imports(1)
+            self.assertEqual(len(claimed), 1)
+            worker._run_import(claimed[0])
+        self.assertFalse(any(call.args[0] for call in acquire.call_args_list))
+        self.assertFalse(Job.objects.exists())
+
+        done = alice.get(f"/api/import/{record_id}")
+        self.assertEqual(done.status_code, 200)
+        self.assertEqual(done.json(), {"import": {
+            "id": record_id, "status": "done",
+            "refusals": {"count": 26, "urls": [long_url[:200], *short_urls[:19]]},
+        }})
+        replay = self._post_import(alice, content)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), done.json())
+        listing = alice.get("/api/entries")
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.json()["count"], 0)
+
+    def test_upload_replay_of_cli_import_reports_its_own_refused_url(self):
+        alice = self._login(self.alice)
+        accepted = "https://good.example/page"
+        cli_refused = "https:refused.example/cli"
+        upload_refused = "https:refused.example/upload"
+        # The CLI and the worker must use the same cache directory for a match.
+        cache_dir = Path(self._data_dir(), "import-cache")
+        cache_dir.mkdir()
+        source = cache_dir.parent / "library.json"
+        source.write_text(json.dumps({"links": {accepted: {}, cli_refused: {}}}),
+                          encoding="utf-8")
+        content = json.dumps({"links": {accepted: {}, upload_refused: {}}}).encode()
+
+        cli_output = StringIO()
+        with mock.patch.object(acquisition, "import_export",
+                               side_effect=self._fake_import_export) as acquire:
+            call_command("import_library", "--user", self.alice.email,
+                         "--input", str(source), "--cache", str(cache_dir),
+                         stdout=cli_output)
+            self.assertIn("imported:", cli_output.getvalue())
+            acquire.reset_mock()
+            first = self._post_import(alice, content)
+            self.assertEqual(first.status_code, 201)
+            record_id = first.json()["import"]["id"]
+            claimed = worker._claim_imports(1)
+            self.assertEqual(len(claimed), 1)
+            worker._run_import(claimed[0])
+        acquire.assert_not_called()
+
+        done = alice.get(f"/api/import/{record_id}")
+        self.assertEqual(done.status_code, 200)
+        self.assertEqual(done.json(), {"import": {
+            "id": record_id, "status": "done",
+            "refusals": {"count": 1, "urls": [upload_refused]},
+        }})
+        replay = self._post_import(alice, content)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json(), done.json())
 
     def test_entries_api_never_returns_non_http_url(self):
         # A pre-fix row can still carry a non-http key in the database.

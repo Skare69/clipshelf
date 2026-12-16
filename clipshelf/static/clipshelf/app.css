@@ -376,6 +376,7 @@ td .acts{justify-content:flex-end;flex-wrap:nowrap}
 .filebtn:hover{border-color:var(--ink);background:var(--hover)}
 .filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
 .filebtn:focus-within{outline:2px solid var(--ink);outline-offset:2px}
+.filebtn:has(input:disabled){opacity:.5;pointer-events:none}
 .prog{height:6px;margin:12px 0;padding:0;border:0;border-radius:3px;background:var(--label2);
   overflow:hidden;max-width:420px;appearance:none;-webkit-appearance:none}
 .prog::-webkit-progress-bar{background:var(--label2);border-radius:3px}
@@ -409,6 +410,7 @@ td .acts{justify-content:flex-end;flex-wrap:nowrap}
   box-shadow:0 10px 28px -8px rgb(0 0 0 / .45);animation:rise .2s var(--ease) both}
 .banner:not(:popover-open){display:none}
 .banner.err{background:var(--err);color:var(--label)}
+.banner.neutral{background:var(--label);color:var(--ink);border:1px solid var(--edge)}
 .banner .grow-text{flex:1;min-width:0}
 .banner .btn{min-height:32px;background:transparent;border-color:currentColor;color:inherit}
 .banner .iconbtn{color:inherit;width:32px;height:32px}
@@ -444,6 +446,12 @@ details.imp{margin-top:24px;padding-top:16px;border-top:1px dashed var(--edge)}
 details.imp>summary{cursor:pointer;font-weight:600}
 details.imp[open]>summary{margin-bottom:12px}
 details.imp>.hint,details.imp>.err,details.imp>.prog{margin-top:12px}
+.imp-result:has(#impCount:not(:empty)){margin-top:12px;padding:8px 12px;border:1px solid var(--hair);
+  border-radius:var(--r-ctl);background:var(--label2);font-size:var(--t2)}
+.imp-result p{font-variant-numeric:tabular-nums}
+#impCount{font-weight:700}
+.imp-result ul{margin:8px 0 0;padding-inline-start:16px;overflow-wrap:anywhere}
+.imp-result li+li,.imp-result #impOmitted{margin-top:8px}
 /* Dialog fields take the dialog's full width (the 520px cap is for page panels). */
 dialog .field{max-width:none}
 dialog .field select{width:100%}
@@ -526,6 +534,8 @@ dialog .field select{width:100%}
   .catrow{display:flex}
   .vhead{margin-bottom:20px}
   .banner{bottom:calc(80px + env(safe-area-inset-bottom))}
+  .banner.neutral :is(.btn,.iconbtn){min-height:44px}
+  .banner.neutral .iconbtn{width:44px}
   .rows>li{grid-template-columns:minmax(0,1fr)}
   .rside{justify-content:space-between}
   .rside .date{text-align:left;min-width:0}

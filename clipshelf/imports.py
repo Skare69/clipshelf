@@ -29,6 +29,8 @@ from clipshelf import (
 
 log = logging.getLogger(__name__)
 
+MAX_REFUSED_URL_LENGTH = 200
+
 
 def _data(*parts):
     return Path(settings.DATA_DIR).joinpath(*parts)
@@ -586,7 +588,8 @@ def _dedupe(items, removed_keys):
     """Exact-duplicate and removal suppression across both recognized key
     forms: a cased URL must match a legacy all-lowercase seen/removed key.
 
-    Return the accepted items and the first 200 characters of each refused URL.
+    Return the accepted items and each refused URL, cut to
+    MAX_REFUSED_URL_LENGTH characters.
     """
     seen_keys = set()
     refused = []
@@ -594,7 +597,7 @@ def _dedupe(items, removed_keys):
     for item in items:
         url = _url_item(item)
         if url is None:
-            refused.append(str(item["url"])[:200])
+            refused.append(str(item["url"])[:MAX_REFUSED_URL_LENGTH])
             continue
         key = publication.link_key(url)
         keys = publication.link_keys(key)

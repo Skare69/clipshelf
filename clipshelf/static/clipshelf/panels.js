@@ -1,7 +1,7 @@
 /* clipshelf web app — library, inbox, collections, settings panels. */
 "use strict";
 
-import { $, FALLBACK, ICONS, S, api, banner, captureActive, captureBad, catsFresh, closeDialog, confirmDialog, copyBtn, csrf, el, fmtDate, fmtWhen, hostOf, icon, note, onAuthLoss, onEnter, out, refreshMe, safeUrl, setView, shortHost, toast, uuid, vhead } from "./core.js";
+import { $, FALLBACK, ICONS, S, api, banner, captureActive, captureBad, catsFresh, closeDialog, confirmDialog, copyBtn, csrf, el, fmtDate, fmtWhen, hideBanner, hostOf, icon, note, onAuthLoss, onEnter, out, refreshMe, safeUrl, setView, shortHost, toast, uuid, vhead } from "./core.js";
 
 /* ---------- shared view pieces ---------- */
 const qInput = $("#q"), qClear = $("#qclear");
@@ -237,7 +237,7 @@ function emptyLibrary() {
   return el("div", { class: "empty" },
     el("b", { text: `Nothing in ${colName()} yet.` }),
     el("p", { text: "Share a link to Clipshelf on your phone, or press Add to paste links. The server fetches each link, reads it, and shelves it here." }),
-    el("button", { class: "btn primary", type: "button", onclick: openAdd }, "Add a capture"));
+    el("button", { class: "btn primary", type: "button", onclick: () => openAdd() }, "Add a capture"));
 }
 function resetHeaderFilters() {
   S.q = ""; S.cat = ""; S.tag = ""; S.kind = "";
@@ -571,15 +571,17 @@ function renderAssets(assets) {
 /* ---------- add dialog: capture + import ---------- */
 const addDlg = $("#addDlg"), capText = $("#capText"), capErr = $("#capErr"),
   capCol = $("#capCol"), capBtn = $("#capBtn");
-function openAdd() {
+let addSession = 0;
+function openAdd(focus = capText) {
   capErr.hidden = true;
   capCol.replaceChildren(...(S.me?.collections || []).map(c =>
     el("option", { value: c.id, text: c.name + (c.kind === "personal" ? " (private)" : "") })));
   capCol.value = S.col;
+  addSession++;
   addDlg.showModal();
-  capText.focus();
+  focus.focus();
 }
-$("#addBtn").addEventListener("click", openAdd);
+$("#addBtn").addEventListener("click", () => openAdd());
 capBtn.addEventListener("click", async () => {
   const text = capText.value.trim();
   capErr.hidden = true;
@@ -601,19 +603,128 @@ capBtn.addEventListener("click", async () => {
   capBtn.disabled = false;
 });
 
-const impFile = $("#impFile"), impBtn = $("#impBtn"), impErr = $("#impErr"),
-  impProg = $("#impProg"), impStat = $("#impStat");
+const impFile = $("#impFile"), impBtn = $("#impBtn"), impErr = $("#impErr"), impName = $("#impName"),
+  impProg = $("#impProg"), impStat = $("#impStat"), impDetails = $("#impDetails"), impSummary = $("#impSummary"),
+  impCount = $("#impCount"), impUrls = $("#impUrls"), impOmitted = $("#impOmitted");
+const importId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const importStatuses = new Set(["pending", "running", "done", "error"]);
+const importStatusError = "The browser could not check the import status. Upload the same file to check it again.";
+const importRefusalBanner = "import-refusals";
+
+function readImportReceipt(data, expectedId) {
+  const receipt = data?.import;
+  if (typeof receipt?.id !== "string" || receipt.id.length !== 36 || !importId.test(receipt.id)
+      || (expectedId !== undefined && receipt.id !== expectedId) || !importStatuses.has(receipt.status)) {
+    throw new Error("Invalid import receipt");
+  }
+  if (receipt.status === "error" ? typeof receipt.error !== "string" : receipt.error !== undefined) {
+    throw new Error("Invalid import error");
+  }
+  const r = receipt.refusals;
+  if (r !== undefined && (receipt.status !== "done" || !Number.isSafeInteger(r?.count) || r.count < 1
+      || !Array.isArray(r.urls) || r.urls.length > r.count
+      || r.urls.some(url => typeof url !== "string"))) {
+    throw new Error("Invalid import refusals");
+  }
+  return receipt;
+}
+
+function openImport(focus = impSummary) {
+  impDetails.open = true;
+  if (!addDlg.open) {
+    // The banner action disappears. Let the dialog restore focus to Add.
+    $("#addBtn").focus({ preventScroll: true });
+    openAdd(focus);
+  } else focus.focus();
+}
+
+function showImportRefusals(refusals) {
+  const { count, urls } = refusals;
+  const omitted = count - urls.length;
+  impUrls.replaceChildren(...urls.map(url => el("li", { dir: "auto", text: url })));
+  impUrls.hidden = false;
+  impOmitted.textContent = omitted
+    ? `${omitted.toLocaleString()} ${omitted === 1 ? "more URL is" : "more URLs are"} not in this list.` : "";
+  impOmitted.hidden = !omitted;
+  impCount.textContent = `${count.toLocaleString()} ${count === 1 ? "URL" : "URLs"} did not import`;
+}
+
+function finishImport(done = false) {
+  if (done) {
+    impFile.value = "";
+    impName.textContent = "";
+  }
+  impFile.disabled = false;
+  impBtn.disabled = done || !impFile.files.length;
+  impProg.hidden = true;
+  impProg.value = 0;
+  impStat.textContent = "";
+}
+
+function failImport(message) {
+  finishImport();
+  if (addDlg.open) impDetails.open = true;
+  else banner("err", message, { sticky: true, actions: [{ label: "Open import", onclick: openImport }] });
+  impErr.textContent = message;
+  impErr.hidden = false;
+}
+
+async function trackImport(data, session) {
+  let receipt;
+  try {
+    receipt = readImportReceipt(data);
+    impProg.hidden = true;
+    while (receipt.status === "pending" || receipt.status === "running") {
+      const message = receipt.status === "pending" ? "The import is in the queue." : "The import is in progress.";
+      if (impStat.textContent !== message) impStat.textContent = message;
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (!S.me) { finishImport(); return; }
+      receipt = readImportReceipt(await api(`/api/import/${receipt.id}`), receipt.id);
+    }
+  } catch (e) {
+    if (e.status === 401) finishImport();
+    else failImport(importStatusError);
+    return;
+  }
+  if (receipt.status === "error") {
+    failImport(`The server could not process this import: ${receipt.error.slice(0, 300)}. Upload the file again to retry it. See the server log for details.`);
+    return;
+  }
+  finishImport(true);
+  if (S.view === "library") void loadEntries(true);
+  if (!receipt.refusals) {
+    if (addDlg.open && session === addSession) addDlg.close();
+    banner("ok", "The import is complete.", {
+      actions: [{ label: "Open Library", onclick: () => setView("library") }] });
+    return;
+  }
+  if (addDlg.open) impDetails.open = true;
+  showImportRefusals(receipt.refusals);
+  if (!addDlg.open) {
+    banner("neutral", impCount.textContent, { key: importRefusalBanner, sticky: true, actions: [{
+      label: "View details", onclick: () => openImport(impCount)
+    }] });
+  }
+}
 impFile.addEventListener("change", () => {
   impErr.hidden = true;
-  $("#impName").textContent = impFile.files[0]?.name || "";
-  impBtn.disabled = !impFile.files.length;
+  impName.textContent = impFile.files[0]?.name || "";
+  impBtn.disabled = impFile.disabled || !impFile.files.length;
 });
 impBtn.addEventListener("click", () => {
   const file = impFile.files[0];
-  if (!file || !S.me) return;
+  if (!file || !S.me || impFile.disabled) return;
+  hideBanner(importRefusalBanner);
+  const session = addSession;
   impErr.hidden = true;
-  impBtn.disabled = true;
+  impCount.textContent = "";
+  impUrls.replaceChildren();
+  impUrls.hidden = true;
+  impOmitted.textContent = "";
+  impOmitted.hidden = true;
+  impFile.disabled = impBtn.disabled = true;
   impProg.hidden = false;
+  impStat.textContent = "Uploading…";
   const fd = new FormData();
   fd.append("client_request_id", uuid());
   fd.append("collection_id", capCol.value || S.col);
@@ -638,41 +749,17 @@ impBtn.addEventListener("click", () => {
     impStat.textContent = `Uploading ${pct}% (${(ev.loaded / 1048576).toFixed(1)} of ${(ev.total / 1048576).toFixed(1)} MiB)`;
   });
   xhr.addEventListener("load", () => {
-    impBtn.disabled = false;
-    let data = null; try { data = JSON.parse(xhr.responseText); } catch {}
-    if (xhr.status === 200 || xhr.status === 201) {
-      if (data?.import?.status === "error") {
-        // A re-upload of an errored import re-queues it (201 pending), so
-        // this stored failure only arrives when the record errored while
-        // this upload was in flight. Uploading the file again retries it.
-        impProg.hidden = true;
-        impErr.textContent = `The server could not process this import: ${String(data.import.error || "unknown error").slice(0, 300)}. Upload the file again to retry it, or check the server log.`;
-        impErr.hidden = false;
-        return;
-      }
-      impProg.hidden = true; impProg.value = 0;
-      impStat.textContent = "";
-      impFile.value = ""; $("#impName").textContent = ""; impBtn.disabled = true;
-      addDlg.close();
-      banner("ok", "Import accepted. The entries appear in the Library while the worker processes them.", {
-        actions: [{ label: "Open Library", onclick: () => setView("library") }], ms: 8000 });
-      clearTimeout(S.libTimer);
-      S.libTimer = setTimeout(() => { if (S.view === "library") loadEntries(true); }, 4000);
-      return;
-    }
-    if (xhr.status === 401) { onAuthLoss(); return; }
-    impProg.hidden = true;
+    let data;
+    try { data = JSON.parse(xhr.responseText); } catch { data = null; }
+    if (xhr.status === 200 || xhr.status === 201) return trackImport(data, session);
+    if (xhr.status === 401) { finishImport(); onAuthLoss(); return; }
     const msg = data && (typeof data === "object" ? (data.detail || data.error) : data) ||
       FALLBACK[xhr.status] || `Import failed (${xhr.status}).`;
-    impErr.textContent = xhr.status === 413
+    failImport(xhr.status === 413
       ? "This export is larger than the server's import ceiling. Split it, or ask your administrator to raise the limit."
-      : String(msg).slice(0, 300);
-    impErr.hidden = false;
+      : String(msg).slice(0, 300));
   });
-  xhr.addEventListener("error", () => {
-    impBtn.disabled = false; impProg.hidden = true;
-    impErr.textContent = FALLBACK[0]; impErr.hidden = false;
-  });
+  for (const event of ["error", "abort", "timeout"]) xhr.addEventListener(event, () => failImport(FALLBACK[0]));
   xhr.send(fd);
 });
 

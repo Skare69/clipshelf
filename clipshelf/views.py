@@ -65,6 +65,7 @@ MAX_PAGE = 500
 MAX_NAME_LEN = 200
 MAX_ROSTER = 500                 # member rows the detail endpoint returns
 MAX_IMPORT_DEPTH = 12
+MAX_IMPORT_RECEIPT_URLS = 20
 FEED_DEFAULT_LIMIT = 100
 FEED_MAX_LIMIT = 500
 FEED_SCAN_MAX = 5000             # newest entries the feed scan reads
@@ -809,20 +810,44 @@ def _scan_import_keys(node, depth=0):
             _scan_import_keys(value, depth + 1)
 
 
-def _import_replay(record, spooled):
-    """Same-digest retry: discard the re-spooled copy and replay the receipt."""
-    os.remove(spooled)
+def _import_receipt(record):
     manifest = record.manifest or {}
     payload = {
         "id": str(record.id),
         "status": manifest.get("status", ImportRecord.Status.PENDING),
     }
-    # Callers re-read the record before replaying, so this reports the live
-    # state; a failure message appears only while the record is errored and
-    # stays bounded on the wire.
+    # Only an errored record exposes an error, and only a finished record
+    # exposes refusals from its own result.
     if payload["status"] == ImportRecord.Status.ERROR:
         payload["error"] = str(manifest.get("error") or "import failed")[:300]
-    return JsonResponse({"import": payload})
+    elif payload["status"] == ImportRecord.Status.DONE:
+        result = manifest.get("result") or {}
+        result_manifest = result.get("manifest") or {}
+        count = (result_manifest.get("counts") or {}).get("refused")
+        urls = result_manifest.get("refused")
+        if type(count) is int and count > 0 and isinstance(urls, list):
+            payload["refusals"] = {
+                "count": count,
+                "urls": [url[:imports.MAX_REFUSED_URL_LENGTH]
+                         for url in urls[:MAX_IMPORT_RECEIPT_URLS]
+                         if isinstance(url, str)],
+            }
+    return {"import": payload}
+
+
+def _import_replay(record, spooled):
+    """Same-digest retry: discard the re-spooled copy and replay the receipt."""
+    os.remove(spooled)
+    return JsonResponse(_import_receipt(record))
+
+
+@api
+@require_GET
+def api_import_status(request, import_id):
+    record = ImportRecord.objects.filter(id=import_id, user=request.user).first()
+    if record is None:
+        raise Http404("no such import")
+    return JsonResponse(_import_receipt(record))
 
 
 @api

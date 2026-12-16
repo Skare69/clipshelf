@@ -157,16 +157,26 @@ await renderEntry(unsafe.map((u, i) => ({ kind: "image", content_type: "image/pn
 
 console.log(`ok: retained assets render only as absolute same-origin ${ORIGIN}/api/assets/<uuid> URLs`);
 
-/* ---------- 3. failed import replay shows the stored error, not the success banner ---------- */
+/* ---------- 3. import errors, refusal warnings, and success ---------- */
 const { S } = await import("./clipshelf/static/clipshelf/core.js");
 S.me = { user: { id: "u1" }, instance_id: "inst", collections: [], default_collection_id: "c1" };
 const impFile = bySel.get("#impFile");
 const uploadFile = new Blob(["{}"], { type: "application/json" });
 uploadFile.name = "tiktok.json";
-impFile.files = [uploadFile];
+impFile.files = [];
+Object.defineProperty(impFile, "value", {
+  get: () => impFile.files.length ? `C:\\fakepath\\${impFile.files[0].name}` : "",
+  set: (value) => {
+    assert.equal(value, "", "a file input only accepts an empty value");
+    impFile.files = [];
+  },
+});
+const chooseUpload = () => {
+  impFile.files = [uploadFile];
+  for (const fn of impFile.listeners.change) fn({});
+};
 const addDlg = bySel.get("#addDlg");
-let dialogClosed = false;
-addDlg.close = () => { dialogClosed = true; };
+addDlg.close = () => { addDlg.open = false; };
 class FakeUploadXhr {
   static sent = [];
   constructor() {
@@ -180,32 +190,69 @@ class FakeUploadXhr {
   addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
 }
 globalThis.XMLHttpRequest = FakeUploadXhr;
-const impClick = (bySel.get("#impBtn").listeners.click || [])[0];
+const impBtn = bySel.get("#impBtn");
+const impClick = (impBtn.listeners.click || [])[0];
 assert.ok(impClick, "panels.js did not register the import click handler");
+const startUpload = () => {
+  assert.equal(impBtn.disabled, false, "the selected file must enable the Import button");
+  const sent = FakeUploadXhr.sent.length;
+  impClick();
+  assert.equal(FakeUploadXhr.sent.length, sent + 1, "the Import button must send one upload");
+};
 const bannerEl = bySel.get("#banner");
 const impErr = bySel.get("#impErr");
 const impStat = bySel.get("#impStat");
-const respond = (status, payload) => {
+const impProg = bySel.get("#impProg");
+const impName = bySel.get("#impName");
+const impCount = bySel.get("#impCount");
+const impUrls = bySel.get("#impUrls");
+const impOmitted = bySel.get("#impOmitted");
+bannerEl.className = "banner";
+impBtn.disabled = true;
+impProg.value = 0;
+for (const node of [bannerEl, impErr, impProg, impUrls, impOmitted]) node.hidden = true;
+const successBannerVisible = () => !bannerEl.hidden && bannerEl.className.split(/\s+/).includes("ok");
+const assertNoResultMarkup = () => {
+  const nodes = [impErr, impCount, impUrls, impOmitted].flatMap((node) => collect(node));
+  assert.ok(nodes.every((node) => node.tagName !== "A" && node.tagName !== "B"),
+    "import results must not create links or HTML from receipt text");
+};
+const respond = async (status, payload) => {
   const xhr = FakeUploadXhr.sent.at(-1);
   xhr.status = status;
   xhr.responseText = JSON.stringify(payload);
-  for (const fn of xhr.listeners.load) fn({});
+  for (const fn of xhr.listeners.load) await fn({});
 };
 const fireUploadProgress = (loaded, total, computable = true) => {
   const xhr = FakeUploadXhr.sent.at(-1);
   for (const fn of xhr.upload.listeners.progress || [])
     fn({ loaded, total, lengthComputable: computable });
 };
+const importId = "11111111-2222-4333-8444-555555555555";
+const refusedUrls = ["https:example.invalid/<b>refused</b>",
+  ...Array.from({ length: 19 }, (_, i) => `https://example.invalid/refused-${i + 2}`)];
+const doneWithRefusals = { import: { id: importId, status: "done",
+  refusals: { count: 22, urls: refusedUrls } } };
+const assertMixedResult = () => {
+  assert.equal(impCount.textContent, "22 URLs did not import");
+  assert.equal(impUrls.hidden, false);
+  assert.deepEqual(impUrls.children.map((row) => row.textContent), refusedUrls);
+  assert.equal(impOmitted.hidden, false);
+  assert.equal(impOmitted.textContent, "2 more URLs are not in this list.");
+  assertNoResultMarkup();
+  assert.equal(addDlg.open, true, "the warning must stay in the open dialog");
+  assert.equal(impErr.hidden, true, "a mixed result is not an import error");
+  assert.equal(successBannerVisible(), false, "a mixed result is not a clean success");
+  assert.equal(impFile.files.length, 0, "a completed import must clear the file selection");
+};
+addDlg.open = true;
+S.view = "inbox";
 
 // 200 replay of a failed import: error element, no dialog close, no ok banner.
-impClick();
-// Real #impProg carries value="0" from index.html and the success path resets
-// it to 0, so the removal assert below must watch a value that exists.
-const impProg = bySel.get("#impProg");
-impProg.value = 0;
-// The first event may carry no computable length; the status line is still
-// empty here, so these asserts cannot pass on stale text from an earlier
-// computable event.
+chooseUpload();
+assert.equal(impName.textContent, uploadFile.name);
+startUpload();
+assert.equal(impStat.textContent, "Uploading…");
 fireUploadProgress(500, 0, false);
 assert.equal("value" in impProg.attributes, false,
   "progress without a computable length must drop the value attribute: the bar shows indeterminate");
@@ -219,30 +266,73 @@ assert.equal(impStat.textContent, "Uploading…",
 fireUploadProgress(200, 1000);
 assert.equal(impProg.attributes.value, "20",
   "computable progress must set the bar value to the rounded percent");
-respond(200, { import: { id: "r1", status: "error", error: "too many items (5001 > 5000)" } });
+assert.equal(impStat.textContent, "Uploading 20% (0.0 of 0.0 MiB)");
+const storedError = "too many items (5001 > 5000) <b>Refused</b> https://example.invalid/refused";
+await respond(200, { import: { id: importId, status: "error", error: storedError } });
 assert.equal(impErr.hidden, false, "failed replay must surface the error element");
-assert.match(impErr.textContent, /too many items \(5001 > 5000\)/,
-  "error element must carry the stored server error");
-assert.match(impErr.textContent, /Re-export|server log/,
+assert.ok(impErr.textContent.includes(storedError), "the error must show the stored server text");
+assert.match(impErr.textContent, /Upload the file again|server log/i,
   "error element must carry the recovery hint");
-assert.equal(dialogClosed, false, "failed replay must not close the dialog");
-assert.ok(!bannerEl.className.includes("ok"),
-  `failed replay must not raise the success banner, got class "${bannerEl.className}"`);
+assert.equal(addDlg.open, true, "failed replay must not close the dialog");
+assert.equal(successBannerVisible(), false, "failed replay must not show the success banner");
+assert.equal(impStat.textContent, "", "failed replay must clear the progress text");
+assert.equal(impProg.hidden, true, "failed replay must hide the progress bar");
+assert.equal(impFile.files[0], uploadFile, "failed replay must keep the file available to retry");
+assertNoResultMarkup();
 
-// Control: a pending import still takes the success path.
-impClick();
+// A malformed mixed receipt must not look like a clean completion.
+startUpload();
+await respond(200, { import: { id: importId, status: "done",
+  refusals: { count: 22, urls: [null] } } });
+assert.equal(impErr.hidden, false);
+assert.match(impErr.textContent, /could not check the import status/i);
+assert.equal(addDlg.open, true, "a malformed receipt must not close the dialog");
+assert.equal(successBannerVisible(), false, "a malformed receipt must not show a success banner");
+assert.equal(impCount.textContent, "", "a malformed receipt must not show a refusal count");
+assert.equal(impUrls.hidden, true, "a malformed receipt must not show a refusal list");
+assertNoResultMarkup();
+
+// A queued upload must wait for the worker result, then show the warning.
+let polls = 0;
+globalThis.fetch = async (path) => {
+  assert.equal(path, `/api/import/${importId}`);
+  polls++;
+  return { ok: true, status: 200, text: async () => JSON.stringify(doneWithRefusals) };
+};
+startUpload();
 fireUploadProgress(400, 1000);
-assert.equal(bySel.get("#impProg").attributes.value, "40",
+assert.equal(impProg.attributes.value, "40",
   "the bar value must follow the upload progress events");
-respond(201, { import: { id: "r2", status: "pending" } });
-assert.equal(dialogClosed, true, "accepted import still closes the dialog");
-assert.ok(bannerEl.className.includes("ok"), "accepted import still shows the ok banner");
-assert.equal(impErr.hidden, true, "accepted import shows no error");
-assert.equal(bySel.get("#impProg").attributes.value, "0",
-  "the success path must reset the bar value for the next upload");
-clearTimeout(S.libTimer); // drop the deferred library refresh so node exits
+const completion = respond(201, { import: { id: importId, status: "pending" } });
+assert.equal(addDlg.open, true, "the pending receipt must not close the dialog");
+assert.equal(successBannerVisible(), false, "a pending import is not a success");
+assert.equal(impStat.textContent, "The import is in the queue.");
+await completion;
+assert.equal(polls, 1, "the importer must look up the worker result");
+assertMixedResult();
 
-console.log("ok: failed import replay shows the stored error and never the success banner");
+chooseUpload();
+startUpload();
+await respond(200, doneWithRefusals);
+assert.equal(polls, 1, "a completed replay must not poll again");
+assertMixedResult();
+
+chooseUpload();
+startUpload();
+await respond(200, { import: { id: importId, status: "done" } });
+assert.equal(addDlg.open, false, "an import without refusals closes the dialog");
+assert.equal(successBannerVisible(), true, "an import without refusals shows the ok banner");
+assert.match(bannerEl.textContent, /The import is complete\./);
+assert.equal(impErr.hidden, true, "accepted import shows no error");
+assert.equal(impProg.attributes.value, "0",
+  "the success path must reset the bar value for the next upload");
+assert.equal(impCount.textContent, "", "a clean result clears the warning in the live region");
+assert.equal(impUrls.hidden, true, "a clean result hides the warning list");
+assert.equal(impUrls.children.length, 0, "a clean result removes the old warning rows");
+assert.equal(impOmitted.hidden, true, "a clean result hides the omitted count");
+assert.equal(impOmitted.textContent, "", "a clean result clears the omitted count");
+
+console.log("ok: import progress, errors, mixed results, clean completion, and malformed receipts show the correct result");
 
 /* ---------- 4. searching from a non-library view keeps focus in the search box ---------- */
 {

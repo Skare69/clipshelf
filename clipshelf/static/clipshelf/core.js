@@ -144,7 +144,7 @@ const S = {
   vt: localStorage.getItem("clipshelf.view") === "list" ? "list" : "grid",
   entries: [], count: 0, total: 0, offset: 0, limit: 100, capsLoaded: false,
   cats: new Map(), tags: new Set(),
-  captures: [], capCount: null, capFilter: "all", capTimer: null, libTimer: null,
+  captures: [], capCount: null, capFilter: "all", capTimer: null,
   inboxActive: 0, seq: 0
 };
 const catsFresh = () => { S.cats = new Map(); S.tags = new Set(); };
@@ -158,14 +158,16 @@ const captureBad = c => (c.jobs || []).some(j => j.needs_attention);
 /* ---------- chrome: banner, dialogs, nav ---------- */
 const out = $("#out"), vhead = $("#vhead"), bannerEl = $("#banner");
 let bannerTimer = 0;
+let bannerKey;
 function banner(kind, text, opts = {}) {
   clearTimeout(bannerTimer);
+  bannerKey = opts.key;
   bannerEl.className = `banner ${kind}`;
   bannerEl.replaceChildren(el("span", { class: "grow-text", text }),
     ...(opts.actions || []).map(a => el("button", { class: "btn small", type: "button",
       onclick: () => { a.onclick?.(); if (!a.keep) hideBanner(); } }, a.label)),
     el("button", { class: "iconbtn", type: "button", "aria-label": "Dismiss",
-      onclick: hideBanner }, icon(ICONS.close, 20)));
+      onclick: () => hideBanner() }, icon(ICONS.close, 20)));
   bannerEl.hidden = false;
   // A manual popover renders above an open modal, but outside the modal it is inert. So it lives inside
   // the topmost modal dialog while one is open (popover browsers only); re-showing moves it to the top.
@@ -178,7 +180,13 @@ function banner(kind, text, opts = {}) {
   if (!opts.sticky && !opts.actions?.length)
     bannerTimer = setTimeout(hideBanner, opts.ms || 4000);
 }
-const hideBanner = () => { bannerEl.hidePopover?.(); bannerEl.hidden = true; bannerEl.replaceChildren(); };
+function hideBanner(key) {
+  if (key !== undefined && key !== bannerKey) return;
+  bannerKey = undefined;
+  bannerEl.hidePopover?.();
+  bannerEl.hidden = true;
+  bannerEl.replaceChildren();
+}
 // A closing dialog takes a hosted snackbar with it: move it back to the page and show it again.
 for (const d of document.querySelectorAll("dialog")) d.addEventListener("close", () => {
   if (!d.contains(bannerEl)) return;
@@ -263,7 +271,7 @@ const rail = $(".rail");
 function onAuthLoss() {
   if (redirecting) return;
   redirecting = true;
-  clearInterval(S.capTimer); clearTimeout(S.libTimer); clearTimeout(bannerTimer);
+  clearInterval(S.capTimer); clearTimeout(bannerTimer);
   S.me = null; S.entries = []; S.captures = []; S.capCount = null; catsFresh();
   location.assign("/accounts/login/?next=/");
 }
@@ -316,6 +324,7 @@ export {
   el,
   fmtDate,
   fmtWhen,
+  hideBanner,
   hostOf,
   icon,
   note,

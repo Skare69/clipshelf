@@ -38,6 +38,7 @@ urlpatterns = [
     path("api/captures", views.api_captures),
     path("api/jobs/<uuid:job_id>/retry", views.api_job_retry),
     path("api/import", views.api_import),
+    path("api/import/<uuid:import_id>", views.api_import_status),
     re_path(r"^static/(?P<path>.*)$", views.static_asset, name="static"),
 ]
 
