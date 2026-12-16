@@ -63,14 +63,14 @@ EXCLUDED_PARTS = ("migrations/", "project/wsgi", "project/apps", "project/signal
 SCOPE_ROOTS = ("clipshelf/", "scripts/", "deploy/")
 GATE_SCRIPTS = ("check_licenses.py",)  # repo root; the launcher and this harness stay out
 
-# Per-mutant test commands: the full CI suite (ci.yml) = Django unittest
-# discovery plus the three standalone script suites it runs separately. Tests
-# fake all transports, so a mutant run makes no requests.
+# Offline Python test commands for the mutation harness. The tests use fake
+# transports.
 SUITE_CMDS = [
     [sys.executable, "clipshelf.py", "test", "--verbosity", "0"],
     [sys.executable, "test_clipshelf.py"],
     [sys.executable, "test_sources.py"],
     [sys.executable, "test_properties.py"],
+    [sys.executable, "test_lock_deps.py"],
 ]
 # Full Django suite measured 109.6s (coverage pass), 138.8s (host busy with
 # Gradle, v0.11.0 review) and 196.3s (verified run, 2026-11-23): the old
@@ -84,10 +84,9 @@ MUTANT_TIMEOUT_FACTOR = 3  # derived per-command timeout = max(this x baseline, 
 DEFAULT_TIMEOUT = 120  # floor: absorbs pathological mutants when the suite is fast
 # Coverage wrapper, committed next to this harness; copied into the run dir.
 COVER_SCRIPT = "mutate_cover.py"
-# Selected invocations run in this order: run_units stops at the first
-# failing one, and a Django test subset (~seconds) must not queue behind
-# test_sources (~45s in this container).
-CHEAP_FIRST = (0, 1, 3, 2)
+# Run the lock script before any Django cases with the same coverage.
+# Other selected invocations keep their order and stop at the first failure.
+CHEAP_FIRST = (4, 0, 1, 3, 2)
 # Ratchet: 116 evenly spaced sites of the default scope. The old stride
 # sampler changed both count and membership when the scope grew: 921 sites /
 # stride 8 gave 116; 950 sites / stride 9 gave only 106.
@@ -683,7 +682,7 @@ def self_check():
                               "test_mod2.T.test_big": {"mod2.py": {5, 6}}},
                     "import": {"mod2.py": {1, 4, 8}}}
     script_cover = {"cases": {}, "import": {"mod2.py": {1, 4, 8}}}  # imports mod2, never calls f
-    cover = [django_cover, script_cover, script_cover, script_cover]
+    cover = [django_cover] + [script_cover] * (len(SUITE_CMDS) - 1)
     calls = []
     sel_log = []
 
@@ -707,11 +706,8 @@ def self_check():
            "--verbosity", "0"]
     small = [sys.executable, "clipshelf.py", "test", "test_mod2.T.test_small",
              "--verbosity", "0"]
-    assert sorted(map(str, calls)) == sorted(map(str, [
-        django_full, django_full, django_full, both, both, big, big,
-        small, small, SUITE_CMDS[1], SUITE_CMDS[1], SUITE_CMDS[1],
-        SUITE_CMDS[2], SUITE_CMDS[2], SUITE_CMDS[2],
-        SUITE_CMDS[3], SUITE_CMDS[3], SUITE_CMDS[3]])), calls
+    expected = [django_full, django_full, django_full, both, both, big, big, small, small]
+    assert sorted(map(str, calls)) == sorted(map(str, expected + SUITE_CMDS[1:] * 3)), calls
     statuses = [line.split()[3] for line in sel_log if line.startswith("[")]
     assert statuses.count("SURVIVED") == 9 and statuses.count("NO_COVERAGE") == 1, \
         statuses
@@ -735,7 +731,7 @@ def self_check():
         run_suite = real_run_suite
     assert result == (10, 0, result[2], [], 0), result
     # map miss: full suite, cheapest command first
-    assert calls[:4] == [list(SUITE_CMDS[i]) for i in CHEAP_FIRST], calls[:4]
+    assert calls[:len(SUITE_CMDS)] == [list(SUITE_CMDS[i]) for i in CHEAP_FIRST], calls
     assert len(calls) == 10 * len(SUITE_CMDS), len(calls)
 
     # wrapper script mode end to end: a real subprocess over plain unittest;

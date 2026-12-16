@@ -1,5 +1,5 @@
 import contextlib
-import importlib.util
+import hashlib
 import io
 import json
 import re
@@ -11,10 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-_spec = importlib.util.spec_from_file_location(
-    "lock_deps", Path(__file__).parent / "scripts" / "lock_deps.py")
-lock_deps = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(lock_deps)
+# The coverage hook and its static fallback need the full module name.
+import scripts.lock_deps as lock_deps
 
 PINS = {"demo": "1.0", "other-pkg": "2.0"}
 
@@ -82,14 +80,17 @@ class MakeTests(unittest.TestCase):
         lock, err = self.make(fake_pip("no-such-platform", "fail"))
         self.assertIsNone(err)
         lines = lock.splitlines()
+        expected = [
+            hashlib.sha256(f"{py}:{'-'.join(plats)}".encode()).hexdigest()
+            for py, plats in lock_deps.PY_PLATFORM_SETS
+        ]
         for n, v in PINS.items():
             start = lines.index(f"{n}=={v} \\") + 1
             hashes = []
             while start < len(lines) and lines[start].lstrip().startswith("--hash=sha256:"):
-                hashes.append(lines[start])
+                hashes.append(lines[start].split()[0].removeprefix("--hash=sha256:"))
                 start += 1
-            # one distinct wheel hash per (python, platform) set
-            self.assertEqual(len(hashes), len(lock_deps.PY_PLATFORM_SETS))
+            self.assertCountEqual(hashes, expected)
 
     def test_filename_version_spelled_differently_still_hashes(self):
         # yt-dlp uploaded 2026.12.06 but names the wheel file 2026.12.6: the
