@@ -543,10 +543,11 @@ dialog .field select{width:100%}
     padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
   /* ui-ux-check 13: 44x44 hit targets on touch layouts. Controls with a visible
      box grow to 44px; tag chips keep their 24px look and take a ::before hit
-     area instead: the inset sits on the padding box (the chip border eats 1px
-     each way), so -11px puts the hit area 10px past the border box, 44px tall.
-     The toolbar rules cover the controls that the Filters button opens on
-     phones and that tablets show directly. */
+     area instead. The insets sit on the padding box (the chip border eats 1px
+     each way), so -11px puts the hit area 10px past the border box, 44px
+     tall. The width is centered and takes max(44px, chip + 2px), so short
+     chips still reach the 44px minimum. The toolbar rules cover the controls
+     that the Filters button opens on phones and that tablets show directly. */
   .colsel{height:44px}
   .btn.small.filters{min-height:44px}
   .acts .btn{min-height:44px}
@@ -555,7 +556,8 @@ dialog .field select{width:100%}
   .seg button.ico{min-width:44px}
   .toolbar select{height:44px}
   button.tag{position:relative}
-  button.tag::before{content:"";position:absolute;inset:-11px -2px}
+  button.tag::before{content:"";position:absolute;top:-11px;bottom:-11px;
+    left:50%;width:max(44px,calc(100% + 4px));transform:translateX(-50%)}
 }
 @media (max-width:520px){
   .brand-name,.key{display:none}
