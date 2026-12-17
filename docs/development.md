@@ -96,6 +96,20 @@ suite still passes is a survived mutant — a behavior no test guards.
 - Release review: `python mutate.py --diff <previous tag> --max-mutants 116`
   samples 116 evenly spaced sites from every in-scope module the release
   touched, gate scripts included.
+- Delta-scope record, release review of v0.13.1: `python mutate.py --diff
+  v0.13.1 --max-mutants 116` at a6875e08 (2026-12-17) killed 78 of 116
+  (67.2%), 0 timeouts, wall 2653.7s. The delta sample draws from every
+  in-scope module that the release touched, so this score is not
+  comparable with the 95.7% default-scope ratchet. The changed lines hold
+  two sites that the new
+  `TranscribeTests.test_child_main_reads_sys_argv_and_writes_one_json_line`
+  kills: transcription.py:104 (the `argv is None` ternary) and
+  transcription.py:117 (the stdout JSON line). The changed lines also hold
+  the three `seed_demo.py` survivors (lines 44, 51, 163): the command is
+  dev-only, refuses without `settings.DEBUG` and on a data directory that
+  has users. The mutants there change only demo copy. The other 35
+  survivors and the 5 NO_COVERAGE sites sit on lines that the release did
+  not change, and the standing scope owns them.
 - Gate: use the project Python 3.13 virtual environment and run
   `python mutate.py --max-mutants 116` from the repository root. For each of
   exactly 116 evenly spaced sites across `DEFAULT_TARGETS` (listed file/AST
