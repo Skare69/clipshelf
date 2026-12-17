@@ -9,7 +9,7 @@ import { createContext, Script } from "node:vm";
 const source = readFileSync(new URL("./whatsapp-extract.js", import.meta.url), "utf8");
 const bookmarklet = new Script(`void (() => {\n${source}\n})();`, { filename: "whatsapp-extract.js" });
 const seenKey = "clipshelf-wa-seen";
-const exportPrompt = "Export 1 new message(s) for clipshelf?";
+const exportPrompt = "Which messages should go into the file?";
 
 class Stub extends EventTarget {
   children = [];
@@ -131,7 +131,7 @@ test("Close at Export cancels without a download or a ledger write", async () =>
 test("Close at Saved leaves the download attempt and does not write the ledger", async () => {
   const run = tab();
   await run.bookmark();
-  await run.click("Export");
+  await run.click("Export 1 new");
   assert.match(run.status(), /^Did your browser save /);
   assert.equal(run.downloads.length, 1);
   await run.click("Close");
@@ -146,13 +146,13 @@ test("A repeat bookmark click preserves the first prompt and Saved writes the le
   const run = tab();
   await run.bookmark();
   assert.equal(run.status(), exportPrompt);
-  const confirm = run.button("Export");
+  const confirm = run.button("Export 1 new");
   const cancel = run.button("Cancel");
   const loads = run.loads();
 
   await run.bookmark();
   assert.equal(run.status(), exportPrompt);
-  assert.ok(run.button("Export") === confirm, "the original Export button stays in the card");
+  assert.ok(run.button("Export 1 new") === confirm, "the original Export button stays in the card");
   assert.ok(run.button("Cancel") === cancel, "the original Cancel button stays in the card");
   assert.equal(run.loads(), loads, "a repeat click does not start another history load");
 
@@ -166,4 +166,22 @@ test("A repeat bookmark click preserves the first prompt and Saved writes the le
   assert.deepEqual(run.writes, [[seenKey, '["earlier-message","fresh-message"]']]);
   assert.deepEqual(run.ledger(), ["earlier-message", "fresh-message"]);
   run.button("Run again");
+});
+
+test("Export all redoes exported messages and keeps one ledger entry each", async () => {
+  const run = tab();
+  await run.bookmark();
+  await run.click("Export 1 new");
+  await run.click("Saved");
+  assert.deepEqual(run.ledger(), ["earlier-message", "fresh-message"]);
+
+  await run.click("Run again");
+  assert.equal(run.status(), exportPrompt);
+  assert.throws(() => run.button("Export 1 new"), /shows Export 1 new/, "nothing is new any more");
+  await run.click("Export all 1");
+  assert.match(run.status(), /^Did your browser save /);
+  assert.equal(run.downloads.length, 2, "the full export writes a second file");
+  await run.click("Saved");
+  assert.equal(run.status(), "Done");
+  assert.deepEqual(run.ledger(), ["earlier-message", "fresh-message"]);
 });
