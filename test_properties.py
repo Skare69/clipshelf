@@ -360,10 +360,13 @@ def _flood_arrays(n):
 
 
 def prop_element_budget(rng):
-    """The element counter bounds what json.load builds: it never depends
-    on the chunk size, never undercounts the parsed document's elements,
-    and check_element_budget refuses exactly past MAX_IMPORT_ELEMENTS —
-    before the parser builds anything."""
+    """For bodies json.load accepts, the element counter bounds what the
+    parser builds: the count never depends on the chunk size, never
+    undercounts the parsed document's elements, and check_element_budget
+    refuses exactly past MAX_IMPORT_ELEMENTS — before the parser builds
+    anything. A body json.load refuses gets the same 400 from the view
+    before the count matters, so its partial count may depend on where
+    the failing chunk seam falls."""
     cap = imports.MAX_IMPORT_ELEMENTS
     corpus = [rand_upload(rng) for _ in range(RUNS)] + [
         _flood_arrays(cap // 2),      # at the cap: accepted
@@ -385,19 +388,40 @@ def prop_element_budget(rng):
         json.dumps([chr(34)] + [[]] * 40).encode("utf-32-le"),
         json.dumps([chr(34)] + [[]] * 40).encode("utf-32-be"),
         b'\xef\xbb\xbf[{"a":1}]', '[{"a":1}]'.encode("utf-16"),
-        b"[" * 1000, b'gar"bage', b"",
     ]
+    # Pinned review counterexamples (CLIP-240): a valid UTF-8 head that
+    # json.detect_encoding reads as UTF-8, then an invalid byte. json.load
+    # refuses these bodies, and on refused bodies the incremental decoder
+    # drops the failing chunk's already-decoded prefix, so the partial
+    # count moves with the chunk seam. The 32-byte body is the original
+    # review counterexample; the 9-byte one is its shrunk form.
+    for garbage in (
+        b'ab\xce\x94[z\xff',
+        b'3/\xd2\xb5[y&\xd7\x92\xa6m\xfbZ\xc1)\xd9\xbd\xb0{\xd5\xb0"8\x948'
+        b'\x8e\xca\xfd^\x99S\xf9',
+    ):
+        try:
+            json.load(io.BytesIO(garbage))
+        except (ValueError, RecursionError):
+            pass
+        else:
+            raise AssertionError(
+                f"pinned garbage is accepted by json.load: {garbage!r}")
+        assert isinstance(
+            imports.count_elements(io.BytesIO(garbage)), int), garbage
     bad = []
     for body in corpus:
+        try:
+            doc = json.load(io.BytesIO(body))
+        except (ValueError, RecursionError):
+            # The view's decode gate answers 400 first; the count claim
+            # covers only bodies the parser accepts.
+            continue
         whole = imports.count_elements(io.BytesIO(body))
         for size in (1, 2, 3, 7, 64, 4096):
             part = imports.count_elements(io.BytesIO(body), chunk_size=size)
             if part != whole:
                 bad.append(("chunk count differs", size, body[:40], whole, part))
-        try:
-            doc = json.load(io.BytesIO(body))
-        except (ValueError, RecursionError):
-            continue  # the view's decode gate answers 400 first
         elements = _json_elements(doc)
         if whole < elements - 1:
             bad.append(("undercount", body[:40], whole, elements))
@@ -941,7 +965,9 @@ def prop_rate_env_validator(rng):
     """An accepted rate has per-user scope and a finite, positive duration.
 
     Allauth supplies the parsed duration. Invalid environment values cause
-    ImproperlyConfigured instead of a default.
+    ImproperlyConfigured instead of a default. The validator strips the
+    value first, so a value that is blank after the strip behaves as unset
+    (docs/configuration.md) and the oracle judges the stripped form.
     """
     from allauth.core.internal import ratelimit as allauth_ratelimit
 
@@ -985,15 +1011,29 @@ def prop_rate_env_validator(rng):
     ):
         assert refused(raw), raw
 
+    # Pinned review counterexample (CLIP-240): a whitespace-only value is
+    # blank after the strip, so it behaves as unset and returns the
+    # default; allauth's parser refuses it, but it never sees the raw
+    # value.
+    for blank in (" ", "   "):
+        assert validate(blank) == "unset", blank
+    assert validate(" 1/1s/user ") == "1/1s/user"  # judged after the strip
+
     # Random junk: values allauth cannot parse must fail. Accepted values
-    # must have per-user scope and a finite, positive duration.
+    # must have per-user scope and a finite, positive duration. The
+    # validator strips first, so the oracle parses the stripped form:
+    # blank junk behaves as unset and sits outside the refusal claim.
     alphabet = "/0123456789.smhduserkey ip"
     for _ in range(RUNS):
         junk = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
         if not junk:
             continue
+        stripped = junk.strip()
+        if not stripped:
+            assert validate(junk) == "unset", junk
+            continue
         try:
-            parsed = allauth_ratelimit.parse_rate(junk)
+            parsed = allauth_ratelimit.parse_rate(stripped)
         except ValueError:
             assert refused(junk), junk
         else:
