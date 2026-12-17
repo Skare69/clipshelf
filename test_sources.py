@@ -5,6 +5,7 @@ import gzip
 import json
 import io
 import random
+import re
 import socket
 import struct
 import tempfile
@@ -1054,6 +1055,20 @@ def test_acquisition_mutant_pins(tmp):
             raise AssertionError("junk file accepted")
         except ValueError as exc:
             assert str(exc) == "ffprobe rejected file: boom", str(exc)
+
+    # a probe that exits 0 with EMPTY stdout must fail honestly: the parse
+    # falls back to an empty info dict, finds no video stream, and the
+    # message pins both the or-default and the fallback constant
+    probe = os.path.join(tmp, "ffprobe-silent")
+    with open(probe, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\nexit 0\n")
+    os.chmod(probe, 0o755)
+    with mock.patch.object(acq.shutil, "which", return_value=probe):
+        try:
+            acq.validate_video_file(junk)
+            raise AssertionError("empty ffprobe output accepted")
+        except ValueError as exc:
+            assert str(exc) == "no video stream", str(exc)
 
     # extractor-emitted jpg/jpeg files are adopted as image assets
     outdir = tempfile.mkdtemp(dir=tmp, prefix="collect-")
@@ -3110,6 +3125,42 @@ def test_verify_urls_policy():
     print("verify urls ok")
 
 
+def test_verify_urls_allowlist_gate():
+    """Mutant pin for the final-host allowlist in _fetch_candidates: the
+    gate must skip any scanner match whose host is not github.com or
+    gist.github.com. Today's regex cannot produce such a match, so the
+    scanner is widened here (the way these tests already swap the
+    transport): a future regex loosening must keep the gate refusing the
+    fetch, with no warning and no cap bookkeeping for the refused host."""
+    fetched = []
+
+    def failing_fetch(url, **k):
+        fetched.append(url)
+        raise net.NetworkError("down")
+
+    real_fetch = net.fetch_public
+    real_re = interp._GITHUB_URL_RE
+    net.fetch_public = failing_fetch
+    interp._GITHUB_URL_RE = re.compile(
+        r"(?<![\w.])((?a:(?:https?://)?(?:www\.)?(?:gist\.)?"
+        r"(?:github\.com|github\.example))/[^\s\"'<>(){}`;,]+)",
+        re.IGNORECASE)
+    try:
+        state = {"url": "", "title": "", "description": "",
+                 "page_text": "see https://github.example/o/r", "links": []}
+        findings = {"repos": ["https://github.example/o/r"], "links": [],
+                    "warnings": []}
+        failures, uncapped = interp._verify_urls(state)
+        interp._warn_unverified_urls(findings, failures, uncapped)
+        assert fetched == [], fetched
+        assert failures == set() and uncapped == set(), (failures, uncapped)
+        assert findings["warnings"] == [], findings["warnings"]
+    finally:
+        net.fetch_public = real_fetch
+        interp._GITHUB_URL_RE = real_re
+    print("verify urls allowlist gate ok")
+
+
 def test_verify_urls_candidate_dedup():
     """Fetch candidates dedup on the stored canonical form (norm): markdown
     emphasis and link closers never become fetches, and case, fragment or
@@ -4438,6 +4489,7 @@ def test():
     test_parse_json_content_forms()
     test_validated_findings_caps()
     test_verify_urls_policy()
+    test_verify_urls_allowlist_gate()
     test_verify_urls_candidate_dedup()
     test_verify_urls_closers_matched()
     test_verify_urls_cap_warns_only_emitted()

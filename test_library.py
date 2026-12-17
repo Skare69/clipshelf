@@ -3538,6 +3538,65 @@ class ApiMutantKillTests(ApiTestCase):
         job = Job.objects.get(capture=capture)
         self.assertEqual(job.url, "https://example.com/a_(b)")
 
+    def test_capture_rejects_non_http_url_text(self):
+        # Mutant pin (services._extract_urls): flipping the scheme/host
+        # guard from "or" to "and" must not admit a no-host http URL as
+        # the entry url.
+        alice = self._login(self.alice)
+        response = alice.post(
+            "/api/captures",
+            data=self._capture_body(self.alice, text="mirror http:///no-host"),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("http(s) URL", response.content.decode())
+        self.assertFalse(Capture.objects.exists())
+
+    def test_junk_entry_key_serializes_empty_url(self):
+        # Mutant pin (services.serialize_entry): a pre-fix junk key stays
+        # hidden behind url: "", it never leaks through _require_url.
+        entry = Entry.objects.create(
+            collection=self.alice_personal,
+            kind=Entry.Kind.LINK,
+            key="ftp://example.com/junk",
+        )
+        self.assertEqual(services.serialize_entry(entry, self.alice)["url"], "")
+
+    def test_entries_new_sort_orders_newest_first(self):
+        # Mutant pin (views.api_entries): the default "new" sort must keep
+        # reverse=True; flipping it serves oldest-first.
+        entry_old, _ = self._contribute(
+            self.alice, self.alice_personal, url="https://example.com/older")
+        entry_new, _ = self._contribute(
+            self.alice, self.alice_personal, url="https://example.com/newer")
+        Entry.objects.filter(pk=entry_old.pk).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+        Entry.objects.filter(pk=entry_new.pk).update(
+            created_at=timezone.now() - timedelta(minutes=5))
+        alice = self._login(self.alice)
+        entries = alice.get("/api/entries").json()["entries"]
+        self.assertEqual(
+            [e["url"] for e in entries],
+            ["https://example.com/newer", "https://example.com/older"],
+        )
+
+    def test_admin_cannot_disable_own_account(self):
+        # Mutant pin (admin_views.user_status): the self-disable guard must
+        # answer 400 with its exact detail and leave the admin active.
+        admin = self._user("guard-admin@example.com")
+        admin.is_app_admin = True
+        admin.save(update_fields=["is_app_admin"])
+        response = self._login(admin).post(
+            f"/api/admin/users/{admin.pk}/status",
+            data=json.dumps({"active": False, "reauth_password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["detail"], "You cannot disable your own account.")
+        admin.refresh_from_db()
+        self.assertTrue(admin.is_active)
+
 
 class ShellAndHealthTests(ApiTestCase):
     def test_healthz_reports_real_database(self):

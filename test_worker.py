@@ -445,6 +445,17 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
         contribution = models.Contribution.objects.get(job=job)
         self.assertEqual(len(contribution.data["tags"]), 50)
 
+    def test_store_source_rejects_non_dict_source(self):
+        # Mutant pin: the worker result path must reject a non-object source
+        # with the documented field message before any row is touched.
+        job = self.make_job()
+        with self.assertRaises(ValidationError) as raised:
+            services.store_source(job, "not an object")
+        self.assertEqual(
+            raised.exception.message_dict,
+            {"source": ["Source must be an object."]},
+        )
+
     def test_validate_findings_caps_each_install_at_2000_chars(self):
         job = self.make_job()
         findings = services._validate_findings(
