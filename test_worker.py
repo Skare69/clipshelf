@@ -2331,6 +2331,31 @@ class TranscribeTests(SimpleTestCase):
             self.assertIn("usage: python -m clipshelf.transcription <model> <pcm>",
                           err.getvalue())
 
+    def test_child_main_reads_sys_argv_and_writes_one_json_line(self):
+        """transcription.main() with no argv reads sys.argv — the shipped
+        `python -m clipshelf.transcription <model> <pcm>` invocation — and
+        writes exactly one {"text": ...} JSON line on stdout."""
+        fake_np = mock.MagicMock(name="numpy")
+        fake_model_mod = mock.MagicMock(name="pywhispercpp.model")
+        fake_model_mod.Model.return_value.transcribe.return_value = [
+            mock.MagicMock(text="alpha"), mock.MagicMock(text="beta")]
+        pcm = self.tmp / "audio.pcm"
+        pcm.write_bytes(b"\x00" * 64)
+        with mock.patch.dict(sys.modules, {"numpy": fake_np, "pywhispercpp": fake_model_mod,
+                                           "pywhispercpp.model": fake_model_mod}), \
+                mock.patch.object(sys, "argv",
+                                  ["clipshelf/transcription.py", str(self.model), str(pcm)]), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(transcription.main(), 0)
+        self.assertEqual(out.getvalue(), json.dumps({"text": "alpha beta"}) + "\n")
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        fake_np.fromfile.assert_called_once_with(str(pcm), dtype=fake_np.float32)
+        fake_model_mod.Model.assert_called_once_with(
+            str(self.model), redirect_whispercpp_logs_to=None, print_progress=False,
+            n_threads=min(4, os.cpu_count() or 1))
+        fake_model_mod.Model.return_value.transcribe.assert_called_once_with(
+            fake_np.fromfile.return_value, language="auto")
+
     def test_simultaneous_transcribes_share_one_decode_and_child_slot(self):
         start = threading.Barrier(4)
         decode_started = threading.Event()
