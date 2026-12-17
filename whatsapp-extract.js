@@ -23,10 +23,11 @@
 // Import: clipshelf web UI → Import → choose the file.
 //
 // Incremental: exported message ids stay in this browser's localStorage, so
-// the next run exports only messages it has not exported yet. Logging out of
-// WhatsApp Web clears that list. To export everything again, run
-//   localStorage.removeItem("clipshelf-wa-seen")
-// Close on either confirmation has the same effect as the negative button.
+// the next run offers only messages it has not exported yet. Logging out of
+// WhatsApp Web clears that list. The run also offers "Compare with files"
+// (pick earlier export files: only messages that none of them holds) and
+// "Export all" (the whole chat).
+// Close on any question has the same effect as Cancel or the negative button.
 // Messages count as exported only after you confirm that the browser saved
 // the file: Chrome holds a tab's second automatic download until you allow
 // it, and a Save dialog can be cancelled. WhatsApp changes its internals
@@ -118,6 +119,38 @@ function rowsFor(m, imageB64) {
   }
   return entriesFor({ id: m.id.id, t: m.t, title: m.title || "", imageB64,
     text: (m.type === "image" ? m.caption : m.body) || "" });
+}
+
+// true when earlier export files (their link and prompt keys) already hold
+// every row this message makes; an image counts by its own ?msg= key, so an
+// image that failed before is exported again
+function inFiles(m, keys) {
+  if (m.type === "image") return keys.has(`https://web.whatsapp.com/?msg=${m.id.id}`);
+  return rowsFor(m, null).every(([, key]) => keys.has(key));
+}
+
+// link and prompt keys of the export files the user picks; null = no file
+async function keysFromFiles() {
+  const input = Object.assign(document.createElement("input"),
+    { type: "file", accept: ".json,application/json", multiple: true });
+  const files = await new Promise((resolve) => {
+    input.onchange = () => resolve([...input.files]);
+    input.oncancel = () => resolve([]);
+    input.click();
+  });
+  if (!files.length) return null;
+  const keys = new Set();
+  for (const file of files) {
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+    } catch {
+      throw new Error(`${file.name} is not an export file`);
+    }
+    for (const section of ["links", "prompts"])
+      for (const key of Object.keys(data?.[section] ?? {})) keys.add(key);
+  }
+  return keys;
 }
 
 // add one message's rows to `out` under both budgets; null = a budget would
@@ -291,13 +324,29 @@ async function whatsappExtract() {
   if (!chat) throw new Error("open the chat first, then run this again");
   const complete = await loadWholeChat(chat);
   const seen = new Set(JSON.parse(localStorage.getItem(SEEN_KEY) || "[]"));
-  const fresh = chat.msgs.getModelsArray().filter((m) => !seen.has(m.id.id));
-  if (!fresh.length) return { file: null, note: "nothing new since the last export" };
-  if (!await ask(`Export ${fresh.length} new message(s) for clipshelf?`, {
-    chat: chat.formattedTitle, "back to": chat.msgs.length ? iso(chat.msgs.at(0).t).slice(0, 10) : "-",
+  const all = chat.msgs.getModelsArray();
+  const unseen = all.filter((m) => !seen.has(m.id.id));
+  // new = this browser's list of exported messages; files = a delta against
+  // earlier export files (another browser, or the list was cleared); all =
+  // a full export
+  const mode = await new Promise((resolve) => show("Which messages should go into the file?", {
+    chat: chat.formattedTitle, "back to": all.length ? iso(all[0].t).slice(0, 10) : "-",
     "whole chat": complete ? "yes" : "no: older messages stay on the phone",
-  }, "Export", "Cancel"))
-    return { file: null, note: "cancelled" };
+    "new since the last run": unseen.length,
+  }, { onClose: () => resolve(null), actions: [
+    ...(unseen.length ? [[`Export ${unseen.length} new`, () => resolve("new"), true]] : []),
+    ["Compare with files", () => resolve("files"), !unseen.length],
+    [`Export all ${all.length}`, () => resolve("all")],
+    ["Cancel", () => resolve(null)],
+  ] }));
+  if (!mode) return { file: null, note: "cancelled" };
+  let fresh = mode === "all" ? all : unseen;
+  if (mode === "files") {
+    const keys = await keysFromFiles();
+    if (!keys) return { file: null, note: "no file chosen" };
+    fresh = all.filter((m) => !inFiles(m, keys));
+  }
+  if (!fresh.length) return { file: null, note: "nothing new since the last export" };
 
   const out = { links: {}, prompts: {} };
   const done = [], skipped = [], failed = [], failedIds = [];
@@ -346,7 +395,8 @@ async function whatsappExtract() {
         [["Download", download]]))
       return { file: null, note: "not saved: nothing marked as exported" };
   }
-  localStorage.setItem(SEEN_KEY, JSON.stringify([...seen, ...done]));
+  // a file delta or a full export can redo messages this list already has
+  localStorage.setItem(SEEN_KEY, JSON.stringify([...new Set([...seen, ...done])]));
   const summary = {
     file, messages: done.length, links: Object.keys(out.links).length,
     prompts: Object.keys(out.prompts).length, skipped, failed, failedIds,
@@ -488,6 +538,21 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
     assert.strictEqual(applyRows(imageRows(16, "e", per), out2, 0, 0)[0], 16);
     assert.strictEqual(applyRows(imageRows(1, "f"), out2, 1, 16), null);
     assert.strictEqual(Object.keys(out2.links).length, 16);
+  }
+  // delta against earlier files: a message is in them when every row it
+  // makes is; an image only by its own key, so a failed image comes back
+  {
+    const keys = new Set(["https://a.example/x", "P1", "https://web.whatsapp.com/?msg=I1"]);
+    const msg = (id, type, extra) => ({ id: { id }, t: 0, type, ...extra });
+    assert.strictEqual(inFiles(msg("L1", "chat", { body: "see https://a.example/x" }), keys), true);
+    assert.strictEqual(inFiles(msg("L2", "chat",
+      { body: "https://a.example/x https://b.example" }), keys), false);
+    assert.strictEqual(inFiles(msg("P1", "chat", { body: "a note" }), keys), true);
+    assert.strictEqual(inFiles(msg("P2", "chat", { body: "a note" }), keys), false);
+    assert.strictEqual(inFiles(msg("I1", "image", { caption: "https://b.example" }), keys), true);
+    assert.strictEqual(inFiles(msg("I2", "image", {}), keys), false);
+    // a video with no caption makes no rows: nothing to export again
+    assert.strictEqual(inFiles(msg("V1", "video", {}), keys), true);
   }
   // the export loop's own row choice through rowsFor: a video caption
   // exports its link row only (never a prompt row), a caption-less video

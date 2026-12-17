@@ -102,7 +102,7 @@ the reason, and screening warnings show in its notes.
 ## Browser exports
 
 - `tiktok-extract.js` — browser export for login-required posts; the server never takes TikTok cookies
-- `whatsapp-extract.js` — browser export of one WhatsApp Web chat as a `library.json` file for the import section of the web **Add** dialog: links, images, and URL-free notes (imported as prompts); re-runs export only new messages; `node whatsapp-extract.js bookmarklet` writes `whatsapp-bookmarklet.html`, a page with the script as a bookmark button
+- `whatsapp-extract.js` — browser export of one WhatsApp Web chat as a `library.json` file for the import section of the web **Add** dialog: links, images, and URL-free notes (imported as prompts); re-runs export only new messages, or a delta against earlier export files, or the whole chat; `node whatsapp-extract.js bookmarklet` writes `whatsapp-bookmarklet.html`, a page with the script as a bookmark button
 
 ## Followed sources
 
