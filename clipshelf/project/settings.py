@@ -238,6 +238,11 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 CLIPSHELF_MAX_IMPORT_BYTES = int(
     os.environ.get("CLIPSHELF_MAX_IMPORT_BYTES") or 32 * 1024 * 1024
 )
+# Per-user bound on the retained spooled upload JSON under DATA_DIR/staging
+# (the spool files the ImportRecord manifests name). Blank behaves as unset.
+CLIPSHELF_MAX_IMPORT_STAGING_BYTES = int(
+    os.environ.get("CLIPSHELF_MAX_IMPORT_STAGING_BYTES") or 1073741824
+)
 DATA_UPLOAD_MAX_MEMORY_SIZE = CLIPSHELF_MAX_IMPORT_BYTES
 FILE_UPLOAD_MAX_MEMORY_SIZE = CLIPSHELF_MAX_IMPORT_BYTES
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000

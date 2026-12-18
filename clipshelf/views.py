@@ -914,6 +914,14 @@ def api_import(request):
         if not allowed:
             raise ApiError(429, detail="too many imports; try again soon")
 
+        # Retained spool JSON accumulates per user; refuse an upload that
+        # would push that user's spools past the quota. It runs after the
+        # replay return and the rate consume — a replay spends no budget and
+        # grows no retention — and the except handler below unlinks the
+        # transient spool, so a refusal retains no bytes.
+        if not services.staging_quota_room(user, upload.size or 0):
+            raise ApiError(429, detail=f"staging quota exceeded: retained import uploads pass CLIPSHELF_MAX_IMPORT_STAGING_BYTES ({settings.CLIPSHELF_MAX_IMPORT_STAGING_BYTES} bytes per user)")
+
         with open(spooled, "rb") as fh:
             imports.check_element_budget(fh)
             fh.seek(0)

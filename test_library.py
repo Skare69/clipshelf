@@ -77,6 +77,22 @@ class ApiTestCase(TestCase):
         client.force_login(user)
         return client
 
+    def _post_import(self, client, content, crid=None, collection=None,
+                     user=None, **extra):
+        actor = user or self.alice
+        destination = collection or services.personal_collection(actor)
+        data = {
+            "client_request_id": crid or str(uuid.uuid4()),
+            "collection_id": str(destination.id),
+            "instance_id": self.instance_id,
+            "user_id": str(actor.id),
+        }
+        data.update(extra)
+        data["file"] = SimpleUploadedFile(
+            "tiktok.json", content, content_type="application/json"
+        )
+        return client.post("/api/import", data=data)
+
     def _contribute(self, user, collection, url="https://example.com/widget",
                     asset_ct="text/html"):
         capture = Capture.objects.create(
@@ -2222,22 +2238,6 @@ class ImportTests(ApiTestCase):
         # location persists across tests in one process.
         cache.clear()
 
-    def _post_import(self, client, content, crid=None, collection=None,
-                     user=None, **extra):
-        actor = user or self.alice
-        destination = collection or services.personal_collection(actor)
-        data = {
-            "client_request_id": crid or str(uuid.uuid4()),
-            "collection_id": str(destination.id),
-            "instance_id": self.instance_id,
-            "user_id": str(actor.id),
-        }
-        data.update(extra)
-        data["file"] = SimpleUploadedFile(
-            "tiktok.json", content, content_type="application/json"
-        )
-        return client.post("/api/import", data=data)
-
     def test_import_idempotency_and_conflict(self):
         alice = self._login(self.alice)
         r1 = str(uuid.uuid4())
@@ -3467,6 +3467,174 @@ class ImportTests(ApiTestCase):
                                         "staging"))),
             1,
         )
+
+
+class ImportStagingQuotaTests(ApiTestCase):
+    """Per-user retained-staging quota: an upload that cannot fit after
+    eviction is refused with the quota named, eviction unlinks only finished
+    spools (files only, manifests untouched), live spools are never evicted.
+
+    Eviction frees finished spools before a refusal, so a refusal never
+    grows the staging directory: worst case it shrinks it."""
+
+    def setUp(self):
+        super().setUp()
+        # The import budget counts in the process-local cache, whose fixed
+        # location persists across tests in one process.
+        cache.clear()
+
+    def _stage(self, user, size, status="done", completed_at=None):
+        rel = f"staging/import-{uuid.uuid4().hex}.json"
+        full = os.path.join(os.path.realpath(self._data_dir()), rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(b"x" * size)
+        manifest = {
+            "status": status, "staging": rel,
+            "collection_id": str(services.personal_collection(user).id),
+            "format": "tiktok",
+        }
+        if completed_at is not None:
+            manifest["completed_at"] = completed_at
+        record = ImportRecord.objects.create(
+            user=user, input_digest=uuid.uuid4().hex, manifest=manifest)
+        return rel, full, record
+
+    def test_quota_refusal_names_the_setting_and_grows_no_files(self):
+        # Live bytes block this upload: eviction cannot free them, so the
+        # answer is 429 and the staging file count is identical — the
+        # failure handler unlinked the transient spool.
+        alice = self._login(self.alice)
+        rel, full, _ = self._stage(self.alice, 900, status="pending")
+        staging = os.path.join(os.path.realpath(self._data_dir()), "staging")
+        content = json.dumps(
+            [{"id": "1", "desc": "clip one",
+              "url": "https://example.com/clip-one"}]
+        ).encode()
+        with override_settings(CLIPSHELF_MAX_IMPORT_STAGING_BYTES=900):
+            before = sorted(os.listdir(staging))
+            refused = self._post_import(alice, content)
+            self.assertEqual(refused.status_code, 429)
+            self.assertIn(
+                "CLIPSHELF_MAX_IMPORT_STAGING_BYTES", refused.json()["detail"])
+            self.assertEqual(sorted(os.listdir(staging)), before)
+        self.assertEqual(ImportRecord.objects.filter(user=self.alice).count(), 1)
+        self.assertTrue(os.path.isfile(full))
+        # Quota 0 refuses every upload of the user, same count discipline.
+        with override_settings(CLIPSHELF_MAX_IMPORT_STAGING_BYTES=0):
+            refused = self._post_import(alice, content)
+        self.assertEqual(refused.status_code, 429)
+        self.assertEqual(
+            sorted(os.listdir(staging)),
+            [os.path.basename(rel)])
+
+    def test_quota_evicts_the_oldest_finished_spool(self):
+        alice = self._login(self.alice)
+        old_rel, old_full, old_record = self._stage(
+            self.alice, 600,
+            completed_at=(timezone.now() - timedelta(hours=3)).isoformat())
+        _, new_full, new_record = self._stage(
+            self.alice, 600,
+            completed_at=(timezone.now() - timedelta(hours=1)).isoformat())
+        # 1200 retained bytes plus the upload pass the 700-byte quota; the
+        # newest spool plus the upload fits, so only the oldest is unlinked.
+        content = json.dumps(
+            [{"id": "1", "desc": "clip one",
+              "url": "https://example.com/clip-one"}]
+        ).encode()
+        with override_settings(CLIPSHELF_MAX_IMPORT_STAGING_BYTES=700):
+            accepted = self._post_import(alice, content)
+        self.assertEqual(accepted.status_code, 201)
+        self.assertFalse(os.path.exists(old_full))
+        self.assertTrue(os.path.isfile(new_full))
+        staging = os.path.join(os.path.realpath(self._data_dir()), "staging")
+        staged = [os.path.join(staging, name) for name in os.listdir(staging)]
+        self.assertEqual(len(staged), 2)
+        fresh = ImportRecord.objects.exclude(
+            pk__in=[old_record.pk, new_record.pk]).get()
+        fresh_full = os.path.join(
+            os.path.realpath(self._data_dir()), fresh.manifest["staging"])
+        self.assertIn(fresh_full, staged)
+        self.assertLessEqual(
+            sum(os.path.getsize(path) for path in staged), 700)
+        # Eviction writes no database state: the manifest keeps the path.
+        old_record.refresh_from_db()
+        self.assertEqual(old_record.manifest["status"], "done")
+        self.assertEqual(old_record.manifest["staging"], old_rel)
+
+    def test_quota_never_evicts_a_live_spool(self):
+        # The pending record holds the OLDEST spool: eviction by completion
+        # time must skip it and free only the finished spool.
+        alice = self._login(self.alice)
+        pending_rel, pending_full, pending = self._stage(
+            self.alice, 900, status="pending")
+        _, done_full, _ = self._stage(
+            self.alice, 100,
+            completed_at=(timezone.now() - timedelta(hours=1)).isoformat())
+        content = json.dumps(
+            [{"id": "1", "desc": "clip one",
+              "url": "https://example.com/clip-one"}]
+        ).encode()
+        with override_settings(CLIPSHELF_MAX_IMPORT_STAGING_BYTES=900):
+            refused = self._post_import(alice, content)
+        self.assertEqual(refused.status_code, 429)
+        self.assertIn(
+            "CLIPSHELF_MAX_IMPORT_STAGING_BYTES", refused.json()["detail"])
+        self.assertTrue(os.path.isfile(pending_full))
+        self.assertFalse(os.path.exists(done_full))
+        pending.refresh_from_db()
+        self.assertEqual(pending.manifest["status"], "pending")
+        self.assertEqual(pending.manifest["staging"], pending_rel)
+
+    def test_default_quota_is_one_gib(self):
+        # The settings module loads once per process, so the env-to-default
+        # path boots in a subprocess (RateEnvSettingsTests' pattern).
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as data_dir:
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("CLIPSHELF_")
+            }
+            env.update(
+                CLIPSHELF_DATA_DIR=data_dir,
+                CLIPSHELF_DEBUG="1",
+                DJANGO_SETTINGS_MODULE="clipshelf.project.settings",
+            )
+            code = (
+                "import json, django; django.setup();"
+                "from django.conf import settings as s;"
+                "print(json.dumps(s.CLIPSHELF_MAX_IMPORT_STAGING_BYTES))"
+            )
+            out = subprocess.run(
+                [sys.executable, "-c", code], env=env, capture_output=True,
+                text=True,
+            )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), 1073741824)
+
+    def test_sweep_tolerates_a_manifest_left_by_eviction(self):
+        # Eviction unlinks the file only; the sweep must list nothing for
+        # the dangling manifest instead of raising, while a surviving spool
+        # past the window stays a candidate.
+        old = (timezone.now() - timedelta(days=61)).isoformat()
+        control_old = (timezone.now() - timedelta(days=60)).isoformat()
+        evicted_rel, evicted_full, evicted = self._stage(
+            self.alice, 600, completed_at=old)
+        control_rel, control_full, _ = self._stage(
+            self.alice, 600, completed_at=control_old)
+        with override_settings(CLIPSHELF_MAX_IMPORT_STAGING_BYTES=600):
+            self.assertTrue(services.staging_quota_room(self.alice, 0))
+        self.assertFalse(os.path.exists(evicted_full))
+        self.assertTrue(os.path.isfile(control_full))
+        evicted.refresh_from_db()
+        self.assertEqual(evicted.manifest["staging"], evicted_rel)
+        candidates = worker._upload_staging_cleanup_candidates()
+        self.assertEqual(
+            candidates, [(Path(self._data_dir()) / control_rel).resolve()])
+        self.assertNotIn(
+            (Path(self._data_dir()) / evicted_rel).resolve(), candidates)
 
 
 class ApiMutantKillTests(ApiTestCase):

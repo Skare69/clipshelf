@@ -24,6 +24,17 @@ In Docker the image entrypoint accepts only `serve`, `worker`, `migrate`,
 docker compose run --rm --entrypoint python web clipshelf.py clean --execute
 ```
 
+Without a per-user bound, one member can retain 10 uploads/hour x 32 MiB x
+30 days = about 225 GiB of spool JSON inside the 30-day retention window.
+`CLIPSHELF_MAX_IMPORT_STAGING_BYTES` (default 1 GiB) bounds each member's
+retained spool JSON. At admission the server deletes the member's oldest
+finished spools (done or error) until the new upload fits; a request that
+still does not fit answers 429 with the quota named. Job staging directories
+and import media directories follow only the 30-day retention; the quota
+does not cover them. Run `python clipshelf.py clean --execute` on a schedule
+to remove expired work. Use the candidate total that `clean` prints (the sum
+over `DATA_DIR/staging`) as the monitoring line for staging size.
+
 Verification leftovers on a development machine (regression fixtures and
 restore drills: `clipshelf-*`, `cs-src-*`, `restore-*` directories and probe
 databases in the OS temp directory) are disposable by policy; the test suite

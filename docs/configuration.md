@@ -30,6 +30,17 @@ one request cannot buffer more than that bound into a temp file. Raise the
 ceiling only together with the memory headroom for one import (see
 [operations.md](operations.md)).
 
+`CLIPSHELF_MAX_IMPORT_STAGING_BYTES` bounds the total size of spooled upload
+JSON (`staging/import-<hex>.json`) that one user may retain. The default is
+`1073741824` (1 GiB); `deploy/clipshelf.env.example` lists the variable.
+Without this bound, one member can retain 10 uploads/hour x 32 MiB x 30 days
+= about 225 GiB of spool JSON inside the 30-day retention window. At
+admission the server deletes the user's oldest finished spools (done or
+error) until the new upload fits. A request that still does not fit answers
+`429` with a detail that names the quota setting and its value. The quota
+covers only the spooled upload JSON, not job staging directories or import
+media directories.
+
 ## Rate limits
 
 Six POST endpoints use per-user rate limits. Five limit requests that can

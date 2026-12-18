@@ -12,12 +12,15 @@ import logging
 import os
 import re
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from clipshelf import acquisition, asset_files, interpretation, judgment, lib, publication, transcription
 from clipshelf.interpretation import GuardrailBlocked
 from clipshelf.lib import _str
@@ -306,6 +309,73 @@ def import_for_request(user, request_id, input_digest, collection):
         )
     bind_import_request(user, request_id, existing)
     return existing
+
+
+def _staging_finished_at(manifest, created_at):
+    """Completion time of a finished import; rows predating the policy fall
+    back to their upload time. Local copy of the worker's rule (services
+    never imports clipshelf.worker)."""
+    finished = manifest.get("completed_at")
+    parsed = parse_datetime(finished) if isinstance(finished, str) else None
+    if parsed is None:
+        return created_at
+    return parsed if timezone.is_aware(parsed) else timezone.make_aware(parsed)
+
+
+def staging_quota_room(user, incoming_bytes):
+    """True when `incoming_bytes` fits the user's retained-staging quota
+    (CLIPSHELF_MAX_IMPORT_STAGING_BYTES, read at call time). The quota counts
+    every spool file the user's ImportRecord manifests name under
+    DATA_DIR/staging (missing files count 0), deduplicated by path; a path
+    any pending or running record still names is never evicted. Over quota,
+    the oldest finished spools (completion time, upload time as fallback) are
+    unlinked until the upload fits — files only, no database writes; the
+    sweep already treats a manifest-named missing file as unreachable."""
+    quota = settings.CLIPSHELF_MAX_IMPORT_STAGING_BYTES
+    root = (Path(settings.DATA_DIR) / "staging").resolve()
+    finished = (ImportRecord.Status.DONE, ImportRecord.Status.ERROR)
+    spools = {}
+    for record in ImportRecord.objects.filter(user=user).only(
+            "manifest", "created_at"):
+        manifest = record.manifest or {}
+        rel = manifest.get("staging")
+        if not isinstance(rel, str) or not rel:
+            continue
+        path = (Path(settings.DATA_DIR) / rel).resolve()
+        if not (path.is_relative_to(root) and path != root and path.is_file()):
+            continue
+        entry = spools.get(path)
+        if entry is None:
+            entry = spools[path] = {
+                "path": path, "size": path.stat().st_size, "finished_at": None}
+        if manifest.get("status") in finished:
+            # A live co-owner keeps the path ineligible at any age, whichever
+            # record the query returned first.
+            if entry.get("live") is not True:
+                finished_at = _staging_finished_at(manifest, record.created_at)
+                if (entry["finished_at"] is None
+                        or finished_at < entry["finished_at"]):
+                    entry["finished_at"] = finished_at
+        else:
+            # Live work (pending/running) keeps its spool: never evicted.
+            entry["live"] = True
+            entry["finished_at"] = None
+    total = sum(entry["size"] for entry in spools.values())
+    if total + incoming_bytes > quota:
+        oldest = sorted(
+            (entry for entry in spools.values() if entry.get("live") is not True
+             and entry["finished_at"] is not None),
+            key=lambda entry: entry["finished_at"])
+        for entry in oldest:
+            if total + incoming_bytes <= quota:
+                break
+            try:
+                entry["path"].unlink()
+            except (FileNotFoundError, OSError):
+                pass
+            else:
+                total -= entry["size"]
+    return total + incoming_bytes <= quota
 
 
 def admit_import(user, request_id, input_digest, collection, staging_rel, fmt):
