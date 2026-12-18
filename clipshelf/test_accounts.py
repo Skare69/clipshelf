@@ -2009,3 +2009,45 @@ class PendingJobBoundTests(AccountTestCase):
         response = self.post_import(1)
         self.assertEqual(response.status_code, 201)
         self.assertTrue(ImportRecord.objects.exists())
+
+    def test_unfinished_imports_reserve_their_items(self):
+        """The lead's amplification arithmetic: admitted imports create
+        their jobs only when the worker runs the record, so the reserve,
+        not the job count, must refuse the next admission."""
+        first = self.post_import(3000)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(Job.objects.count(), 0)
+        second = self.post_import(2000)
+        self.assertEqual(second.status_code, 201)
+        # 3000 + 2000 fills the whole cap, reserved before any job exists.
+        response = self.post_import(1)
+        self.assertEqual(response.status_code, 429)
+        self.assertIn(str(services.MAX_PENDING_JOBS), response.json()["detail"])
+        # A capture counts the reserve too.
+        self.assertEqual(self.post_capture().status_code, 429)
+        # A running record still reserves; a done record frees its items.
+        record = ImportRecord.objects.get(id=first.json()["import"]["id"])
+        record.update_manifest({"status": ImportRecord.Status.RUNNING})
+        self.assertEqual(self.post_import(1).status_code, 429)
+        record.update_manifest({"status": ImportRecord.Status.DONE})
+        # The second record still reserves 2000, so one more item fits.
+        self.assertEqual(self.post_import(1).status_code, 201)
+
+    def test_errored_rerun_passes_the_bound(self):
+        first = self.post_import(3000)
+        self.assertEqual(first.status_code, 201)
+        record = ImportRecord.objects.get(id=first.json()["import"]["id"])
+        record.update_manifest({"status": ImportRecord.Status.ERROR})
+        # The same upload re-queues the errored record; an errored record
+        # reserves nothing, so the re-run passes the bound.
+        self.assertEqual(self.post_import(3000).status_code, 201)
+        record.refresh_from_db()
+        self.assertEqual(
+            record.manifest.get("status"), ImportRecord.Status.PENDING)
+        # With a live backlog the same re-run refuses: the errored run's
+        # jobs sit in the pending count and the items count again.
+        record.update_manifest({"status": ImportRecord.Status.ERROR})
+        self.saturate(2500)
+        response = self.post_import(3000)
+        self.assertEqual(response.status_code, 429)
+        self.assertIn(str(services.MAX_PENDING_JOBS), response.json()["detail"])

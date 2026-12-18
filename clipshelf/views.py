@@ -936,15 +936,16 @@ def api_import(request):
         # the uploader sees instead of a later failure with no entries.
         fmt, args = imports.parse_upload(data)
         _scan_import_keys(data)
-        # The record queues one job per URL-only item on the operator's LLM
-        # key, so the whole item count counts against the per-user
-        # pending-job bound; new runs and errored re-runs pass here alike.
-        try:
-            services.ensure_job_budget(user, len(args["items"]))
-        except ValidationError as exc:
-            raise ApiError(429, detail=vmessage(exc))
 
         if requeue:
+            # A re-run passes the same bound as a new record (new records
+            # check inside admit_import): the errored run's jobs sit in the
+            # pending count and its whole item count counts again, so a
+            # giant errored import re-runs only after the backlog drains.
+            try:
+                services.ensure_job_budget(user, len(args["items"]))
+            except ValidationError as exc:
+                raise ApiError(429, detail=vmessage(exc))
             # An errored import no longer blocks its bytes: the validated
             # re-upload moves the record back to pending on this fresh spool
             # and the worker runs it again. The re-queue runs after the
@@ -971,10 +972,21 @@ def api_import(request):
                 {"import": {"id": str(existing.id), "status": "pending"}}, status=201)
 
         record, created = services.admit_import(
-            user, request_id, digest.hexdigest(), collection, rel_path, fmt
+            user, request_id, digest.hexdigest(), collection, rel_path, fmt,
+            item_count=len(args["items"])
         )
         if not created:
             return _import_replay(record, spooled)
+    except ValidationError as exc:
+        # admit_import raises the pending-job bound past the parse checks;
+        # every other shape stays a 400 through api_guard, as before.
+        try:
+            os.remove(spooled)
+        except OSError:
+            pass
+        if getattr(exc, "code", None) == "job_budget":
+            raise ApiError(429, detail=vmessage(exc))
+        raise
     except Exception:
         try:
             os.remove(spooled)

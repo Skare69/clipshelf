@@ -306,19 +306,40 @@ def pending_jobs(user):
     )
 
 
+def _unprocessed_import_items(user):
+    """Item counts of the user's admitted imports the worker has not
+    finished (pending and running records). Their jobs do not exist yet, so
+    the plain job count misses them; admission reserves the whole item
+    count on the record instead. Done records queue nothing more; errored
+    records queue nothing unless a re-run admits them again through the
+    checked paths."""
+    records = ImportRecord.objects.filter(
+        user=user,
+        manifest__status__in=(
+            ImportRecord.Status.PENDING, ImportRecord.Status.RUNNING,
+        ),
+    )
+    return sum(int((r.manifest or {}).get("items") or 0) for r in records)
+
+
 def ensure_job_budget(user, additional):
     """Refuse admission that would hold one user past MAX_PENDING_JOBS
-    pending jobs across all their captures and imports. Callers run this
-    after the replay checks, so a resend neither spends nor rejects.
-    `additional` is the request's upper bound of new pending jobs (one per
-    capture URL, one per import item — an over-count only refuses early;
-    concurrent admissions may pass the count together and overshoot by the
-    width of that race, never by a whole request). Raises
+    pending jobs across all their captures and imports. The count is the
+    user's active job rows plus the item counts of their unfinished
+    imports: an admitted import creates its jobs only when the worker runs
+    it, so admission reserves the whole item count on the record (this
+    keeps the request-to-job fan-out bounded before the jobs exist).
+    Callers run this after the replay checks, so a resend neither spends
+    nor rejects. `additional` is the request's upper bound of new pending
+    jobs (one per capture URL, one per import item — an over-count only
+    refuses early; a re-run also counts its errored run's already-created
+    rows twice). Two admissions that read the same reserve before either
+    record commits can overshoot by one request's items. Raises
     ValidationError(code="job_budget"); the web views map it to HTTP 429
     and the ingest command answers its usual rejected: error."""
     if additional <= 0:
         return
-    pending = pending_jobs(user).count()
+    pending = pending_jobs(user).count() + _unprocessed_import_items(user)
     if pending + additional > MAX_PENDING_JOBS:
         raise ValidationError(
             f"per-user pending job bound reached ({pending} pending + "
@@ -421,13 +442,21 @@ def staging_quota_room(user, incoming_bytes):
     return total + incoming_bytes <= quota
 
 
-def admit_import(user, request_id, input_digest, collection, staging_rel, fmt):
+def admit_import(user, request_id, input_digest, collection, staging_rel, fmt,
+                 item_count=0):
     """Create the import record and its request binding in one transaction
-    (a record never exists without its binding). A lost uniqueness race
-    replays the winning record; conflicting reuse raises ValidationError
-    (code="conflict"). Returns (record, created)."""
+    (a record never exists without its binding). The per-user pending-job
+    bound runs inside that transaction: an admitted import's jobs do not
+    exist until the worker runs the record, so admission checks the bound
+    and reserves the whole item count on the record ("items") while the
+    record's row lock serializes concurrent admissions. A lost uniqueness
+    race replays the winning record; conflicting reuse raises
+    ValidationError (code="conflict") and an admission past the bound
+    raises ValidationError (code="job_budget"); the view maps the latter
+    to HTTP 429. Returns (record, created)."""
     try:
         with transaction.atomic():
+            ensure_job_budget(user, item_count)
             record = ImportRecord.objects.create(
                 user=user,
                 input_digest=input_digest,
@@ -437,6 +466,7 @@ def admit_import(user, request_id, input_digest, collection, staging_rel, fmt):
                     "collection_id": str(collection.id),
                     "status": ImportRecord.Status.PENDING,
                     "format": fmt,
+                    "items": item_count,
                 },
             )
             ImportRequest.objects.create(user=user, request_id=request_id, record=record)

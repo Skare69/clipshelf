@@ -240,7 +240,11 @@ Admission bounds what one member can hold in that FIFO:
 running, and retry rows — across all their captures and imports. An
 admission that would pass the bound answers HTTP 429 and admits no work.
 A follow listing stops queueing at the bound; its unseen posts queue on a
-later cycle. The bound counts jobs, not requests, so it covers the fan-out
+later cycle. An admitted import creates its jobs only when the worker runs
+it, so its whole item count counts against the bound from admission until
+the record finishes. Two admitted 2500-item imports fill the bound; the
+next admission answers 429 until the worker finishes one of them. The
+bound counts jobs, not requests, so it covers the fan-out
 above. It is a fixed cap, not a setting; it shares the import item cap.
 
 One admitted 5000-item import can still hold the worker alone. The drain
