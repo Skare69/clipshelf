@@ -19,6 +19,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.http import JsonResponse
@@ -37,7 +38,7 @@ from allauth.account import app_settings as account_settings
 from allauth.account.models import EmailAddress
 from allauth.account.utils import user_pk_to_url_str
 
-from clipshelf import accounts, admin_views
+from clipshelf import accounts, admin_views, services
 from clipshelf.accounts import (
     SESSION_INVITATION_KEY,
     api_auth,
@@ -45,9 +46,11 @@ from clipshelf.accounts import (
 )
 from clipshelf.api import json_error
 from clipshelf.models import (
+    Capture,
     Collection,
     CollectionInvitation,
     FollowedSource,
+    ImportRecord,
     Invitation,
     Job,
     Membership,
@@ -1916,3 +1919,93 @@ class SameSiteApiCsrfTests(AccountTestCase):
             HTTP_SEC_FETCH_SITE="same-site",
         )
         self.assertEqual(response.status_code, 403)
+
+
+@override_settings(ROOT_URLCONF="clipshelf.urls", TEMPLATES=TEMPLATES)
+class PendingJobBoundTests(AccountTestCase):
+    """Security-audit lead imports.api_import.request-to-job-amplification:
+    one import POST admitted up to MAX_IMPORT_ITEMS queued jobs with no
+    per-user backlog bound, so one member's fan-out could hold the shared
+    worker FIFO for hours. Admission now counts pending jobs per user, not
+    requests, and answers 429 at the bound."""
+
+    def setUp(self):
+        self.user = make_user("backlog@clipshelf.test")
+        self.collection = services.personal_collection(self.user)
+        self.client = Client()
+        self.client.force_login(self.user)
+
+    def saturate(self, pending):
+        capture = Capture.objects.create(
+            user=self.user, client_request_id=uuid4(), raw_text="",
+            collection=self.collection, request_hash="0" * 64)
+        Job.objects.bulk_create([
+            Job(capture=capture, collection=self.collection,
+                url=f"https://example.com/backlog-{i}")
+            for i in range(pending)
+        ])
+
+    def post_capture(self):
+        return self.client.post(
+            "/api/captures",
+            data=json.dumps({
+                "instance_id": str(services.get_settings().instance_id),
+                "client_request_id": str(uuid4()),
+                "text": "https://example.com/next",
+            }),
+            content_type="application/json",
+        )
+
+    def post_import(self, items):
+        payload = json.dumps([
+            {"url": f"https://example.com/import-{i}"} for i in range(items)
+        ])
+        return self.client.post(
+            "/api/import",
+            data={
+                "client_request_id": str(uuid4()),
+                "instance_id": str(services.get_settings().instance_id),
+                "collection_id": str(self.collection.id),
+                "file": SimpleUploadedFile(
+                    "tiktok.json", payload.encode("utf-8"),
+                    content_type="application/json"),
+            },
+            format="multipart",
+        )
+
+    def test_saturated_capture_answers_429_without_queueing(self):
+        self.saturate(services.MAX_PENDING_JOBS)
+        response = self.post_capture()
+        self.assertEqual(response.status_code, 429)
+        self.assertIn(str(services.MAX_PENDING_JOBS), response.json()["detail"])
+        self.assertEqual(
+            Job.objects.filter(capture__user=self.user).count(),
+            services.MAX_PENDING_JOBS)
+        self.assertEqual(Capture.objects.filter(user=self.user).count(), 1)
+
+    def test_capture_fills_the_bound_exactly(self):
+        self.saturate(services.MAX_PENDING_JOBS - 1)
+        response = self.post_capture()
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            services.pending_jobs(self.user).count(),
+            services.MAX_PENDING_JOBS)
+
+    def test_drained_backlog_admits_captures_again(self):
+        self.saturate(services.MAX_PENDING_JOBS)
+        Job.objects.update(state=Job.State.DONE)
+        self.assertEqual(self.post_capture().status_code, 201)
+
+    def test_saturated_import_answers_429_without_a_record(self):
+        self.saturate(services.MAX_PENDING_JOBS)
+        response = self.post_import(1)
+        self.assertEqual(response.status_code, 429)
+        self.assertIn(str(services.MAX_PENDING_JOBS), response.json()["detail"])
+        self.assertFalse(ImportRecord.objects.exists())
+
+    def test_import_counts_its_items_against_the_bound(self):
+        self.saturate(services.MAX_PENDING_JOBS - 1)
+        self.assertEqual(self.post_import(2).status_code, 429)
+        response = self.post_import(1)
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(ImportRecord.objects.exists())

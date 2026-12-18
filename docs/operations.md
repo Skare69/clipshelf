@@ -231,6 +231,25 @@ can queue. A capture holds up to 50 URLs (`MAX_URLS`,
 (`MAX_IMPORT_ITEMS`). A full backfill of a new follow queues up to 200
 posts (`PROFILE_LIST_MAX`, `clipshelf/acquisition.py`).
 
+### Per-user pending-job bound
+
+The worker claims queued jobs from one shared FIFO for every user, at most
+`llm_concurrency` jobs at once (admin setting, default 2, capped at 8).
+Admission bounds what one member can hold in that FIFO:
+`MAX_PENDING_JOBS` = `MAX_IMPORT_ITEMS` (5000) pending jobs — queued,
+running, and retry rows — across all their captures and imports. An
+admission that would pass the bound answers HTTP 429 and admits no work.
+A follow listing stops queueing at the bound; its unseen posts queue on a
+later cycle. The bound counts jobs, not requests, so it covers the fan-out
+above. It is a fixed cap, not a setting; it shares the import item cap.
+
+One admitted 5000-item import can still hold the worker alone. The drain
+time is near `job count / concurrency` times the per-job fetch and
+interpretation time, and each interpretation bills the operator's LLM key.
+With the default concurrency of 2 and a multi-second interpretation, a
+full import takes hours. Lower `CLIPSHELF_IMPORT_RATE` or the item cap if
+that is unacceptable for your capture latency.
+
 An over-budget request answers HTTP 429 and admits no work. The values are
 environment variables with the defaults above; the rate-string grammar and
 the two older budgets are in [configuration.md](configuration.md#rate-limits). The token

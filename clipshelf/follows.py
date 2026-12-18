@@ -175,33 +175,43 @@ def _check_source(source, say):
     candidate_ids = {post["id"] for post in candidates}
 
     queued = 0
+    bound_hit = False
     try:
         for post in posts:
-            with transaction.atomic():
-                try:
-                    with transaction.atomic():
-                        SeenPost.objects.create(
-                            source=source, post_id=post["id"],
-                            post_url=post["url"][:MAX_URL_LENGTH])
-                except IntegrityError:
-                    # A concurrent listing won: the post is already handled.
-                    # The inner atomic is a savepoint, so the outer block
-                    # stays usable.
-                    continue
-                if post["id"] not in candidate_ids:
-                    continue
-                post_url = post["url"]
-                normalized = lib.norm(post_url)
-                if not normalized:
-                    continue  # malformed entry: seen, never queued
-                try:
-                    services._require_url(normalized)
-                except ValidationError:
-                    continue
-                crid = uuid.uuid5(uuid.NAMESPACE_URL,
-                                  f"{source.id}:{post['id']}")
-                services.accept_capture(source.user, crid, post_url, None,
-                                        follow=source)
+            try:
+                with transaction.atomic():
+                    try:
+                        with transaction.atomic():
+                            SeenPost.objects.create(
+                                source=source, post_id=post["id"],
+                                post_url=post["url"][:MAX_URL_LENGTH])
+                    except IntegrityError:
+                        # A concurrent listing won: the post is already
+                        # handled. The inner atomic is a savepoint, so the
+                        # outer block stays usable.
+                        continue
+                    if post["id"] not in candidate_ids:
+                        continue
+                    post_url = post["url"]
+                    normalized = lib.norm(post_url)
+                    if not normalized:
+                        continue  # malformed entry: seen, never queued
+                    try:
+                        services._require_url(normalized)
+                    except ValidationError:
+                        continue
+                    crid = uuid.uuid5(uuid.NAMESPACE_URL,
+                                      f"{source.id}:{post['id']}")
+                    services.accept_capture(source.user, crid, post_url, None,
+                                            follow=source)
+            except ValidationError as exc:
+                if getattr(exc, "code", None) != "job_budget":
+                    raise
+                # The user holds MAX_PENDING_JOBS pending jobs: the marker
+                # rolls back with its capture, so the post stays unseen and
+                # queues on a later cycle once the backlog drains.
+                bound_hit = True
+                break
             # The marker and the capture committed together: the post is
             # queued.
             queued += 1
@@ -222,4 +232,7 @@ def _check_source(source, say):
         return "missing"  # unfollowed mid-check: nothing left to update
     if say:
         say(f"follow {source.id}: ok ({len(posts)} posts, {queued} queued)")
+        if bound_hit:
+            say(f"follow {source.id}: pending job bound reached; "
+                "remaining posts queue on a later cycle")
     return "ok"

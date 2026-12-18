@@ -749,6 +749,8 @@ def api_captures(request):
     except ValidationError as exc:
         if getattr(exc, "code", None) == "oversized":
             raise ApiError(413, detail=vmessage(exc))
+        if getattr(exc, "code", None) == "job_budget":
+            raise ApiError(429, detail=vmessage(exc))
         raise
     except PermissionDenied:
         raise ApiError(403, detail="destination not available")
@@ -932,8 +934,15 @@ def api_import(request):
         # The engine's parser is the one shape authority: admission raises the
         # same rejections the worker would, and api_guard maps them to a 400
         # the uploader sees instead of a later failure with no entries.
-        fmt, _args = imports.parse_upload(data)
+        fmt, args = imports.parse_upload(data)
         _scan_import_keys(data)
+        # The record queues one job per URL-only item on the operator's LLM
+        # key, so the whole item count counts against the per-user
+        # pending-job bound; new runs and errored re-runs pass here alike.
+        try:
+            services.ensure_job_budget(user, len(args["items"]))
+        except ValidationError as exc:
+            raise ApiError(429, detail=vmessage(exc))
 
         if requeue:
             # An errored import no longer blocks its bytes: the validated

@@ -184,10 +184,16 @@ def accept_capture(user, client_request_id, text, collection_id, follow=None):
     if existing is not None:
         return existing, False
 
-    collection, notice = destination_for(user, collection_id)
-    requested = _requested_uuid(collection_id)
     # One identity owner: the same key publication writes findings under.
     canonical_urls = list(dict.fromkeys(publication.link_key(u) for u in urls))
+    # Every accepted URL queues a Job that the worker bills to the
+    # operator's key from one shared FIFO, so admission refuses to queue a
+    # user past MAX_PENDING_JOBS (worker.py claims that FIFO for all
+    # members together).
+    ensure_job_budget(user, len(canonical_urls))
+
+    collection, notice = destination_for(user, collection_id)
+    requested = _requested_uuid(collection_id)
     try:
         with transaction.atomic():
             capture = Capture.objects.create(
@@ -267,6 +273,12 @@ def bind_import_request(user, request_id, record):
 # Import admission owns the item cap: api_import enforces it before a record
 # exists, imports.import_items re-checks it for import paths without the view.
 MAX_IMPORT_ITEMS = 5000
+# The worker claims every user's jobs from one shared FIFO ordered by
+# (retry_at, id), so one member's admitted fan-out must not own that FIFO
+# indefinitely: admission refuses a capture or import whose new pending jobs
+# would hold the user above this bound across all their captures and
+# imports (security-audit lead request-to-job-amplification).
+MAX_PENDING_JOBS = MAX_IMPORT_ITEMS
 # Legacy `seen` and `removed` URLs become up to three History rows each,
 # all written in the import's one write transaction. The cap bounds the
 # history rows, not the lock time. In scripts/bench_import_history.py (no
@@ -283,6 +295,37 @@ MAX_IMPORT_HISTORY = 2 * MAX_IMPORT_ITEMS
 # An interpreted legacy item counts too: the import fetches its page inline.
 MAX_IMPORT_MEDIA_ITEMS = 1000
 MAX_IMPORT_MEDIA_FILES = 16 * MAX_IMPORT_MEDIA_ITEMS
+
+
+def pending_jobs(user):
+    """The user's worker-claimed backlog: active jobs (queued, running,
+    retry) behind all their captures, imports included."""
+    return Job.objects.filter(
+        capture__user=user,
+        state__in=(Job.State.QUEUED, Job.State.RUNNING, Job.State.RETRY),
+    )
+
+
+def ensure_job_budget(user, additional):
+    """Refuse admission that would hold one user past MAX_PENDING_JOBS
+    pending jobs across all their captures and imports. Callers run this
+    after the replay checks, so a resend neither spends nor rejects.
+    `additional` is the request's upper bound of new pending jobs (one per
+    capture URL, one per import item — an over-count only refuses early;
+    concurrent admissions may pass the count together and overshoot by the
+    width of that race, never by a whole request). Raises
+    ValidationError(code="job_budget"); the web views map it to HTTP 429
+    and the ingest command answers its usual rejected: error."""
+    if additional <= 0:
+        return
+    pending = pending_jobs(user).count()
+    if pending + additional > MAX_PENDING_JOBS:
+        raise ValidationError(
+            f"per-user pending job bound reached ({pending} pending + "
+            f"{additional} new > {MAX_PENDING_JOBS}); wait for the worker "
+            "to drain the backlog",
+            code="job_budget",
+        )
 
 
 def import_for_request(user, request_id, input_digest, collection):

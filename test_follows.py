@@ -171,6 +171,41 @@ class QueueBoundsTests(FollowMixin, TestCase):
         self.assertFalse(source.last_error)
         self.assertIsNotNone(source.next_check)
 
+    def _saturate(self, user, collection, pending):
+        capture = Capture.objects.create(
+            user=user, client_request_id=uuid.uuid4(), raw_text="",
+            collection=collection, request_hash="0" * 64)
+        Job.objects.bulk_create([
+            Job(capture=capture, collection=collection,
+                url=f"https://example.com/backlog-{i}")
+            for i in range(pending)
+        ])
+
+    def test_pending_job_bound_stops_the_listing_before_any_queue(self):
+        self._saturate(self.alice, self.alice_personal,
+                       services.MAX_PENDING_JOBS)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        # The cycle stays healthy: the bound rolls each post back with its
+        # marker, so nothing is consumed and nothing queues past the cap.
+        self.assertEqual(self._check(source, posts("101", "102")), "ok")
+        self.assertEqual(self._queued_ids(source, "101", "102"), set())
+        self.assertEqual(source.seen_posts.count(), 0)
+        self.assertFalse(source.last_error)
+        self.assertEqual(
+            services.pending_jobs(self.alice).count(),
+            services.MAX_PENDING_JOBS)
+
+    def test_pending_job_bound_stops_the_listing_mid_backfill(self):
+        self._saturate(self.alice, self.alice_personal,
+                       services.MAX_PENDING_JOBS - 1)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        self.assertEqual(self._check(source, posts("101", "102")), "ok")
+        # The first post fills the bound to exactly the cap; the second
+        # refuses and stays unseen for a later cycle.
+        self.assertEqual(self._queued_ids(source, "101", "102"), {"101"})
+        self.assertEqual(source.seen_posts.count(), 1)
+        self.assertFalse(source.last_error)
+
     def test_failed_capture_does_not_consume_the_seen_marker(self):
         source = follows.create_follow(self.alice, PROFILE, "recipes")
         listing = posts("204", "203")
