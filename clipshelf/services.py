@@ -1115,9 +1115,15 @@ def _extract_urls(text):
         candidates.append(candidate)
     validated = []
     for url in candidates:
-        if not url or len(url) > lib.MAX_URL_LENGTH:
+        if (not url or len(url) > lib.MAX_URL_LENGTH
+                or lib.has_controls(url)):
             raise ValidationError({"text": "A URL in the text is malformed or too long."}, code="invalid")
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            # A bracketed host ("https://[evil/path") raises bare
+            # ValueError; intake answers the same 400, never a 500.
+            raise ValidationError({"text": "A URL in the text is malformed or too long."}, code="invalid")
         if parts.scheme not in ("http", "https") or not parts.netloc:
             raise ValidationError({"text": "Text must contain at least one valid http(s) URL."}, code="invalid")
         validated.append(url)
@@ -1133,7 +1139,8 @@ def _require_url(url):
         parts = urlsplit(url)
     except ValueError:
         raise ValidationError({"url": "Invalid URL."}, code="invalid")
-    if parts.scheme not in ("http", "https") or not parts.netloc or len(url) > lib.MAX_URL_LENGTH:
+    if (parts.scheme not in ("http", "https") or not parts.netloc
+            or len(url) > lib.MAX_URL_LENGTH or lib.has_controls(url)):
         raise ValidationError({"url": "Invalid http(s) URL."}, code="invalid")
 
 

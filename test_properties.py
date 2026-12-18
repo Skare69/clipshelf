@@ -1059,6 +1059,60 @@ def prop_rate_env_validator(rng):
             assert refused(raw), raw
 
 
+# --------------------------------------- URL admission vs terminal controls
+
+_CONTROLS = ("".join(chr(c) for c in range(0x20))
+             + "".join(chr(c) for c in range(0x7F, 0xA0)))
+_OSC52 = "https://example.invalid/\x1b]52;c;SGVsbG8=\x07"
+
+
+def _refused(fn, value):
+    """True when fn raises ValidationError, False on plain return; any
+    other exception is a 4xx-never-500 failure."""
+    try:
+        fn(value)
+    except ValidationError:
+        return True
+    except Exception as exc:
+        raise AssertionError(f"unexpected {type(exc).__name__} for {value!r}")
+    return False
+
+
+def prop_url_admission_control_free(rng):
+    """URL admission refuses control bytes outright: an accepted URL (or
+    _extract_urls result) never carries C0/C1, so an OSC 52 clipboard
+    write can never reach a stored Job.url and pending's raw stdout."""
+    assert _refused(services._require_url, _OSC52), _OSC52
+    assert _refused(services._extract_urls, f"see {_OSC52} end"), _OSC52
+    assert _refused(services._require_url, "https://example.invalid/\x9b2;q\x9c/")
+    alphabet = _CONTROLS + "https://example.com/pa th?q=1&#x[]{}\\|é漢"
+    for _ in range(RUNS):
+        s = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 50)))
+        for probe in (s, f"https://example.com/{s}", f"https://{s}example.com/"):
+            if not _refused(services._require_url, probe):
+                assert not lib.has_controls(probe), probe
+            try:
+                extracted = services._extract_urls(f"see {probe} end")
+            except ValidationError:
+                continue
+            assert all(not lib.has_controls(u) for u in extracted), (probe, extracted)
+
+
+def prop_strip_controls(rng):
+    """strip_controls removes exactly the control code points: the result
+    is control-free, idempotent, and agrees with a reference rebuild."""
+    alphabet = _CONTROLS + "abcXYZ019:/?#é漢 "
+    corpus = ["", "https://example.com/a", _OSC52, "\x1b]0;\x07\x9b2;\x9c"]
+    for _ in range(RUNS):
+        corpus.append("".join(rng.choice(alphabet)
+                              for _ in range(rng.randint(0, 40))))
+    for text in corpus:
+        once = lib.strip_controls(text)
+        assert not lib.has_controls(once), text
+        assert lib.strip_controls(once) == once, text
+        assert "".join(ch for ch in text if not lib.has_controls(ch)) == once, text
+
+
 PROPERTIES = [
     ("norm", prop_norm),
     ("legacy_media_path", prop_legacy_media_path),
@@ -1071,6 +1125,8 @@ PROPERTIES = [
     ("validated", prop_validated),
     ("validate_url", prop_validate_url),
     ("url_form_case", prop_url_form_case),
+    ("url_admission_control_free", prop_url_admission_control_free),
+    ("strip_controls", prop_strip_controls),
     ("rate_env_validator", prop_rate_env_validator),
     ("profile_url", prop_profile_url),
     ("profile_url_fixed_point", prop_profile_url_fixed_point),

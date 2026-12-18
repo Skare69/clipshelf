@@ -762,6 +762,25 @@ class ImportTests(MigrationMixin, TestCase):
         self.assertIn("queued", out.getvalue())
         self.assertIn("https://example.com/pending", out.getvalue())
 
+    def test_pending_prints_control_bytes_stripped(self):
+        # Pre-fix rows can hold terminal escapes (an OSC 52 clipboard
+        # write) in job.url or the error: pending strips control bytes so
+        # stdout can never rewrite the operator terminal or clipboard.
+        self.run_import_command()
+        job = models.Job.objects.exclude(state="done").first()
+        self.assertIsNotNone(job)
+        job.url = "https://example.invalid/\x1b]52;c;SGVsbG8=\x07"
+        job.error = "boom \x1b]52;c;R2VpbA=\x07 done"
+        job.save(update_fields=["url", "error"])
+        out = io.StringIO()
+        with override_settings(DATA_DIR=str(self.tmp)):
+            call_command("pending", "--user", "m1@example.com", stdout=out)
+        value = out.getvalue()
+        for byte in ("\x1b", "\x07", "\x9b"):
+            self.assertNotIn(byte, value)
+        self.assertIn("https://example.invalid/]52;c;SGVsbG8=", value)
+        self.assertIn("error: boom ]52;c;R2VpbA= done", value)
+
     def test_staged_legacy_record_imports_with_missing_media_recorded(self):
         # The browser-upload path: a legacy library.json staged under DATA_DIR
         # and drained through run_staged_import, with no import-cache present.

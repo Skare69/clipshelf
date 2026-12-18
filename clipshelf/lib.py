@@ -74,6 +74,20 @@ def _str(value):
     return "" if value is None else str(value).strip()
 
 
+def has_controls(text):
+    """True when text carries a C0/C1 control code point or DEL: the bytes
+    behind terminal escapes (an OSC 52 clipboard write)."""
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
+def strip_controls(text):
+    """text with every has_controls code point removed; terminal reports
+    run stored strings through it so escapes never reach the operator."""
+    if not text:
+        return text
+    return "".join(ch for ch in text if not has_controls(ch))
+
+
 def github_repo(url):
     """True for repo-shaped github/gist URLs (owner/name), not GitHub nav chrome."""
     s = urlsplit(url)

@@ -2,7 +2,7 @@
 from django.core.management.base import BaseCommand
 from django.db.models import F
 
-from clipshelf import models
+from clipshelf import lib, models
 from clipshelf.management import user_for
 
 
@@ -23,16 +23,18 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"{str(job.id)[:8]} {job.state:8} acq={job.acquisition:9} "
                 f"interp={job.interpretation:9} tries={job.attempts} "
-                f"retry={job.retry_at.isoformat() if job.retry_at else '-':20} {job.url}")
+                f"retry={job.retry_at.isoformat() if job.retry_at else '-':20} "
+                f"{lib.strip_controls(job.url)}")
             if job.error:
-                self.stdout.write(f"         error: {job.error[:200]}")
+                self.stdout.write(
+                    f"         error: {lib.strip_controls(job.error)[:200]}")
         imports = (models.ImportRecord.objects.filter(user=user)
                    .exclude(manifest__status=models.ImportRecord.Status.DONE)
                    .order_by("-created_at"))
         for record in imports:
             self.stdout.write(
                 f"import  {str(record.id)[:8]} status={record.manifest.get('status', '?'):8} "
-                f"{record.manifest.get('error', '')}")
+                f"{lib.strip_controls(record.manifest.get('error', ''))}")
         total = jobs.count()
         self.stdout.write(self.style.SUCCESS(
             f"{total} pending job(s), {imports.count()} open import(s) for {user.email}"))

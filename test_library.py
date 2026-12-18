@@ -3720,6 +3720,43 @@ class ApiMutantKillTests(ApiTestCase):
         self.assertIn("http(s) URL", response.content.decode())
         self.assertFalse(Capture.objects.exists())
 
+    def test_capture_rejects_terminal_control_bytes_in_url(self):
+        # An OSC 52 clipboard write rides ESC/BEL through the URL regex:
+        # pending prints job URLs raw, so admission refuses the bytes.
+        alice = self._login(self.alice)
+        canary = "https://example.invalid/\x1b]52;c;SGVsbG8=\x07"
+        response = alice.post(
+            "/api/captures",
+            data=self._capture_body(self.alice, text=f"look at {canary}"),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Capture.objects.exists())
+        self.assertFalse(Job.objects.exists())
+
+    def test_url_admission_refuses_terminal_control_bytes(self):
+        # Mutant pin: dropping the control-byte gate from either validator
+        # reopens the OSC 52 channel; the CSI variant pins the C1 range.
+        for url in ("https://example.invalid/\x1b]52;c;SGVsbG8=\x07",
+                    "https://example.invalid/\x9b2;q\x9c/"):
+            with self.subTest(url=url):
+                with self.assertRaises(services.ValidationError):
+                    services._extract_urls(f"look at {url}")
+                with self.assertRaises(services.ValidationError):
+                    services._require_url(url)
+
+    def test_capture_rejects_malformed_bracketed_host_url_text(self):
+        # urlsplit raises bare ValueError ("Invalid IPv6 URL") for a
+        # bracketed host; intake maps it to the same 400, never a 500.
+        alice = self._login(self.alice)
+        response = alice.post(
+            "/api/captures",
+            data=self._capture_body(self.alice, text="see https://[evil/path"),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Capture.objects.exists())
+
     def test_junk_entry_key_serializes_empty_url(self):
         # Mutant pin (services.serialize_entry): a pre-fix junk key stays
         # hidden behind url: "", it never leaks through _require_url.
