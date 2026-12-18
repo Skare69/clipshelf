@@ -3,7 +3,19 @@ name: docker-publish
 # Builds and publishes a versioned image to GHCR. Manual dispatch or v* tag
 # push only — never ordinary pushes, never executed by the agent. The image is
 # built and verified outside the NAS (TrueNAS consumes the published tag).
-# Requires a token with write:packages, scoped to the publish job only.
+# Requires a token with write:packages, scoped to the build and publish jobs;
+# the verify jobs only pull (packages: read).
+#
+# One build, one artifact (CLIP-263): the build job pushes the multi-platform
+# image exactly once, without tags — until verification passes it is
+# addressable only by its digest. The verify matrix pulls that digest and runs
+# the full release checks on linux/amd64 natively and linux/arm64 under QEMU.
+# Only when every platform passes does publish attach the release tags to the
+# verified digest and record the digests in the job summary. A failed check
+# leaves the image untagged, so no release tag ever serves bytes the checks
+# did not exercise. A single build also means the verified artifact carries
+# IMAGE_VERSION/IMAGE_REVISION — a cache hit or miss cannot split verified and
+# published configuration.
 
 on:
   workflow_dispatch:
@@ -25,24 +37,95 @@ jobs:
     permissions:
       actions: read
 
-  verify:
+  build:
+    needs: [wait-ci]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.env.outputs.image }}
+      version: ${{ steps.ver.outputs.version }}
+      digest: ${{ steps.image.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve image name (GHCR requires lowercase)
+        id: env
+        run: |
+          echo "image=ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build image (amd64) for verification
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve version
+        id: ver
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          v="${VERSION_INPUT:-${GITHUB_REF_NAME#v}}"
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid version '$v' (need exactly three numeric components like 1.0.0)"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Build and push by digest (untagged)
+        id: image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
-          load: true
-          tags: clipshelf:verify
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # No tags: until verify passes, the image is addressable only by the
+          # digest this step outputs. publish attaches the release tags to
+          # that exact digest, so a release tag can never point at bytes the
+          # checks did not see.
+          build-args: |
+            IMAGE_VERSION=${{ steps.ver.outputs.version }}
+            IMAGE_REVISION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # Release checks against the pushed digest, once per platform: linux/amd64
+  # natively, linux/arm64 under QEMU (setup-qemu). Emulation runs slower, so
+  # the arm64 serve healthcheck gets a larger — still bounded — poll ceiling.
+  # fail-fast off: one platform's failure never hides the other's result.
+  verify:
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            serve_polls: 30
+          - platform: linux/arm64
+            serve_polls: 90
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      PLATFORM: ${{ matrix.platform }}
+      SERVE_POLLS: ${{ matrix.serve_polls }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.platform == 'linux/arm64'
+        with:
+          platforms: arm64
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull the pushed digest (${{ matrix.platform }})
+        run: docker pull --platform "$PLATFORM" "$IMAGE@$DIGEST"
       - name: Image inventory matches the audited lock
         run: |
-          docker run --rm -i -v "$(pwd)/requirements.lock:/tmp/requirements.lock:ro" \
-            --entrypoint python clipshelf:verify - <<'PY'
+          docker run --rm -i --platform "$PLATFORM" -v "$(pwd)/requirements.lock:/tmp/requirements.lock:ro" \
+            --entrypoint python "$IMAGE@$DIGEST" - <<'PY'
           from importlib.metadata import distributions
           # pip ships in the base image as the installer; it is not an audited
           # runtime dependency, so it is exempt from the inventory comparison.
@@ -63,16 +146,16 @@ jobs:
         # The Dockerfile keeps gcc/make/libc6-dev in the discarded sqlite-build
         # stage; this asks the built image (dpkg database and PATH) itself.
         run: |
-          docker run --rm --entrypoint python clipshelf:verify deploy/check_build_tools.py
+          docker run --rm --platform "$PLATFORM" --entrypoint python "$IMAGE@$DIGEST" deploy/check_build_tools.py
       - name: Verify in-image SQLite runtime (fixed WAL build, not the tag)
         run: |
-          docker run --rm -e CLIPSHELF_DATA_DIR=/tmp/vdata --entrypoint python clipshelf:verify deploy/check_sqlite.py
+          docker run --rm --platform "$PLATFORM" -e CLIPSHELF_DATA_DIR=/tmp/vdata --entrypoint python "$IMAGE@$DIGEST" deploy/check_sqlite.py
       - name: Verify Django boot path (production mode, no configuration)
         run: |
-          docker run --rm -e CLIPSHELF_DATA_DIR=/tmp/vdata clipshelf:verify check
+          docker run --rm --platform "$PLATFORM" -e CLIPSHELF_DATA_DIR=/tmp/vdata "$IMAGE@$DIGEST" check
       - name: Entrypoint rejects unknown ops (no shell passthrough)
         run: |
-          if docker run --rm -e CLIPSHELF_DATA_DIR=/tmp/vdata -e CLIPSHELF_DEBUG=1 clipshelf:verify definitely-not-an-op; then
+          if docker run --rm --platform "$PLATFORM" -e CLIPSHELF_DATA_DIR=/tmp/vdata -e CLIPSHELF_DEBUG=1 "$IMAGE@$DIGEST" definitely-not-an-op; then
             echo "::error::entrypoint accepted an unknown operation"; exit 1
           fi
           echo "ok: unknown op rejected"
@@ -84,22 +167,25 @@ jobs:
         # ok+database proves startup migrations applied (get_settings needs the
         # migrated schema). The probe is deploy/healthcheck.py, the same script
         # compose.yaml wires as the container healthcheck. Teardown is a normal
-        # graceful `docker stop` (SIGTERM) of the throwaway container.
+        # graceful `docker stop` (SIGTERM) of the throwaway container. Under
+        # QEMU the arm64 leg polls longer, but the loop stays bounded.
         run: |
-          docker run -d --rm --name clipshelf-verify-serve \
-            -e CLIPSHELF_DATA_DIR=/tmp/vdata clipshelf:verify
+          docker run -d --rm --name clipshelf-verify-serve --platform "$PLATFORM" \
+            -e CLIPSHELF_DATA_DIR=/tmp/vdata "$IMAGE@$DIGEST"
           trap 'docker stop clipshelf-verify-serve' EXIT
           healthy=""
-          for _ in $(seq 1 30); do
+          n=0
+          while [ "$n" -lt "$SERVE_POLLS" ]; do
             if docker exec clipshelf-verify-serve python deploy/healthcheck.py; then
               healthy=1
               break
             fi
+            n=$((n + 1))
             sleep 2
           done
           if [ -z "$healthy" ]; then
             docker logs clipshelf-verify-serve
-            echo "::error::default serve never answered /healthz (bounded 60s poll)"
+            echo "::error::default serve never answered /healthz (bounded poll loop)"
             exit 1
           fi
           echo "ok: /healthz ok+database on a fresh data dir (startup migrations applied)"
@@ -108,7 +194,7 @@ jobs:
           echo "ok: default serve bound 0.0.0.0:8000 and healthy"
 
   publish:
-    needs: [verify, wait-ci]
+    needs: [build, verify]
     # Same human gate as signed-apk: with required reviewers on `release`
     # (docs/install.md), an image publish waits for an owner approval, so a
     # dispatch right or a pushed v* tag alone cannot push a version tag.
@@ -120,8 +206,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -131,39 +220,56 @@ jobs:
       - name: Resolve versioned tags
         id: ver
         env:
-          VERSION_INPUT: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
         run: |
-          v="${VERSION_INPUT:-${GITHUB_REF_NAME#v}}"
-          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::invalid version '$v' (need exactly three numeric components like 1.0.0)"; exit 1
-          fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          image="$(printf '%s' 'ghcr.io/${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
           # Same tag set as Ottr/Velvarr (docker/metadata-action flavor
           # latest=auto): a v* tag push gets exactly latest, vX.Y.Z and X.Y.Z;
           # a workflow_dispatch gets only vX.Y.Z and X.Y.Z, so an older manual
           # version never moves latest. The gate is the event, not
           # GITHUB_REF_TYPE: a dispatch started from a tag ref also has
-          # GITHUB_REF_TYPE=tag. Every tag derives from the validated $v,
-          # never GITHUB_REF_NAME: on workflow_dispatch that is the starting
-          # branch, not the version.
+          # GITHUB_REF_TYPE=tag. Every tag derives from the version the build
+          # job validated, never GITHUB_REF_NAME: on workflow_dispatch that is
+          # the starting branch, not the version.
           {
             echo "tags<<TAGS"
-            if [[ "${GITHUB_EVENT_NAME:-workflow_dispatch}" == "push" ]]; then
-              echo "${image}:latest"
+            if [[ "$EVENT" == "push" ]]; then
+              echo "$IMAGE:latest"
             fi
-            echo "${image}:v${v}"
-            echo "${image}:${v}"
+            echo "$IMAGE:v$VERSION"
+            echo "$IMAGE:$VERSION"
             echo "TAGS"
           } >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.ver.outputs.tags }}
-          build-args: |
-            IMAGE_VERSION=${{ steps.ver.outputs.version }}
-            IMAGE_REVISION=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Attach the release tags to the verified digest
+        env:
+          TAGS: ${{ steps.ver.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+      - name: Prove the release tags serve the verified platform images
+        run: |
+          # imagetools create re-serializes the index, so the new list digest
+          # can differ from the verified one; the platform manifests it points
+          # at cannot. Compare the children to prove the release tags serve
+          # exactly the images the verify matrix checked.
+          verified=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" | jq -r '.manifests[]?.digest' | sort)
+          published=$(docker buildx imagetools inspect --raw "$IMAGE:v$VERSION" | jq -r '.manifests[]?.digest' | sort)
+          if [ -z "$verified" ] || [ "$verified" != "$published" ]; then
+            echo "::error::published tag does not reference the verified platform images"
+            exit 1
+          fi
+          published_digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:v$VERSION" | sha256sum | cut -d' ' -f1)"
+          echo "published_digest=$published_digest" >> "$GITHUB_ENV"
+          echo "ok: v$VERSION ($published_digest) references exactly the verified platform manifests"
+      - name: Record the digests in the job summary
+        if: always()
+        run: |
+          {
+            echo "## docker-publish ${VERSION}"
+            echo
+            echo "- verified digest: \`${IMAGE}@${DIGEST}\` (linux/amd64 native, linux/arm64 under QEMU)"
+            echo "- published digest: \`${PUBLISHED_DIGEST:-unset — tag step failed}\`"
+            echo "- published tags: latest (v* tag push only), \`v${VERSION}\`, \`${VERSION}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
