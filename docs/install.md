@@ -53,3 +53,31 @@ WAL/synchronous settings. The
 image runs as an unprivileged UID/GID you choose, mounts one local dataset, and
 publishes the web port on the LAN — reaching it remotely is your tailnet's job,
 not the app's.
+
+## Release authorization
+
+A release starts in one of two ways: Ottr pushes a `v*` tag, or an account
+runs `android-release` or `docker-publish` from the Actions tab. By GitHub's
+default, every account with write access to the repository can do both. The
+shared `wait-ci` gate then holds the run until `ci.yml` is green on the same
+commit on `main`. The `signed-apk` job in android-release and the `publish`
+job in docker-publish use the `release` environment. An approval there gates
+the signing key and the image push.
+
+Apply the release policy once, as the repository owner:
+
+1. Add required reviewers to the `release` environment: Settings →
+   Environments → release. Each signed APK build and each image publish then
+   waits for an approval before it starts. Until this step, the two release
+   jobs run as before, with no approval wait.
+2. Restrict who can start a release: Settings → Actions → Policies. An actor
+   allowlist for the two release workflows separates who writes code from
+   who releases. Limiting repository write access works too.
+3. Restrict who can create release tags: Settings → Rules → Rulesets. Add a
+   tag ruleset for `v*` that allows creation to trusted roles only.
+4. Restrict write access to the GHCR image: open the image page → Package
+   settings. GHCR has no immutable-tag option. A version tag such as `1.0.0`
+   stays overwritable, so package write restriction is the available control.
+
+Approve a waiting release promptly. `attach-apk` waits 40 minutes for the
+release object, and Ottr creates that object only after the image publishes.

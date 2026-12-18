@@ -28,6 +28,12 @@ jobs:
     # Same gate as attach-apk: never build with the production key on a tag
     # whose ci.yml run failed or is still running.
     needs: [wait-ci]
+    # Human gate on the signing key: with required reviewers on `release`
+    # (docs/install.md), a signed build waits for an owner approval even when
+    # the actor may dispatch the workflow or push a v* tag. wait-ci below
+    # stays the required CI gate. No protection configured on `release` yet:
+    # the owner steps in docs/install.md are still open.
+    environment: release
     runs-on: ubuntu-latest
     env:
       CLIPSHELF_RELEASE_KEYSTORE_BASE64: ${{ secrets.CLIPSHELF_RELEASE_KEYSTORE_BASE64 }}

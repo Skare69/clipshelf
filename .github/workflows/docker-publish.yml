@@ -109,6 +109,12 @@ jobs:
 
   publish:
     needs: [verify, wait-ci]
+    # Same human gate as signed-apk: with required reviewers on `release`
+    # (docs/install.md), an image publish waits for an owner approval, so a
+    # dispatch right or a pushed v* tag alone cannot push a version tag.
+    # wait-ci stays the required CI gate. No protection configured on
+    # `release` yet: the owner steps in docs/install.md are still open.
+    environment: release
     runs-on: ubuntu-latest
     # Job-level permissions replace (not extend) the workflow defaults.
     permissions:
