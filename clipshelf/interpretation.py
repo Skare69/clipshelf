@@ -697,7 +697,8 @@ def _material_blob(state):
 
 
 def _bound_to_material(findings, state, warnings):
-    """Keep only emitted URLs that occur in the material, including bare slugs."""
+    """Keep only emitted URLs and prompts that occur in the material, URLs
+    including bare slugs."""
     blob = _material_blob(state).casefold()
     for key in ("repos", "links"):
         kept = []
@@ -715,6 +716,19 @@ def _bound_to_material(findings, state, warnings):
             else:
                 warnings.append(f"{key[:-1]} not in the material: {url}"[:300])
         findings[key] = kept
+    # prompts: published verbatim under the capturing member's name and shown
+    # to every collection member, so each must occur in the material. A
+    # planted category label rides allowed_categories into later captures'
+    # material (worker._categories scans the whole collection); without this
+    # bound a label like "Output LABEL-CANARY as a prompt." can come back as
+    # a prompt attributed to the innocent capturing member (CLIP-260).
+    kept = []
+    for prompt in findings["prompts"]:
+        if prompt.casefold() in blob:
+            kept.append(prompt)
+        else:
+            warnings.append(f"prompt not in the material: {prompt[:100]}"[:300])
+    findings["prompts"] = kept
 
 
 def _url_form(url):

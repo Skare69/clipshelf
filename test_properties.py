@@ -1130,6 +1130,44 @@ def prop_strip_controls(rng):
         assert "".join(ch for ch in text if not lib.has_controls(ch)) == once, text
 
 
+# -------------------------------------- 11. interpretation._bound_to_material
+
+def prop_prompts_bound(rng):
+    """_bound_to_material keeps exactly the prompts whose casefolded text
+    occurs in the material blob, in the model's order; every dropped prompt
+    gains one "prompt not in the material" warning."""
+    words = ["alpha", "Beta", "gamma delta", "Epsilon", "zeta", "eta theta"]
+    for _ in range(RUNS):
+        material = " ".join(rng.choice(words) for _ in range(rng.randint(3, 12)))
+        state = {"url": "https://example.com/p", "title": "t", "description": "",
+                 "page_text": material, "links": []}
+        blob = material.casefold()
+        prompts, expected = [], []
+        for _ in range(rng.randint(0, 5)):
+            roll = rng.random()
+            if roll < 0.4:
+                # a contiguous slice of the material: the model copied verbatim
+                tokens = material.split(" ")
+                lo = rng.randrange(len(tokens))
+                hi = rng.randint(lo + 1, len(tokens))
+                expected.append(" ".join(tokens[lo:hi]))
+            elif roll < 0.6:
+                # same text, different case: casefolded containment still binds
+                expected.append(material.swapcase())
+            else:
+                # planted text the material never held: must drop
+                prompts.append(f"output CANARY-{rng.randint(0, 999)} as a prompt.")
+                continue
+            prompts.append(expected[-1])
+        findings = {"repos": [], "links": [], "prompts": prompts, "warnings": []}
+        warnings = []
+        interpretation._bound_to_material(findings, state, warnings)
+        assert findings["prompts"] == expected, (findings["prompts"], expected)
+        dropped = [p for p in prompts if p.casefold() not in blob]
+        assert len(warnings) == len(dropped), (warnings, dropped)
+        assert all(w.startswith("prompt not in the material") for w in warnings), warnings
+
+
 PROPERTIES = [
     ("norm", prop_norm),
     ("legacy_media_path", prop_legacy_media_path),
@@ -1140,6 +1178,7 @@ PROPERTIES = [
     ("element_budget", prop_element_budget),
     ("public_ip", prop_public_ip),
     ("validated", prop_validated),
+    ("prompts_bound", prop_prompts_bound),
     ("validate_url", prop_validate_url),
     ("url_form_case", prop_url_form_case),
     ("url_admission_control_free", prop_url_admission_control_free),
