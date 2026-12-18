@@ -268,11 +268,14 @@ for (const b of document.querySelectorAll("dialog [data-close]")) {
 const rail = $(".rail");
 
 /* ---------- auth loss: drop private state, let the server route to login ---------- */
+function dropPrivateState() {
+  clearInterval(S.capTimer); clearTimeout(bannerTimer);
+  S.me = null; S.entries = []; S.captures = []; S.capCount = null; catsFresh();
+}
 function onAuthLoss() {
   if (redirecting) return;
   redirecting = true;
-  clearInterval(S.capTimer); clearTimeout(bannerTimer);
-  S.me = null; S.entries = []; S.captures = []; S.capCount = null; catsFresh();
+  dropPrivateState();
   location.assign("/accounts/login/?next=/");
 }
 
@@ -305,6 +308,25 @@ async function refreshMe() {
   S.me = await api("/api/me");
   $(".rail .adm").hidden = !S.me.user.is_app_admin;
 }
+
+/* A tab outlives a sign-in made in another tab of the same browser profile:
+   its DOM and S state still show the prior account while the session cookie
+   already belongs to the new one. When the tab regains focus or visibility,
+   re-read the account; on a changed id drop the stale private state and
+   reload, so the shell boots as the account the session really holds. A
+   failed check keeps the state: an unreachable server must not decide what
+   is stale; the next focus re-checks. */
+let meCheck = false;
+async function checkIdentity() {
+  if (meCheck || redirecting || !S.me || document.visibilityState !== "visible") return;
+  meCheck = true;
+  try {
+    const me = await api("/api/me");
+    if (S.me && me.user.id !== S.me.user.id) { dropPrivateState(); location.reload(); }
+  } catch {} finally { meCheck = false; }
+}
+addEventListener("focus", checkIdentity);
+addEventListener("visibilitychange", checkIdentity);
 
 
 export {

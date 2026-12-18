@@ -182,3 +182,50 @@ for (const [vt, titleCls, linkCls] of [["list", "rt", "from"], ["grid", "lt", "s
   detailDlg.close();
 }
 console.log("ok: library titles open details in both layouts; the source link stays a separate control");
+
+/* ---------- stale tab: a sign-in in another tab of the same browser must not
+   leave the prior account's library in this tab's DOM and memory. Returning
+   to the tab fires window focus/visibilitychange; checkIdentity re-reads
+   /api/me and, on a changed user id, drops the private state and reloads. ---------- */
+globalThis.document.visibilityState = "visible";
+let reloads = 0;
+globalThis.location = { assign() {}, reload: () => { reloads++; } };
+const meOf = (id, email) => ({ user: { id, email, is_app_admin: false },
+  default_collection_id: "c1", collections: [{ id: "c1", name: "Personal", kind: "personal" }] });
+const meBob = () => ({ ok: true, status: 200, text: async () =>
+  JSON.stringify(meOf("u-bob", "bob@library.test")) });
+const fireFocus = async () => { for (const fn of winHandlers.focus) fn(); await settle(); };
+
+S.me = meOf("u-alice", "alice@library.test");
+S.entries = [{ id: "e1" }, { id: "e2" }];
+S.captures = [{ id: "cap1" }];
+globalThis.fetch = meBob;
+await fireFocus();
+assert.equal(S.me, null, "a changed account clears the identity");
+assert.deepEqual(S.entries, [], "a changed account clears the entries");
+assert.deepEqual(S.captures, [], "a changed account clears the captures");
+assert.equal(reloads, 1, "the stale tab reloads so the shell boots as the new account");
+
+// The same account again: the check must keep the state and not reload.
+S.me = meOf("u-bob", "bob@library.test");
+S.entries = [{ id: "e3" }];
+globalThis.fetch = meBob;
+await fireFocus();
+assert.equal(S.me.user.id, "u-bob", "the same account keeps the session");
+assert.deepEqual(S.entries, [{ id: "e3" }], "the same account keeps the entries");
+assert.equal(reloads, 1, "the same account does not reload");
+
+// A hidden tab checks nothing, and a failed check must not clear anything.
+globalThis.document.visibilityState = "hidden";
+S.me = meOf("u-alice", "alice@library.test");
+let fetches = 0;
+globalThis.fetch = async () => { fetches++; return meBob(); };
+await fireFocus();
+assert.equal(fetches, 0, "a hidden tab does not re-check the account");
+assert.notEqual(S.me, null, "a hidden tab keeps the state");
+globalThis.document.visibilityState = "visible";
+globalThis.fetch = async () => { throw new TypeError("network down"); };
+await fireFocus();
+assert.notEqual(S.me, null, "a failed check keeps the state");
+assert.equal(reloads, 1, "a failed check does not reload");
+console.log("ok: stale tab drops the prior account on focus when /api/me changes identity");
