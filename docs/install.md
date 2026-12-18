@@ -19,11 +19,16 @@ message with `python clipshelf.py sendtestemail you@example.com`.
 
 ## Deploy on the NAS
 
-Published image (linux/amd64 + linux/arm64), built and verified by CI. Each
-release tags one image three ways: `latest`, the version `X.Y.Z` and the raw
-release tag `vX.Y.Z`, for example `ghcr.io/skare69/clipshelf:latest`. A manual
-workflow_dispatch run publishes only `X.Y.Z` and `vX.Y.Z`, so it never moves
-`latest`. The signed Android APK is attached to each
+Each release builds the image once for linux/amd64 and linux/arm64, pushes it
+to GHCR without tags, and runs the release checks against that exact digest —
+linux/amd64 natively, linux/arm64 under QEMU emulation. Only when both
+platforms pass does CI tag the verified digest three ways: `latest`, the
+version `X.Y.Z` and the raw release tag `vX.Y.Z`, for example
+`ghcr.io/skare69/clipshelf:latest`. A failed check leaves the image untagged,
+so a release tag never serves bytes the checks did not exercise. The run
+summary in the Actions tab records the verified digest next to the published
+one. A manual workflow_dispatch run publishes only `X.Y.Z` and `vX.Y.Z`, so it
+never moves `latest`. The signed Android APK is attached to each
 [release](https://github.com/Skare69/clipshelf/releases) — there is no app
 store, you sideload it. The API can change between releases: since v0.11.0,
 `/api/entries` returns the stored description as `desc` and the

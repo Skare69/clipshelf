@@ -85,8 +85,13 @@ PY
 FROM python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 ARG SQLITE_VERSION
 
-# ffmpeg is the only OS package the worker needs (fixed version within the Debian
-# release; invocations stay fixed-arg in clipshelf.sources).
+# ffmpeg is the only OS package the worker needs (invocations stay fixed-arg
+# in clipshelf.sources). Installed unversioned on purpose: Debian security
+# updates move the package bytes, and a hard pin would break release builds
+# once the feed drops the superseded version. The released artifact is pinned
+# by digest instead: the docker-publish workflow verifies the pushed digest on
+# both platforms before it tags the release, so the tags serve exactly the
+# bytes the checks exercised.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
