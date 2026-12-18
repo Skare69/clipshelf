@@ -276,6 +276,15 @@ directory and on existing backups once.
 already holds a database. Both take the exclusive data lock: stop web and
 worker first.
 
+Restore publishes the snapshot's access state as it was: a membership removed
+or an account disabled after the backup comes back when you serve the
+restored data. Restore itself expires every snapshot session and bumps every
+account's `session_version`, so cookies and API session tokens from before
+the restore never validate and every user must log in again. Check the
+snapshot's memberships and account states against your revocation records
+and re-apply what happened after the backup (remove members, disable
+accounts) before you serve the restored data.
+
 ```
 CLIPSHELF_DATA_DIR=./data .venv/bin/python clipshelf.py backup --output /backups/clipshelf-2026-10-06
 CLIPSHELF_DATA_DIR=./restored .venv/bin/python clipshelf.py restore --input /backups/clipshelf-2026-10-06

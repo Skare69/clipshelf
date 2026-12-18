@@ -9,6 +9,15 @@ swapped in last with one atomic rename. The database is the commit point: a
 crash before it leaves no database behind, so rerunning restore always
 retries safely. Failed or crashed attempts leave their staged files and
 assets.gen-* directories on disk; cleanup is a manual operator decision.
+
+Revocation reconciliation: a snapshot predates every post-backup account
+disable and password change, and its django_session rows would revive
+pre-revocation browser cookies and X-Session-Token values. Restore bumps
+every session_version and drops every session row in the staged copy before
+publication, so restored credentials cannot validate. It cannot undo the
+snapshot's access state itself: removed memberships and disabled accounts
+come back as they were at backup time; re-apply those before serving
+(docs/operations.md).
 """
 import json
 import os
@@ -33,7 +42,8 @@ REQUIRED_SOURCE_TABLES = frozenset(
 class Command(BaseCommand):
     help = ("Restore a clipshelf backup into the current (empty) data directory. "
             "Refuses to touch a live instance. Run only on an isolated instance "
-            "with web/worker stopped.")
+            "with web/worker stopped. Expires every snapshot session and bumps "
+            "every session_version; re-apply post-backup revocations before serving.")
     owns_data_lock = True
 
     def add_arguments(self, parser):
@@ -110,6 +120,22 @@ class Command(BaseCommand):
                     raise CommandError(
                         "not a clipshelf backup: db.sqlite3 is missing required "
                         f"table(s): {', '.join(sorted(missing))}")
+                # Reconcile revocations on the staged copy, before publication:
+                # the snapshot still holds the django_session rows that would
+                # revive pre-revocation browser cookies and X-Session-Token
+                # values, and its session_version values predate every
+                # post-backup disable or password change. Bump every
+                # session_version (both auth hashes fold it in) and drop every
+                # session row so restored credentials cannot validate. The
+                # snapshot's access state itself — memberships, disabled
+                # flags — is published unchanged; docs/operations.md tells the
+                # operator to re-apply it.
+                con.execute(
+                    "UPDATE clipshelf_user SET session_version = "
+                    "session_version + 1")
+                if "django_session" in tables:
+                    con.execute("DELETE FROM django_session")
+                con.commit()
             finally:
                 con.close()
             if has_assets:
@@ -158,6 +184,11 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             f"restored backup from {manifest.get('created_at', '?')} "
             f"(instance_id={instance_id}, counts={manifest.get('counts', {})})"))
+        self.stdout.write(self.style.WARNING(
+            "snapshot sessions were expired and every session_version was "
+            "bumped; the snapshot's memberships and account states came back "
+            "as they were — re-apply revocations made after the backup "
+            "(removed members, disabled accounts) before serving"))
         self.stdout.write(
             "set these environment/config values before serving if not already: "
             + (", ".join(secrets_needed) if secrets_needed else "(none recorded)"))

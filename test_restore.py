@@ -29,9 +29,28 @@ class RestoreMixin:
         (self.backup / "assets" / "xyz.bin").write_text("blob", encoding="utf-8")
         con = sqlite3.connect(str(self.backup / "db.sqlite3"))
         try:
-            for table in ("django_migrations", "clipshelf_user", "clipshelf_serversettings"):
-                con.execute(f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY)')
+            con.execute(
+                'CREATE TABLE "django_migrations" (id TEXT PRIMARY KEY)')
+            con.execute(
+                'CREATE TABLE "clipshelf_user" (id TEXT PRIMARY KEY, '
+                "username TEXT, password TEXT, session_version INTEGER)")
+            con.execute(
+                'CREATE TABLE "clipshelf_serversettings" (id TEXT PRIMARY KEY)')
+            con.execute(
+                "CREATE TABLE django_session (session_key TEXT PRIMARY KEY, "
+                "session_data TEXT, expire_date TEXT)")
             con.execute("INSERT INTO clipshelf_serversettings (id) VALUES ('test-instance')")
+            # A removed member and a live admin, both with sessions the
+            # snapshot would otherwise revive after a post-backup revocation.
+            con.execute(
+                "INSERT INTO clipshelf_user (id, username, password, session_version) "
+                "VALUES ('u-member', 'member', 'argon2$old', 3)")
+            con.execute(
+                "INSERT INTO clipshelf_user (id, username, password, session_version) "
+                "VALUES ('u-admin', 'admin', 'argon2$admin', 1)")
+            con.execute(
+                "INSERT INTO django_session (session_key, session_data, expire_date) "
+                "VALUES ('stale-cookie-key', 'e30=', '2027-01-01T00:00:00Z')")
             con.commit()
         finally:
             con.close()
@@ -62,6 +81,22 @@ class RestoreMixin:
 
     def page(self, root="assets"):
         return (self.fresh / root / "abc" / "0-page.html").read_text(encoding="utf-8")
+
+
+    def restored_users(self):
+        con = sqlite3.connect(str(self.fresh_db))
+        try:
+            return dict(con.execute(
+                "SELECT username, session_version FROM clipshelf_user").fetchall())
+        finally:
+            con.close()
+
+    def restored_sessions(self):
+        con = sqlite3.connect(str(self.fresh_db))
+        try:
+            return con.execute("SELECT count(*) FROM django_session").fetchone()[0]
+        finally:
+            con.close()
 
 
 class RestorePublicationTests(RestoreMixin, SimpleTestCase):
@@ -249,6 +284,47 @@ class RestorePublicationTests(RestoreMixin, SimpleTestCase):
                 self.assertNotIn(sensitive_value, output.getvalue())
                 self.assertFalse(self.fresh_db.exists())
                 self.assertFalse((self.fresh / "assets").exists())
+
+
+class RestoreRevocationTests(RestoreMixin, SimpleTestCase):
+    """Restore must not revive pre-revocation sessions (CLIP-259): a snapshot
+    taken before a member removal or account disable still holds the session
+    rows and session_version values those revocations invalidated."""
+
+    def test_restore_bumps_every_session_version_and_expires_all_sessions(self):
+        self.restore()
+        self.assertEqual(
+            self.restored_users(),
+            {"member": 4, "admin": 2},
+            "every restored account gets session_version + 1, so no "
+            "pre-restore cookie or X-Session-Token hash can validate")
+        self.assertEqual(
+            self.restored_sessions(), 0,
+            "restored django_session rows would revive held session tokens")
+
+    def test_snapshot_access_state_is_published_unchanged(self):
+        self.restore()
+        con = sqlite3.connect(str(self.fresh_db))
+        try:
+            passwords = dict(con.execute(
+                "SELECT username, password FROM clipshelf_user").fetchall())
+        finally:
+            con.close()
+        self.assertEqual(
+            passwords, {"member": "argon2$old", "admin": "argon2$admin"},
+            "restore is a snapshot publish, not a rewrite of account state")
+
+    def test_backup_without_session_table_still_restores(self):
+        con = sqlite3.connect(str(self.backup / "db.sqlite3"))
+        try:
+            con.execute("DROP TABLE django_session")
+            con.commit()
+        finally:
+            con.close()
+        self.restore()
+        self.assertEqual(
+            self.restored_users(), {"member": 4, "admin": 2},
+            "no session rows to expire, but the version bump still applies")
 
 
 class CleanExecuteCountTests(SimpleTestCase):
