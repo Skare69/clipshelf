@@ -98,8 +98,13 @@ suite still passes is a survived mutant — a behavior no test guards.
   touched, gate scripts included.
 - Delta-scope record, release review of v0.13.1: `python mutate.py --diff
   v0.13.1 --max-mutants 116` at a6875e08 (2026-12-17) killed 78 of 116
-  (67.2%), 0 timeouts, wall 2653.7s. The delta sample draws from every
-  in-scope module that the release touched, so this score is not
+  (67.2%): 33 survived, 5 NO_COVERAGE, 0 timeouts, wall 2653.7s.
+  a6875e08 is an unreachable review side branch. The same change is
+  aee98a4 on main, and no in-scope module differs between the two trees,
+  so both trees draw the same 116-site sample. A repeat at aee98a4 can
+  differ by the CLIP-240 `test_properties.py` delta between the two
+  suites. The delta sample draws from every in-scope module that the
+  release touched, so this score is not
   comparable with the 95.7% default-scope ratchet. The changed lines hold
   two sites that the new
   `TranscribeTests.test_child_main_reads_sys_argv_and_writes_one_json_line`
@@ -107,7 +112,7 @@ suite still passes is a survived mutant — a behavior no test guards.
   transcription.py:117 (the stdout JSON line). The changed lines also hold
   the three `seed_demo.py` survivors (lines 44, 51, 163): the command is
   dev-only, refuses without `settings.DEBUG` and on a data directory that
-  has users. The mutants there change only demo copy. The other 35
+  has users. The mutants there change only demo copy. The other 30
   survivors and the 5 NO_COVERAGE sites sit on lines that the release did
   not change, and the standing scope owns them.
 - Gate: use the project Python 3.13 virtual environment and run
