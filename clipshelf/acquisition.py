@@ -22,7 +22,7 @@ import urllib.parse
 from PIL import Image
 
 from clipshelf import network
-from clipshelf.lib import MAX_URL_LENGTH, PageParser, is_short, is_tiktok, norm
+from clipshelf.lib import MAX_URL_LENGTH, PageParser, has_controls, is_short, is_tiktok, norm
 
 __all__ = ["AcquisitionError", "ListingError", "acquire", "import_export",
            "list_profile_posts", "validate_image", "validate_video_file"]
@@ -242,6 +242,11 @@ def _acquire_page(url, directory, source):
             # calendar/share/tracking hrefs run long; one of them must not
             # fail the whole capture in store_source's URL validation
             _warn(source, f"page link dropped: longer than {MAX_URL_LENGTH} characters")
+            continue
+        if absolute and has_controls(absolute):
+            # store_source refuses control bytes (ESC and BEL carry an OSC 52
+            # clipboard write); one such href must not fail the capture either
+            _warn(source, "page link dropped: contains control characters")
             continue
         if absolute and absolute not in seen:
             seen.add(absolute)

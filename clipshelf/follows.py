@@ -198,6 +198,11 @@ def _check_source(source, say):
                         continue  # malformed entry: seen, never queued
                     try:
                         services._require_url(normalized)
+                        # accept_capture re-admits the raw text, and norm
+                        # drops the fragment and tracking params: control
+                        # bytes there pass the check above, then fail the
+                        # whole cycle in accept_capture. Skip such a post.
+                        services._extract_urls(post_url)
                     except ValidationError:
                         continue
                     crid = uuid.uuid5(uuid.NAMESPACE_URL,

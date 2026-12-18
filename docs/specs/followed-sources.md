@@ -103,7 +103,9 @@ to 409).
    The capture lands in the user's default destination (existing
    `destination_for` fallback). `crid = uuid5(NAMESPACE_URL, f"{source.id}:{post_id}")`,
    so a replay never duplicates a capture. A post whose URL fails
-   `lib.norm`/`_require_url` is marked seen and skipped, never queued. An
+   `lib.norm`/`_require_url`, or whose raw URL text fails
+   `services._extract_urls` (control bytes in a fragment that `lib.norm`
+   drops), is marked seen and skipped, never queued. An
    `accept_capture` failure rolls the post's marker and capture back and
    takes the same failure path as a listing failure (see Error cases): the
    check never raises for it, so the coordinator's schedule decides the

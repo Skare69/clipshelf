@@ -171,6 +171,25 @@ class QueueBoundsTests(FollowMixin, TestCase):
         self.assertFalse(source.last_error)
         self.assertIsNotNone(source.next_check)
 
+    def test_control_byte_in_normalized_away_part_is_skipped_not_failed(self):
+        # lib.norm drops the fragment and tracking params, so the normalized
+        # URL passes admission while the raw text accept_capture re-validates
+        # still carries the terminal control bytes. Such a post is seen and
+        # skipped like any malformed entry: failing the cycle would roll the
+        # marker back and retry it, and every older post behind it, forever.
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        in_fragment = ("https://www.tiktok.com/@creator/video/105"
+                       "#\x1b]52;c;SGVsbG8=\x07")
+        in_tracking = ("https://www.tiktok.com/@creator/video/104"
+                       "?utm_source=\x1b]52;c;SGVsbG8=\x07")
+        listing = [{"id": "105", "url": in_fragment},
+                   {"id": "104", "url": in_tracking}, *posts("103")]
+        self.assertEqual(self._check(source, listing), "ok")
+        source.refresh_from_db()
+        self.assertFalse(source.last_error)
+        self.assertEqual(self._queued_ids(source, "103", "104", "105"), {"103"})
+        self.assertEqual(source.seen_posts.count(), 3)
+
     def _saturate(self, user, collection, pending):
         capture = Capture.objects.create(
             user=user, client_request_id=uuid.uuid4(), raw_text="",

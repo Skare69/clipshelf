@@ -505,10 +505,12 @@ def prop_public_ip(rng):
 # ----------------------------------------------------- 6. interpretation._validated
 
 def prop_validated(rng):
-    """_validated raises only ValueError, and every kept category label is
-    short and visible (no combining-only strings, no blank letters)."""
-    def shape(categories, repos=()):
-        return {"summary": "s", "repos": list(repos), "links": [],
+    """_validated raises only ValueError, every kept category label is short
+    and visible (no combining-only strings, no blank letters), and no kept
+    repo or link carries a control byte: store_findings refuses those, so
+    the validator drops them with a warning instead of failing the job."""
+    def shape(categories, repos=(), links=()):
+        return {"summary": "s", "repos": list(repos), "links": list(links),
                 "categories": categories, "prompts": [], "installs": [],
                 "warnings": []}
 
@@ -526,6 +528,16 @@ def prop_validated(rng):
         shape(["ok"], ["https://github.com:99999/o/r"]),
         shape(["ok"], [5, None, ""]),
     ]
+    hostile = "https://x.test/a\x1b]52;c;SGVsbG8=\x07"
+    dropped = []
+    out = interpretation._validated(
+        shape(["ok"], ["https://github.com/o/r\x1b]52;c;SGVsbG8=\x07"],
+              [hostile, "https://x.test/ok"]),
+        "https://example.com/s", [], dropped)
+    assert out["repos"] == [], out["repos"]
+    assert out["links"] == ["https://x.test/ok"], out["links"]
+    assert sum("control characters" in w for w in dropped) == 2, dropped
+    controls = ["\x1b", "\x07", "\x00", "\x7f", "\x9b", "\x9d"]
     for _ in range(RUNS):
         raw = shape(rand_json(rng, 1))
         if not isinstance(raw["categories"], list):
@@ -542,6 +554,8 @@ def prop_validated(rng):
                 entries.append("".join(rng.choice(":/@.%[]azAZ09-")
                                        for _ in range(rng.randint(0, 24))))
         corpus.append(shape(["ok"], entries))
+        mixed = "https://x.test/" + rng.choice(controls) + "p" + rng.choice(controls)
+        corpus.append(shape(["ok"], [mixed], [mixed, "https://x.test/ok"]))
     bad = []
     for raw in corpus:
         try:
@@ -555,6 +569,9 @@ def prop_validated(rng):
         for label in out["categories"]:
             if not visible_label(label):
                 bad.append(("invisible label kept", repr(label)[:60]))
+        for url in out["repos"] + out["links"]:
+            if lib.has_controls(url):
+                bad.append(("control bytes kept", repr(url)[:60]))
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
 

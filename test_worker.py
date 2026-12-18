@@ -141,6 +141,43 @@ class HarvestedLinkLengthTests(WorkerMixin, TransactionTestCase):
         self.assertEqual(models.Asset.objects.count(), 1)
 
 
+class HarvestedLinkControlByteTests(WorkerMixin, TransactionTestCase):
+    """One href with a terminal control byte must not fail the whole capture.
+    store_source refuses such a URL (ESC and BEL carry an OSC 52 clipboard
+    write), so harvest drops the link, as it drops an over-long one, instead
+    of raising and burning every retry."""
+
+    def test_control_byte_href_is_dropped_capture_completes(self):
+        page_url = "https://example.com/page"
+        kept = "https://example.com/kept"
+        hostile = "https://example.com/x\x1b]52;c;SGVsbG8=\x07"
+        html = (f'<html><head><title>t</title></head><body>'
+                f'<a href="{kept}">kept</a>'
+                f'<a href="{hostile}">hostile</a></body></html>').encode()
+
+        def fake_fetch(url, max_bytes=None, timeout=None, user_agent=None):
+            return {"url": url, "body": html, "content_type": "text/html"}
+
+        job = self.make_job(url=page_url)
+        with override_settings(DATA_DIR=str(self.tmp)), \
+                mock.patch("clipshelf.network.fetch_public", side_effect=fake_fetch), \
+                mock.patch("clipshelf.interpretation.interpret",
+                           side_effect=lambda source, config, cats, **kw:
+                               {**FINDINGS, "source": source.get("url")}):
+            worker.main(once=True)
+        job = self.refresh(job)
+        self.assertEqual(job.state, "done")
+        self.assertEqual(job.acquisition, "complete")
+        self.assertEqual([link["url"] for link in job.source["links"]], [kept])
+        self.assertIn("page link dropped: contains control characters",
+                      job.source["warnings"])
+        # no orphaned asset directories: every published dir has an Asset row
+        on_disk = {p.name for p in (self.tmp / "assets").iterdir()}
+        referenced = {asset.path.split("/")[1] for asset in models.Asset.objects.all()}
+        self.assertEqual(on_disk, referenced)
+        self.assertEqual(models.Asset.objects.count(), 1)
+
+
 class MaterialUrlFetchOncePerJobTests(WorkerMixin, TransactionTestCase):
     """The material URL fetch round runs once per job: interpretation retries
     reuse the stored failure set instead of re-fetching (fetch counters are

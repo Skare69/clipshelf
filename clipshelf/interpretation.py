@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 
 from PIL import Image, ImageOps
-from clipshelf.lib import MAX_URL_LENGTH, norm, repo_url
+from clipshelf.lib import MAX_URL_LENGTH, has_controls, norm, repo_url
 from clipshelf import network
 from clipshelf import judgment
 from clipshelf.acquisition import IMAGE_AREA_MAX
@@ -619,6 +619,13 @@ def _validated(raw, source_url, categories, warnings):
         url = repo_url(text)
         if not url:
             raise ValueError(f"invalid repository entry: {text[:100]!r}")
+        # store_findings refuses control bytes (ESC and BEL carry an OSC 52
+        # clipboard write) and a retry cannot remove them from text the model
+        # only copies: drop with a warning, like an over-long link below
+        if has_controls(url):
+            warnings.append("repository entry contains control characters; "
+                            f"dropped: {text[:100]!r}"[:300])
+            continue
         repos.append(url)
 
     links = []
@@ -632,6 +639,10 @@ def _validated(raw, source_url, categories, warnings):
         url = norm(item)
         if not url:
             raise ValueError(f"invalid link: {item[:100]!r}")
+        if has_controls(url):
+            warnings.append("link contains control characters; "
+                            f"dropped: {item[:100]!r}"[:300])
+            continue
         # copied page URLs run long; one over-long entry drops with a warning
         # instead of failing the whole interpretation (a retry cannot shorten
         # a URL the model only copies)
