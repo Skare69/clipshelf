@@ -7,7 +7,7 @@ curated notes below over the preview. The corrected invitation wording
 comes from a65c4ad ("fix: narrow the invitation release notes"),
 e0510a6, and 8732c62. The extract wording comes from 7ec562d.
 
-Snapshot: origin/main at 38668796f623533e975a3baff58861f53e2a3221.
+Snapshot: origin/main at baefeca54fb5c1f4cdba37037e9977d1a6b1bf20.
 
 Do not paste these five preview bullets:
 
@@ -31,6 +31,9 @@ Copy everything below this line into the release editor.
 
 ## Bug fixes
 
+- Reserve unfinished imports in the pending-job bound
+- Bound each user's pending jobs at admission
+- Bound each user's retained import spool bytes
 - Give short tag chips a 44px wide touch hit target on mobile
 - Skip refused import urls with a manifest warning
 - Bind legacy invitations to the account that holds their address at upgrade, and expire the rest
@@ -104,6 +107,7 @@ Copy everything below this line into the release editor.
 
 ## Changes
 
+- Put the release jobs behind the release environment
 - Pin the six pre-existing mutation-survivor guards
 - Cover the whatsapp export choice in the card tests
 - Record the v0.13.1 delta mutation gate re-measurement
