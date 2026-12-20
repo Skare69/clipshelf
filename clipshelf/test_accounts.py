@@ -2051,3 +2051,20 @@ class PendingJobBoundTests(AccountTestCase):
         response = self.post_import(3000)
         self.assertEqual(response.status_code, 429)
         self.assertIn(str(services.MAX_PENDING_JOBS), response.json()["detail"])
+
+    def test_items_less_record_reserves_nothing(self):
+        """Records admitted before the reserve carried no "items" key in
+        their manifest: a pending record without it reserves 0 and holds
+        the bound only through its already-created job rows."""
+        ImportRecord.objects.create(
+            user=self.user,
+            input_digest="a" * 64,
+            manifest={"status": ImportRecord.Status.PENDING},
+        )
+        self.saturate(services.MAX_PENDING_JOBS - 1)
+        # 4999 jobs plus a 0 reserve leave room for exactly one admission.
+        services.ensure_job_budget(self.user, 1)
+        self.saturate(1)
+        with self.assertRaises(ValidationError) as raised:
+            services.ensure_job_budget(self.user, 1)
+        self.assertIn(str(services.MAX_PENDING_JOBS), str(raised.exception))
