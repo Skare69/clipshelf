@@ -57,7 +57,7 @@ are the source of record; every wheel ships its license text inside
 | waitress | 3.0.2 | ZPL-2.1 | |
 | pillow | 13.0.0 | MIT-CMU | |
 | gallery-dl | 1.32.22 | **GPL-2.0-only** | subprocess only; obligations below |
-| yt-dlp | 2026.12.06 | Unlicense | `[curl-cffi]` extra only; subprocess only |
+| yt-dlp | 2026.12.12 | Unlicense | `[curl-cffi]` extra only; subprocess only |
 | argon2-cffi | 25.1.0 | MIT | |
 | typesafe-sdk | 0.7.6 | MIT | |
 | truststore | 0.10.5 | MIT | required by httpx2 on all non-emscripten platforms |
@@ -65,10 +65,10 @@ are the source of record; every wheel ships its license text inside
 | sqlparse | 0.6.1 | BSD-3-Clause | |
 | requests | 2.34.2 | Apache-2.0 | |
 | charset-normalizer | 3.5.3 | MIT | |
-| idna | 3.21 | BSD-3-Clause | |
+| idna | 3.22 | BSD-3-Clause | |
 | urllib3 | 2.8.0 | MIT | |
 | certifi | 2026.11.20 | MPL-2.0 | |
-| curl-cffi | 0.17.0 | MIT | |
+| curl-cffi | 0.17.1 | MIT | |
 | cffi | 2.1.1 | MIT-0 | |
 | pycparser | 3.12 | BSD-3-Clause | |
 | argon2-cffi-bindings | 26.2.0 | MIT | |
@@ -87,7 +87,7 @@ are the source of record; every wheel ships its license text inside
 | pywhispercpp | 1.5.1 | MIT | local Whisper speech-to-text; bundles whisper.cpp/ggml (MIT) |
 | numpy | 2.5.5 | BSD-3-Clause | metadata `BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0`: bundled components are 0BSD/MIT/Zlib/CC0-1.0, all permissive; required by pywhispercpp |
 | tqdm | 4.70.1 | MPL-2.0 | metadata `MPL-2.0 AND MIT`; installed unmodified; required by pywhispercpp |
-| platformdirs | 4.14.9 | MIT | required by pywhispercpp |
+| platformdirs | 4.14.10 | MIT | required by pywhispercpp |
 
 Not installed on purpose: yt-dlp's `[default]` extras (mutagen — **GPL-2.0+**,
 pycryptodomex, websockets, yt-dlp-ejs, brotli). If requirements ever enable
