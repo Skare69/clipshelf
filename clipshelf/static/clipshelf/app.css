@@ -547,7 +547,13 @@ dialog .field select{width:100%}
      each way), so -11px puts the hit area 10px past the border box, 44px
      tall. The width is centered and takes max(44px, chip + 2px), so short
      chips still reach the 44px minimum. The toolbar rules cover the controls
-     that the Filters button opens on phones and that tablets show directly. */
+     that the Filters button opens on phones and that tablets show directly.
+     Wrapped rows keep the hit areas off their neighbours: a hit area reaches
+     10px past its chip, so the 20px row-gap stops it 10px short of the chip
+     above; min-width 38px with the 10px column-gap keeps two 44px areas 4px
+     apart (a 38px chip overhangs 3px per side, 6px total). test_web_assets.mjs
+     section 7 parses these bounds. */
+  .tags{row-gap:20px;column-gap:10px}
   .colsel{height:44px}
   .btn.small.filters{min-height:44px}
   .acts .btn{min-height:44px}
@@ -555,7 +561,7 @@ dialog .field select{width:100%}
   .seg button{min-height:44px}
   .seg button.ico{min-width:44px}
   .toolbar select{height:44px}
-  button.tag{position:relative}
+  button.tag{position:relative;min-width:38px}
   button.tag::before{content:"";position:absolute;top:-11px;bottom:-11px;
     left:50%;width:max(44px,calc(100% + 4px));transform:translateX(-50%)}
 }

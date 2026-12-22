@@ -12,6 +12,7 @@
         text (the stub stringifies non-node children like the real DOM).
    Uses node: builtins only; never talks to the network. */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 const ORIGIN = "https://library.test";
 const ABS = (u) => ORIGIN + u;
@@ -389,3 +390,64 @@ assert.equal(inputNumber({ valueAsNumber: NaN }, 4000), 4000,
 assert.equal(inputNumber({ valueAsNumber: 5500 }, 4000), 5500,
   "a plain typed number keeps its value");
 console.log("ok: admin number inputs read 6e3 as 6000 via valueAsNumber");
+
+/* ---------- 7. wrapped tag chips' 44px hit areas stay clear of their neighbours ---------- */
+/* ui-ux-check 13 follow-up: on touch layouts every button.tag takes a ::before
+   hit area that reaches 10px past the chip's border box on each side (the
+   -11px insets sit on the padding box; the 1px border eats 1px). When chips
+   wrap, that overhang must not cross into the visible chip above (row-gap
+   >= 2x the overhang) or into the neighbour chip left and right (column-gap
+   >= the 44px area minus the chip min-width). Parses app.css, so a regression
+   to the 6px gaps fails here instead of on a phone, where a tap near a chip's
+   lower edge filters a different tag and closes the details sheet. */
+const css = readFileSync(new URL("./clipshelf/static/clipshelf/app.css", import.meta.url), "utf8");
+function ruleBlock(scope, selector) {
+  const at = scope.indexOf(selector + "{");
+  if (at < 0) return null;
+  let depth = 1, i = at + selector.length + 1;
+  for (; i < scope.length && depth; i++) {
+    if (scope[i] === "{") depth++;
+    else if (scope[i] === "}") depth--;
+  }
+  return depth ? null : scope.slice(at + selector.length + 1, i - 1);
+}
+function mediaBlock(at) {
+  const start = css.indexOf(at + "{");
+  assert.ok(start >= 0, `app.css must keep the ${at} media block`);
+  let depth = 1, i = start + at.length + 1;
+  for (; i < css.length && depth; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}") depth--;
+  }
+  assert.equal(depth, 0, `the ${at} media block must have balanced braces`);
+  return css.slice(start, i);
+}
+const px = (block, prop) => {
+  if (!block) return null;
+  const m = block.match(new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*(-?[\\d.]+)px`));
+  return m ? Number(m[1]) : null;
+};
+const touch = mediaBlock("@media (max-width:960px)");
+const beforeBlock = ruleBlock(touch, "button.tag::before");
+assert.ok(beforeBlock, "the touch block must keep the button.tag::before hit areas");
+const insetTop = px(beforeBlock, "top"), insetBottom = px(beforeBlock, "bottom");
+assert.ok(insetTop < 0 && insetBottom < 0, "the hit area must extend past the chip (negative insets)");
+const tagBorder = px(ruleBlock(css, ".tag"), "border");
+assert.ok(tagBorder != null && tagBorder > 0, "app.css must declare the chip border width");
+const overhang = Math.max(Math.abs(insetTop), Math.abs(insetBottom)) - tagBorder;
+const baseGap = px(ruleBlock(css, ".tags"), "gap");
+assert.ok(baseGap != null, "app.css must declare the base .tags gap");
+const touchTags = ruleBlock(touch, ".tags");
+const rowGap = px(touchTags, "row-gap") ?? baseGap;
+const colGap = px(touchTags, "column-gap") ?? baseGap;
+assert.ok(rowGap >= 2 * overhang,
+  `wrapped chips' hit areas reach ${overhang}px above each chip; row-gap ${rowGap}px must be >= 2x that ` +
+  `(${2 * overhang}px), or a tap near a chip's lower edge selects the tag in the next row`);
+const minArea = Number(beforeBlock.match(/width:max\(([\d.]+)px/)?.[1]);
+assert.ok(minArea > 0, "the hit area width must start at a 44px minimum");
+const minW = px(ruleBlock(touch, "button.tag"), "min-width") ?? 0;
+assert.ok(colGap >= minArea - minW,
+  `a chip ${minW}px wide takes a ${minArea}px hit area, overhanging ${(minArea - minW) / 2}px per side; ` +
+  `column-gap ${colGap}px must be >= ${minArea - minW}px, or a tap near a short chip's edge selects its neighbour`);
+console.log(`ok: wrapped tag chips' hit areas stay clear of neighbours ` +
+  `(row-gap ${rowGap}px >= 2x ${overhang}px overhang, column-gap ${colGap}px >= ${minArea - minW}px)`);
