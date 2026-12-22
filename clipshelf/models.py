@@ -267,6 +267,12 @@ class Job(models.Model):
 
     MAX_ATTEMPTS = 5
 
+    # Blocked error marker for missing LLM settings: worker.py writes it,
+    # _claimable_jobs re-claims those jobs once config exists, and the
+    # per-user pending-job bound in services counts them for the same
+    # reason. CONFIG_ERROR moved here from worker.py, like MAX_ATTEMPTS.
+    CONFIG_ERROR = "llm-not-configured"
+
     @staticmethod
     def backoff(attempts) -> timedelta:
         return timedelta(seconds=min(30 * 2 ** max(0, attempts - 1), 3600))

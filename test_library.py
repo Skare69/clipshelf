@@ -1165,7 +1165,7 @@ class CollectionMembershipTests(ApiTestCase):
         shared = self._shared()
         Membership.objects.create(collection=shared, user=self.bob)
         waiting = self._pending_job(
-            self.bob, shared, "blocked", error=worker.CONFIG_ERROR)
+            self.bob, shared, "blocked", error=Job.CONFIG_ERROR)
 
         response = self.alice_client.delete(
             f"/api/collections/{shared.id}/members/{self.bob.id}"

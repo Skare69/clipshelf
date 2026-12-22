@@ -44,7 +44,6 @@ from allauth.core.internal import ratelimit
 from clipshelf.api import ApiError, json_body, json_error, vmessage
 from clipshelf import (
     accounts, acquisition, asset_files, follows, imports, interpretation, services,
-    worker,
 )
 from clipshelf.models import (
     Asset,
@@ -459,7 +458,7 @@ def api_collection_member(request, collection_id, user_id):
         paused = (
             Job.objects.filter(
                 Q(state__in=("queued", "retry"))
-                | Q(state="blocked", error=worker.CONFIG_ERROR),
+                | Q(state="blocked", error=Job.CONFIG_ERROR),
                 capture__user_id=user_id,
                 collection=collection,
             )

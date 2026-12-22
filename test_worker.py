@@ -629,7 +629,7 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
         self.run_worker()
         self.refresh(job)
         self.assertEqual(job.state, "blocked")
-        self.assertEqual(job.error, worker.CONFIG_ERROR)
+        self.assertEqual(job.error, models.Job.CONFIG_ERROR)
         self.assertEqual(job.attempts, 0)
         cfg.llm_base_url = "http://llm.test"
         cfg.save()
@@ -2207,7 +2207,7 @@ class LocalTranscriptionTests(WorkerMixin, TransactionTestCase):
         # Backoff retry, then the CONFIG_ERROR resume: neither transcribes again.
         spy = self.run_video(AssertionError("transcribed again without requeue"))
         spy.assert_not_called()
-        self.assertEqual(self.refresh(job).error, worker.CONFIG_ERROR)
+        self.assertEqual(self.refresh(job).error, models.Job.CONFIG_ERROR)
         cfg.llm_model = "test-model"
         cfg.save()
         spy = self.run_video(AssertionError("transcribed again without requeue"))

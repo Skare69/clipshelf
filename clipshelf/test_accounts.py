@@ -1996,6 +1996,27 @@ class PendingJobBoundTests(AccountTestCase):
         Job.objects.update(state=Job.State.DONE)
         self.assertEqual(self.post_capture().status_code, 201)
 
+    def test_llm_config_blocked_jobs_hold_the_bound(self):
+        """Without an LLM the worker blocks each claimed job with
+        CONFIG_ERROR, and admission used to stop counting it: one member
+        queued an unbounded backlog during an outage or a fresh install,
+        and the worker returns all of it to the shared FIFO once the admin
+        sets the model (_claimable_jobs). Blocked CONFIG_ERROR jobs
+        therefore hold the bound exactly like queued work."""
+        self.saturate(services.MAX_PENDING_JOBS)
+        Job.objects.update(state=Job.State.BLOCKED, error=Job.CONFIG_ERROR)
+        self.assertEqual(
+            services.pending_jobs(self.user).count(),
+            services.MAX_PENDING_JOBS)
+        response = self.post_import(1)
+        self.assertEqual(response.status_code, 429)
+        self.assertIn(str(services.MAX_PENDING_JOBS), response.json()["detail"])
+        # Blocked jobs with any other error stay terminal: the worker never
+        # claims them again, so they hold no bound.
+        Job.objects.update(error="collection access revoked")
+        self.assertEqual(services.pending_jobs(self.user).count(), 0)
+        self.assertEqual(self.post_import(1).status_code, 201)
+
     def test_saturated_import_answers_429_without_a_record(self):
         self.saturate(services.MAX_PENDING_JOBS)
         response = self.post_import(1)

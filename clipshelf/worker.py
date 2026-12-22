@@ -47,7 +47,8 @@ from clipshelf.management.locks import coordinator_lock, data_lock
 
 log = logging.getLogger(__name__)
 
-CONFIG_ERROR = "llm-not-configured"  # blocked marker; claim resumes when config exists
+# CONFIG_ERROR moved to models.Job; _claimable_jobs re-claims those blocked
+# jobs once config exists, and services' pending-job bound counts them.
 # MAX_ATTEMPTS moved to models.Job; the finite-failure policy lives in Job.fail.
 POLL_SECONDS = 5
 SOURCE_CHECK_CONCURRENCY = 2     # profile listings in flight server wide
@@ -178,7 +179,7 @@ def _claimable_jobs():
     due = Q(retry_at__isnull=True) | Q(retry_at__lte=timezone.now())
     ready = Q(state__in=("queued", "retry")) & due
     if _llm_configured():
-        ready |= Q(state="blocked", error=CONFIG_ERROR)
+        ready |= Q(state="blocked", error=models.Job.CONFIG_ERROR)
     return models.Job.objects.filter(ready, capture__user__is_active=True)
 
 
@@ -341,7 +342,7 @@ def _interpret_phase(job):
         return
     cfg = services.get_settings()
     if not (cfg.llm_base_url and cfg.llm_model):
-        job.mark_blocked(error=CONFIG_ERROR)
+        job.mark_blocked(error=models.Job.CONFIG_ERROR)
         return
     def _record(failures):
         # persist before the model call: a blank or unparsable reply, a

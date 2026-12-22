@@ -279,6 +279,9 @@ MAX_IMPORT_ITEMS = 5000
 # indefinitely: admission refuses a capture or import whose new pending jobs
 # would hold the user above this bound across all their captures and
 # imports (security-audit lead request-to-job-amplification).
+# Blocked CONFIG_ERROR jobs count too: the worker re-claims them once the
+# admin sets the LLM (_claimable_jobs), so a bound that dropped them would
+# leak during an LLM outage or before first configuration.
 MAX_PENDING_JOBS = MAX_IMPORT_ITEMS
 # Legacy `seen` and `removed` URLs become up to three History rows each,
 # all written in the import's one write transaction. The cap bounds the
@@ -300,10 +303,15 @@ MAX_IMPORT_MEDIA_FILES = 16 * MAX_IMPORT_MEDIA_ITEMS
 
 def pending_jobs(user):
     """The user's worker-claimed backlog: active jobs (queued, running,
-    retry) behind all their captures, imports included."""
-    return Job.objects.filter(
-        capture__user=user,
-        state__in=(Job.State.QUEUED, Job.State.RUNNING, Job.State.RETRY),
+    retry) plus blocked jobs still awaiting LLM config, behind all their
+    captures, imports included. Blocked CONFIG_ERROR jobs count because
+    the worker re-claims them once the admin sets the LLM
+    (worker._claimable_jobs), so during an outage or before first
+    configuration they would otherwise build an unbounded backlog that
+    then owns the shared FIFO."""
+    return Job.objects.filter(capture__user=user).filter(
+        Q(state__in=(Job.State.QUEUED, Job.State.RUNNING, Job.State.RETRY))
+        | Q(state=Job.State.BLOCKED, error=Job.CONFIG_ERROR)
     )
 
 
@@ -326,18 +334,20 @@ def _unprocessed_import_items(user):
 def ensure_job_budget(user, additional):
     """Refuse admission that would hold one user past MAX_PENDING_JOBS
     pending jobs across all their captures and imports. The count is the
-    user's active job rows plus the item counts of their unfinished
-    imports: an admitted import creates its jobs only when the worker runs
-    it, so admission reserves the whole item count on the record (this
-    keeps the request-to-job fan-out bounded before the jobs exist).
-    Callers run this after the replay checks, so a resend neither spends
-    nor rejects. `additional` is the request's upper bound of new pending
-    jobs (one per capture URL, one per import item — an over-count only
-    refuses early; a re-run also counts its errored run's already-created
-    rows twice). Two admissions that read the same reserve before either
-    record commits can overshoot by one request's items. Raises
-    ValidationError(code="job_budget"); the web views map it to HTTP 429
-    and the ingest command answers its usual rejected: error."""
+    user's active job rows plus their blocked CONFIG_ERROR jobs (the
+    worker re-claims those once an LLM exists) plus the item counts of
+    their unfinished imports: an admitted import creates its jobs only
+    when the worker runs it, so admission reserves the whole item count
+    on the record (this keeps the request-to-job fan-out bounded before
+    the jobs exist). Callers run this after the replay checks, so a
+    resend neither spends nor rejects. `additional` is the request's
+    upper bound of new pending jobs (one per capture URL, one per import
+    item — an over-count only refuses early; a re-run also counts its
+    errored run's already-created rows twice). Two admissions that read
+    the same reserve before either record commits can overshoot by one
+    request's items. Raises ValidationError(code="job_budget"); the web
+    views map it to HTTP 429 and the ingest command answers its usual
+    rejected: error."""
     if additional <= 0:
         return
     pending = pending_jobs(user).count() + _unprocessed_import_items(user)
