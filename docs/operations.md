@@ -234,7 +234,10 @@ posts (`PROFILE_LIST_MAX`, `clipshelf/acquisition.py`).
 ### Per-user pending-job bound
 
 The worker claims queued jobs from one shared FIFO for every user, at most
-`llm_concurrency` jobs at once (admin setting, default 2, capped at 8).
+`llm_concurrency` jobs at once (admin setting, default 2, capped at 8). The
+FIFO orders by arrival: oldest capture first, ties by job id. `retry_at`
+only gates claimability, so a due retry claims at its capture's arrival
+slot.
 Admission bounds what one member can hold in that FIFO:
 `MAX_PENDING_JOBS` = `MAX_IMPORT_ITEMS` (5000) pending jobs — queued,
 running, and retry rows — across all their captures and imports. An

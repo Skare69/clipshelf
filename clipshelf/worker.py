@@ -183,7 +183,13 @@ def _claimable_jobs():
 
 
 def _claim_batch(limit):
-    candidates = (_claimable_jobs().order_by("retry_at", "id")
+    # One shared FIFO: jobs claim in arrival order (capture received_at,
+    # ties by job id); retry_at gates claimability only, so a due retry
+    # keeps its capture's arrival slot. The old (retry_at, id) order
+    # sorted fresh jobs' NULL retry_at first and held every due retry
+    # behind the whole fresh backlog, with random id ties inside it.
+    candidates = (_claimable_jobs()
+                  .order_by("capture__received_at", "id")
                   .values_list("id", flat=True)[:limit * 4])
     claimed = []
     for jid in candidates:

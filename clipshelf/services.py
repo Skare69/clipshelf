@@ -273,8 +273,9 @@ def bind_import_request(user, request_id, record):
 # Import admission owns the item cap: api_import enforces it before a record
 # exists, imports.import_items re-checks it for import paths without the view.
 MAX_IMPORT_ITEMS = 5000
-# The worker claims every user's jobs from one shared FIFO ordered by
-# (retry_at, id), so one member's admitted fan-out must not own that FIFO
+# The worker claims every user's jobs from one shared FIFO in arrival order
+# (capture received_at, ties by job id; a due retry keeps its capture's
+# arrival slot), so one member's admitted fan-out must not own that FIFO
 # indefinitely: admission refuses a capture or import whose new pending jobs
 # would hold the user above this bound across all their captures and
 # imports (security-audit lead request-to-job-amplification).
