@@ -47,7 +47,15 @@ class Stub extends EventTarget {
 
 const all = node => [node, ...node.children.flatMap(all)];
 
-function tab() {
+// a promise the test settles by hand: holds a fake network step open so the
+// close click lands while the run is inside that step
+function deferred() {
+  const gate = {};
+  gate.promise = new Promise((ok, no) => { gate.ok = ok; gate.no = no; });
+  return gate;
+}
+
+function tab({ fresh, gateLoad, gateImage } = {}) {
   const body = new Stub("body");
   const find = predicate => all(body).find(predicate);
   const storage = new Map([[seenKey, '["earlier-message"]']]);
@@ -65,12 +73,20 @@ function tab() {
         assert.equal(activeChat, chat);
         loads++;
         if (msgs.length) return [];
-        const message = { id: { id: "fresh-message" }, type: "chat", t: 1700000000, body: "A test message" };
-        msgs.push(message);
+        if (gateLoad) await gateLoad.promise;
+        const batch = fresh ?? [
+          { id: { id: "fresh-message" }, type: "chat", t: 1700000000, body: "A test message" },
+        ];
+        msgs.push(...batch);
         msgs.msgLoadState.noEarlierMsgs = true;
-        return [message];
+        return batch;
       },
     }],
+    ["WAWebDownloadManager", { downloadManager: {
+      downloadAndMaybeDecrypt: () => gateImage
+        ? gateImage.promise
+        : Promise.reject(new Error("no image gate in this stub")),
+    } }],
   ]);
   const context = createContext({
     require(name) {
@@ -92,6 +108,7 @@ function tab() {
     },
     Blob,
     URL: class extends URL { static createObjectURL() { return "blob:whatsapp-test"; } },
+    AbortSignal: { timeout: () => undefined },
     console: { log() {}, warn: console.warn, error: console.error },
   });
   context.window = context;
@@ -184,4 +201,51 @@ test("Export all redoes exported messages and keeps one ledger entry each", asyn
   await run.click("Saved");
   assert.equal(run.status(), "Done");
   assert.deepEqual(run.ledger(), ["earlier-message", "fresh-message"]);
+});
+
+test("Close during the history load stops the run: no card, no file, no ledger write", async () => {
+  const gateLoad = deferred();
+  const run = tab({
+    fresh: ["a", "b", "c"].map((body, i) => ({ id: { id: `m-${i}` }, type: "chat", t: 1700000000 + i, body })),
+    gateLoad,
+  });
+  await run.bookmark();
+  assert.equal(run.status(), "Loading this browser's history");
+  await run.click("Close");
+  assert.equal(run.status(), null, "the card does not come back while the load pends");
+  assert.deepEqual(run.writes, []);
+
+  gateLoad.ok();
+  await setImmediate();
+  assert.equal(run.status(), null, "no later show() rebuilds the card");
+  assert.equal(run.loads(), 1, "the history loop stopped after the close");
+  assert.deepEqual(run.downloads, [], "no file is produced");
+  assert.deepEqual(run.writes, []);
+  assert.deepEqual(run.ledger(), ["earlier-message"]);
+});
+
+test("Close during the message loop stops the export: no card, no file, no ledger write", async () => {
+  const gateImage = deferred();
+  const run = tab({
+    fresh: [
+      { id: { id: "img-1" }, type: "image", t: 1700000001 },
+      { id: { id: "m-2" }, type: "chat", t: 1700000002, body: "second https://one.example" },
+      { id: { id: "m-3" }, type: "chat", t: 1700000003, body: "third https://two.example" },
+    ],
+    gateImage,
+  });
+  await run.bookmark();
+  assert.equal(run.status(), exportPrompt);
+  await run.click("Export 3 new");
+  assert.equal(run.status(), "Message 1 of 3, downloading the image");
+  await run.click("Close");
+  assert.equal(run.status(), null, "the card does not come back while the download pends");
+  assert.deepEqual(run.downloads, []);
+
+  gateImage.ok(new Uint8Array([65, 65, 65, 61]));
+  await setImmediate();
+  assert.equal(run.status(), null, "no later show() rebuilds the card");
+  assert.deepEqual(run.downloads, [], "no file is produced");
+  assert.deepEqual(run.writes, []);
+  assert.deepEqual(run.ledger(), ["earlier-message"]);
 });

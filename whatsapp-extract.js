@@ -27,7 +27,9 @@
 // WhatsApp Web clears that list. The run also offers "Compare with files"
 // (pick earlier export files: only messages that none of them holds) and
 // "Export all" (the whole chat).
-// Close on any question has the same effect as Cancel or the negative button.
+// Close on any question has the same effect as Cancel or the negative
+// button. The × during a run stops the export: the card stays closed, no
+// file is downloaded, and no message is marked as exported.
 // Messages count as exported only after you confirm that the browser saved
 // the file: Chrome holds a tab's second automatic download until you allow
 // it, and a Save dialog can be cancelled. WhatsApp changes its internals
@@ -36,6 +38,10 @@
 const URL_RE = /https?:\/\/[^\s<>"'`]+/gi; // clipshelf services.URL_PATTERN
 const SEEN_KEY = "clipshelf-wa-seen";
 const RUN_KEY = Symbol.for("clipshelf.whatsappExport.running");
+// set by the card's × while a run is in progress: the run stops without a
+// file, the seen ledger stays unchanged, and the card stays closed. Reset
+// by run(), so the next bookmark click starts a clean run.
+let aborted = false;
 // ponytail: one run stays below the default 32 MiB import ceiling
 // (CLIPSHELF_MAX_IMPORT_BYTES); the rest waits for the next run. Lower this
 // if your server's ceiling is smaller.
@@ -188,6 +194,8 @@ function show(now, stats = {}, { error = false, actions = [], onClose } = {}) {
   };
   let box = document.getElementById("clipshelf-wa");
   if (!box) {
+    // closed with × during a run: the stop holds, no rebuild
+    if (aborted) return;
     box = make("section", {
       position: "fixed", right: "24px", bottom: "24px", zIndex: 2147483647, width: "320px",
       boxSizing: "border-box", padding: "12px 12px 14px 16px", colorScheme: "light dark",
@@ -221,7 +229,7 @@ function show(now, stats = {}, { error = false, actions = [], onClose } = {}) {
   }
   const [head, status, fields, buttons] = box.children;
   const [, close] = head.children;
-  close.onclick = () => { box.remove(); onClose?.(); };
+  close.onclick = () => { box.remove(); if (onClose) onClose(); else aborted = true; };
   status.textContent = now.charAt(0).toUpperCase() + now.slice(1);
   status.style.color = error ? "light-dark(#C0172B, #FF7A7A)" : "";
   const rows = Object.entries(stats);
@@ -272,14 +280,18 @@ async function olderMessagesButton() {
 }
 
 // local history first, then the phone's history until the chat start;
-// false = stopped early (phone offline or no button)
+// false = stopped early (phone offline, no button, or the run was closed)
 async function loadWholeChat(chat) {
   const { loadEarlierMsgs } = window.require("WAWebChatLoadMessages");
   const loaded = () => ({ "messages loaded": chat.msgs.length,
     "back to": chat.msgs.length ? iso(chat.msgs.at(0).t).slice(0, 10) : "-" });
   for (;;) {
+    if (aborted) return false;
     show("loading this browser's history", loaded());
-    while ((await loadEarlierMsgs({ chat }))?.length) show("loading this browser's history", loaded());
+    while ((await loadEarlierMsgs({ chat }))?.length) {
+      if (aborted) return false;
+      show("loading this browser's history", loaded());
+    }
     if (chat.msgs.msgLoadState.noEarlierMsgs) return true;
     const button = await olderMessagesButton();
     if (!button) return false;
@@ -291,6 +303,7 @@ async function loadWholeChat(chat) {
       await sleep(1000);
       await loadEarlierMsgs({ chat });
       more = chat.msgs.at(0)?.t < oldest;
+      if (aborted) return false;
     }
     if (!more) return false;
   }
@@ -323,6 +336,7 @@ async function whatsappExtract() {
   const chat = window.require("WAWebCollections").Chat.getModelsArray().find((c) => c.active);
   if (!chat) throw new Error("open the chat first, then run this again");
   const complete = await loadWholeChat(chat);
+  if (aborted) return { file: null, note: "stopped" };
   const seen = new Set(JSON.parse(localStorage.getItem(SEEN_KEY) || "[]"));
   const all = chat.msgs.getModelsArray();
   const unseen = all.filter((m) => !seen.has(m.id.id));
@@ -356,6 +370,7 @@ async function whatsappExtract() {
     "file size": `${(bytes / 1e6).toFixed(1)} MB`, skipped: skipped.length, failed: failed.length,
   });
   for (const [i, m] of fresh.entries()) {
+    if (aborted) break; // the card's × stops the run mid-loop
     show(`message ${i + 1} of ${fresh.length}${m.type === "image" ? ", downloading the image" : ""}`, stats());
     let rows;
     if (m.type !== "chat" && m.type !== "image") {
@@ -380,6 +395,7 @@ async function whatsappExtract() {
     bytes += applied[1];
     done.push(m.id.id);
   }
+  if (aborted) return { file: null, note: "stopped" };
 
   let file = null, download = null;
   if (Object.keys(out.links).length || Object.keys(out.prompts).length) {
@@ -412,6 +428,7 @@ async function whatsappExtract() {
 const run = async () => {
   if (window[RUN_KEY]) return;
   window[RUN_KEY] = true;
+  aborted = false;
   try {
     const s = await whatsappExtract();
     show(s.note ?? "done", s.note ? {} : {
