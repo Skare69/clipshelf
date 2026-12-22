@@ -900,6 +900,34 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
         self.assertIsNone(worker._claim(job.id))  # already running
 
 
+class ClaimOrderTests(WorkerMixin, TestCase):
+    """Jobs claim in one shared FIFO: capture arrival order, then job id.
+    The per-user pending-job bound (services.MAX_PENDING_JOBS) reasons about
+    that FIFO. retry_at only gates claimability, so a due retry keeps its
+    capture's arrival slot instead of waiting behind every fresh job."""
+
+    def arrive(self, name, minutes_ago, job_id, **fields):
+        job = self.make_job(url=f"https://example.com/{name}", id=job_id, **fields)
+        models.Capture.objects.filter(pk=job.capture_id).update(
+            received_at=timezone.now() - timedelta(minutes=minutes_ago))
+        return job
+
+    def test_claims_in_arrival_order_and_a_due_retry_keeps_its_slot(self):
+        # The job ids sort opposite to arrival, so an id-ordered claim fails.
+        # Fresh jobs have a NULL retry_at that sorts first, so a retry_at
+        # ordered claim fails too.
+        first = self.arrive("first", 40, uuid.UUID(int=4))
+        retry = self.arrive("retry", 30, uuid.UUID(int=3), state="retry",
+                            retry_at=timezone.now() - timedelta(seconds=1))
+        second = self.arrive("second", 20, uuid.UUID(int=2))
+        third = self.arrive("third", 10, uuid.UUID(int=1))
+
+        claimed = worker._claim_batch(4)
+
+        self.assertEqual([job.id for job in claimed],
+                         [first.id, retry.id, second.id, third.id])
+
+
 class ImportQueueTests(WorkerMixin, TransactionTestCase):
     def test_pending_import_record_processed_idempotently(self):
         staging_rel = f"staging/import-{uuid.uuid4().hex}.json"
