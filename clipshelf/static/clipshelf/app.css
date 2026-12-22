@@ -534,20 +534,26 @@ dialog .field select{width:100%}
   .catrow{display:flex}
   .vhead{margin-bottom:20px}
   .banner{bottom:calc(80px + env(safe-area-inset-bottom))}
-  .banner.neutral :is(.btn,.iconbtn){min-height:44px}
-  .banner.neutral .iconbtn{width:44px}
+  /* Every banner kind: ok and err bars carry the same 32px action and dismiss
+     controls as the neutral one, so the raise is not neutral-only. */
+  .banner :is(.btn,.iconbtn){min-height:44px}
+  .banner .iconbtn{width:44px}
   .rows>li{grid-template-columns:minmax(0,1fr)}
   .rside{justify-content:space-between}
   .rside .date{text-align:left;min-width:0}
   #addDlg,dialog.sheet{width:100%;max-width:100%;height:100%;max-height:100%;margin:0;border:0;border-radius:0;
     padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
   /* ui-ux-check 13: 44x44 hit targets on touch layouts. Controls with a visible
-     box grow to 44px; tag chips keep their 24px look and take a ::before hit
-     area instead. The insets sit on the padding box (the chip border eats 1px
-     each way), so -11px puts the hit area 10px past the border box, 44px
-     tall. The width is centered and takes max(44px, chip + 2px), so short
-     chips still reach the 44px minimum. The toolbar rules cover the controls
-     that the Filters button opens on phones and that tablets show directly.
+     box grow to 44px, the small buttons and icon buttons included (list-row
+     copy and details, the detail sheet's copy, view and remove buttons, the
+     suggest-tags button, banner actions, the snackbar dismiss, the dialog
+     close and the search clear); tag chips keep their 24px look and take a
+     ::before hit area instead. The insets sit on the padding box (the chip
+     border eats 1px each way), so -11px puts the hit area 10px past the
+     border box, 44px tall. The width is centered and takes max(44px, chip +
+     2px), so short chips still reach the 44px minimum. The toolbar rules
+     cover the controls that the Filters button opens on phones and that
+     tablets show directly.
      Wrapped rows keep the hit areas off their neighbours: a hit area reaches
      10px past its chip, so the 20px row-gap stops it 10px short of the chip
      above; min-width 38px with the 10px column-gap keeps two 44px areas 4px
@@ -555,7 +561,8 @@ dialog .field select{width:100%}
      section 7 parses these bounds. */
   .tags{row-gap:20px;column-gap:10px}
   .colsel{height:44px}
-  .btn.small.filters{min-height:44px}
+  .btn.small,.iconbtn{min-height:44px}
+  .iconbtn{min-width:44px}
   .acts .btn{min-height:44px}
   .catrow button{min-height:44px}
   .seg button{min-height:44px}
@@ -564,6 +571,12 @@ dialog .field select{width:100%}
   button.tag{position:relative;min-width:38px}
   button.tag::before{content:"";position:absolute;top:-11px;bottom:-11px;
     left:50%;width:max(44px,calc(100% + 4px));transform:translateX(-50%)}
+  /* The list row's source link is one 21px text line; the chip inset math
+     would leave it 1px short, so its ::before centers an exact 44px box (same
+     centered max(44px, 100% + 4px) width as the chip). */
+  .rows a.from{position:relative}
+  .rows a.from::before{content:"";position:absolute;top:50%;left:50%;height:44px;
+    width:max(44px,calc(100% + 4px));transform:translate(-50%,-50%)}
 }
 @media (max-width:520px){
   .brand-name,.key{display:none}
