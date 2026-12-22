@@ -920,12 +920,13 @@ class SuggestListingTimeoutTests(TestCase):
     the background default keeps the 900 s ceiling for check_source."""
 
     def _listing_bound(self, *args, **kwargs):
-        result = mock.Mock(returncode=1, stdout=b"", stderr=b"")
-        with mock.patch.object(acquisition.subprocess, "run",
-                               return_value=result) as run_mock:
+        with mock.patch.object(acquisition.subprocess, "Popen") as popen_mock:
+            proc = popen_mock.return_value
+            proc.communicate.return_value = (b"", b"")
+            proc.returncode = 1
             with self.assertRaises(acquisition.ListingError):
                 acquisition.list_profile_posts(*args, **kwargs)
-        return run_mock.call_args.kwargs["timeout"]
+        return proc.communicate.call_args.kwargs["timeout"]
 
     def test_interactive_bound_is_passed_to_the_extractor(self):
         self.assertEqual(self._listing_bound(PROFILE, timeout=7), 7)

@@ -974,13 +974,17 @@ def test_profile_listing_bounds(tmp):
                                                      return_value=(1, b"", stderr)))
     assert "profile listing failed (challenge)" in message
 
-    # A subprocess timeout becomes (124, b"", tail) and then ListingError.
-    def raise_timeout(argv, **kwargs):
-        raise acq.subprocess.TimeoutExpired(cmd=argv, timeout=1)
-
-    with mock.patch.object(acq.subprocess, "run", side_effect=raise_timeout):
+    # A subprocess timeout becomes (124, b"", tail) and then ListingError, and
+    # kills the whole extractor process group (CLIP-297), not only the child.
+    with mock.patch.object(acq.subprocess, "Popen") as popen, \
+            mock.patch("os.killpg") as killpg:
+        proc = popen.return_value
+        proc.pid = 4242
+        proc.communicate.side_effect = [
+            acq.subprocess.TimeoutExpired(cmd=["yt-dlp"], timeout=1), (b"", b"")]
         assert acq._run_listing(["yt-dlp"]) == \
             (124, b"", f"extractor exceeded {acq.EXTRACTOR_TIMEOUT}s time bound")
+        killpg.assert_called_once_with(4242, acq.signal.SIGKILL)
     message = expect_listing_error(
         "https://www.tiktok.com/@u",
         mock.patch.object(acq, "_run_listing",
@@ -1127,8 +1131,10 @@ def test_acquisition_mutant_pins(tmp):
             "https://www.tiktok.com/@u/video/pins", source) == source["original_url"]
 
     # extractor stderr is surfaced as its bounded tail
-    with mock.patch.object(acq.subprocess, "run", return_value=mock.Mock(
-            returncode=1, stderr=b"e" * 4500, stdout=b"")):
+    with mock.patch.object(acq.subprocess, "Popen") as popen:
+        proc = popen.return_value
+        proc.returncode = 1
+        proc.communicate.return_value = (b"", b"e" * 4500)
         code, tail = acq._run_extractor(["extractor"])
     assert (code, tail) == (1, "e" * 4000)
 
@@ -1180,14 +1186,16 @@ def test_extractor_env_allowlist():
 
     def capture(argv, **kwargs):
         runs.append(kwargs["env"])
-        return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = (b"", b"")
+        return proc
 
     planted = {"CLIPSHELF_SECRET_KEY": "s3cret", "TYPESAFE_API_KEY": "t-key",
                "DB_PASSWORD": "pw", "GITHUB_TOKEN": "gh",
                "allowlist_probe": "ambient-noise", "LANG": "C.UTF-8",
                "HOME": "/home/u", "TZ": "UTC"}
     with mock.patch.dict(os.environ, planted), \
-         mock.patch.object(acq.subprocess, "run", capture):
+         mock.patch.object(acq.subprocess, "Popen", capture):
         assert acq._run_extractor(["yt-dlp"]) == (0, "")
         assert acq._run_listing(["yt-dlp"]) == (0, b"", "")
 

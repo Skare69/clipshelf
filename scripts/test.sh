@@ -29,6 +29,9 @@ $PY test_lock_deps.py
 $PY test_no_imagemath.py
 # Property checks: the trust-boundary parsers under a seeded stdlib fuzz loop.
 $PY test_properties.py
+# Extractor timeout kills the whole process group; egress teardown frees the
+# tunnel slots (CLIP-297 stub-grandchild regression, offline).
+$PY test_extractor_group.py
 # Publish-tag regression: docker-publish derives tags from the validated
 # version, never the raw GITHUB_REF_NAME (v0.11.0 release-review finding).
 $PY test_workflow_tags.py

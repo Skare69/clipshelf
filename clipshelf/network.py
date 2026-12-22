@@ -410,19 +410,23 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
     """One client connection: CONNECT tunnel or absolute-form http forward."""
 
     def handle(self):
-        if not _SLOTS.acquire(timeout=5):
-            _reply(self.request, 503, "busy")
-            return
+        self.server.track(self.request)
         try:
-            self.request.settimeout(TUNNEL_TIMEOUT)
-            first, rest = self._read_head()
-            self._dispatch(first, rest)
-        except (OSError, ValueError, NetworkError) as exc:
-            _reply(self.request, 502, "egress refused")
-            with contextlib.suppress(Exception):
-                self.request.sendall(f"clipshelf-proxy: {exc}\n".encode()[:512])
+            if not _SLOTS.acquire(timeout=5):
+                _reply(self.request, 503, "busy")
+                return
+            try:
+                self.request.settimeout(TUNNEL_TIMEOUT)
+                first, rest = self._read_head()
+                self._dispatch(first, rest)
+            except (OSError, ValueError, NetworkError) as exc:
+                _reply(self.request, 502, "egress refused")
+                with contextlib.suppress(Exception):
+                    self.request.sendall(f"clipshelf-proxy: {exc}\n".encode()[:512])
+            finally:
+                _SLOTS.release()
         finally:
-            _SLOTS.release()
+            self.server.untrack(self.request)
             with contextlib.suppress(OSError):
                 self.request.close()
 
@@ -513,6 +517,43 @@ class _ProxyServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     request_queue_size = 32
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._tracked = set()       # client sockets with a live handler thread
+        self._track_lock = threading.Lock()
+        self._closing = False
+
+    def track(self, sock):
+        """Register a handler socket. After teardown started, a late handler
+        (accepted just before serve_forever exited) gets its socket shut down
+        at once so it cannot hold a slot behind a closed egress."""
+        with self._track_lock:
+            if self._closing:
+                late = True
+            else:
+                self._tracked.add(sock)
+                late = False
+        if late:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def untrack(self, sock):
+        with self._track_lock:
+            self._tracked.discard(sock)
+
+    def close_tracked(self):
+        """Shut down every open handler socket. daemon_threads never joins,
+        so without this a tunnel holder that outlived its job (an orphaned
+        extractor grandchild) kept its _SLOTS permit for up to TUNNEL_TIMEOUT
+        after egress ended, and later extractor connections saw "503 busy"."""
+        with self._track_lock:
+            self._closing = True
+            live = list(self._tracked)
+            self._tracked.clear()
+        for sock in live:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
 
 @contextlib.contextmanager
 def extractor_egress():
@@ -526,6 +567,7 @@ def extractor_egress():
         yield f"http://127.0.0.1:{server.server_address[1]}"
     finally:
         server.shutdown()
+        server.close_tracked()
         server.server_close()
 
 

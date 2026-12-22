@@ -8,11 +8,13 @@ cookies, no ambient extractor configs, no arbitrary tool options, and ffmpeg/
 ffprobe only ever touch local published files.
 """
 import base64
+import contextlib
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -326,12 +328,53 @@ def _extractor_argv(tool, proxy, outdir, url):
             "-o", "filesize-max=200M", url]
 
 
+def _kill_group(proc):
+    """SIGKILL the child's whole process group and reap it. The child is a
+    session leader (start_new_session=True), so its pgid is its pid, and every
+    extractor-spawned grandchild inherits the group (yt-dlp never detaches
+    ffmpeg). Killing only the direct child left an orphaned ffmpeg holding an
+    egress tunnel slot for up to TUNNEL_TIMEOUT after the job ended. The
+    bounded reaps keep an escaped pipe holder from hanging the caller."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        proc.kill()
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.communicate(timeout=5)
+
+
+def _run_grouped(argv, timeout):
+    """Bounded extractor subprocess run in its own session: on timeout the
+    whole process group dies, not only the direct child. Returns
+    (returncode, stdout, stderr) like subprocess.run(capture_output=True)."""
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=network.extractor_env(), shell=False,
+                            start_new_session=True)
+    try:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+    return proc.returncode, out, err
+
+
 def _run_extractor(argv):
     """Bounded subprocess, allowlisted env, honest (code, tail-of-stderr) result."""
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=EXTRACTOR_TIMEOUT,
-                              env=network.extractor_env(), check=False, shell=False)
-        return proc.returncode, proc.stderr.decode(errors="replace")[-4000:]
+        code, _out, err = _run_grouped(argv, EXTRACTOR_TIMEOUT)
+        return code, err.decode(errors="replace")[-4000:]
     except subprocess.TimeoutExpired:
         return 124, f"extractor exceeded {EXTRACTOR_TIMEOUT}s time bound"
 
@@ -516,12 +559,10 @@ def _profile_list_argv(proxy, url):
 def _run_listing(argv, timeout=EXTRACTOR_TIMEOUT):
     """Bounded subprocess like _run_extractor, but stdout is the payload."""
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=timeout,
-                              env=network.extractor_env(), check=False, shell=False)
+        code, out, err = _run_grouped(argv, timeout)
     except subprocess.TimeoutExpired:
         return 124, b"", f"extractor exceeded {timeout}s time bound"
-    return (proc.returncode, proc.stdout,
-            proc.stderr.decode(errors="replace")[-4000:])
+    return (code, out, err.decode(errors="replace")[-4000:])
 
 
 def list_profile_posts(url, timeout=EXTRACTOR_TIMEOUT):
