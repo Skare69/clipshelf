@@ -533,7 +533,13 @@ dialog .field select{width:100%}
   .shell>main{padding:20px 16px calc(150px + env(safe-area-inset-bottom))}
   .catrow{display:flex}
   .vhead{margin-bottom:20px}
-  .banner{bottom:calc(80px + env(safe-area-inset-bottom))}
+  /* ui-ux-check 13/32: the top-layer snackbar must not cover the floating Add
+     button or the update strip. It sits 8px above Add's top (76+48=124px), and
+     while the update notice lifts Add (141+48=189px) 8px above that. Inside an
+     open modal core.js re-parents the banner into the dialog, where both
+     buttons sit inert behind the sheet, so ~ only needs the standing case. */
+  .banner{bottom:calc(132px + env(safe-area-inset-bottom))}
+  .shell:has(.ver .upd)~.banner{bottom:calc(197px + env(safe-area-inset-bottom))}
   /* Every banner kind: ok and err bars carry the same 32px action and dismiss
      controls as the neutral one, so the raise is not neutral-only. */
   .banner :is(.btn,.iconbtn){min-height:44px}
