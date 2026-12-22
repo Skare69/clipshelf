@@ -30,12 +30,16 @@ the license gate runs before ruff and pip-audit join the venv, as in CI.
 .venv/bin/python check_licenses.py
 .venv/bin/python -m pip install ruff==0.16.9 pip-audit==2.10.1
 .venv/bin/python -m ruff check
-.venv/bin/python -m pip_audit -r requirements.lock --no-deps
+.venv/bin/python -m pip_audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940
 CLIPSHELF_DATA_DIR=/tmp/clipshelf-check PY=.venv/bin/python sh scripts/test.sh
 ```
 
-Every command must exit 0. The test command needs a throwaway data dir, never
-`./data` (the app writes its secret key there).
+Every command must exit 0. The audit step ignores CVE-2026-137940 (pillow
+13.0.0): no fixed Pillow release exists yet, and clipshelf never imports
+ImageMath, so the trap is unreachable. Keep the flag in step with the comment
+on the audit step in `.github/workflows/ci.yml`, and drop it when
+requirements.txt can pin a fixed release. The test command needs a throwaway
+data dir, never `./data` (the app writes its secret key there).
 
 A change to `android/` adds the Android checks. See
 [docs/development.md](docs/development.md#tests) for those commands.

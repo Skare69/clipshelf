@@ -9,7 +9,7 @@ dated evidence, not gates — enforcement lives in CI, not in this document.
 
 | Stack | Manifest | Direct deps | Audit surface |
 |---|---|---|---|
-| Python server | `requirements.txt` ranges, installed from hash-pinned `requirements.lock` | 8 | `pip-audit -r requirements.lock --no-deps`, `ruff check`, `scripts/lock_deps.py check` |
+| Python server | `requirements.txt` ranges, installed from hash-pinned `requirements.lock` | 8 | `pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940`, `ruff check`, `scripts/lock_deps.py check` |
 | Android client | `android/app/build.gradle` (exact pins) | 1 | `gradlew :app:dependencies --configuration releaseRuntimeClasspath` |
 | JavaScript | none | 0 | none — see below |
 
@@ -27,7 +27,7 @@ applicable again and this record must be revised.
 
 | Gate | Status | Where |
 |---|---|---|
-| Python vulnerability audit | Applicable, enforced | `ci.yml` python job: `pip-audit -r requirements.lock --no-deps` (green 2026-10-03: "No known vulnerabilities found") |
+| Python vulnerability audit | Applicable, enforced | `ci.yml` python job: `pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940` (green 2026-12-22: "No known vulnerabilities found, 1 ignored"; the ignore covers pillow 13.0.0's ImageMath trap, which clipshelf never reaches — no fixed release yet, see the ci.yml comment) |
 | Python lint | Applicable, enforced | `ci.yml`: `ruff check`, scoped by `ruff.toml` to the `clipshelf` package |
 | Dependency lock consistency | Applicable, enforced | `ci.yml`: `python scripts/lock_deps.py check` (31 pins match the current resolution) |
 | Python mutation testing | Applicable, tooling on main | `mutate.py` (from `ott/27f2220b`) runs locally; it is not a CI gate |
@@ -128,8 +128,9 @@ shipped artifact.)
 ## Reproducing the snapshot
 
 - `python scripts/lock_deps.py check` — lock consistency gate.
-- `pip-audit -r requirements.lock --no-deps` — vulnerability gate, must stay
-  green in CI.
+- `pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940` —
+  vulnerability gate, must stay green in CI (the ignore covers pillow 13.0.0's
+  ImageMath trap, which clipshelf never reaches; no fixed release yet).
 - `pip install --require-hashes -r requirements.lock` into a clean CPython 3.13
   venv, then `python check_licenses.py` — the enforced python license gate (a
   dev venv with extra tooling installed trips it by design; CI installs only
