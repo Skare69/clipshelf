@@ -386,12 +386,12 @@ def import_for_request(user, request_id, input_digest, collection):
     return existing
 
 
-def _staging_finished_at(manifest, created_at):
+def _staging_finished_at(completed_at, created_at):
     """Completion time of a finished import; rows predating the policy fall
     back to their upload time. Local copy of the worker's rule (services
     never imports clipshelf.worker)."""
-    finished = manifest.get("completed_at")
-    parsed = parse_datetime(finished) if isinstance(finished, str) else None
+    parsed = (parse_datetime(completed_at)
+              if isinstance(completed_at, str) else None)
     if parsed is None:
         return created_at
     return parsed if timezone.is_aware(parsed) else timezone.make_aware(parsed)
@@ -405,15 +405,22 @@ def staging_quota_room(user, incoming_bytes):
     any pending or running record still names is never evicted. Over quota,
     the oldest finished spools (completion time, upload time as fallback) are
     unlinked until the upload fits — files only, no database writes; the
-    sweep already treats a manifest-named missing file as unreachable."""
+    sweep already treats a manifest-named missing file as unreachable. The
+    records stream as SQL-extracted manifest keys (staging, status,
+    completed_at): a done manifest can be many MB, so the check never
+    transfers or decodes one in full."""
     quota = settings.CLIPSHELF_MAX_IMPORT_STAGING_BYTES
     root = (Path(settings.DATA_DIR) / "staging").resolve()
     finished = (ImportRecord.Status.DONE, ImportRecord.Status.ERROR)
     spools = {}
-    for record in ImportRecord.objects.filter(user=user).only(
-            "manifest", "created_at"):
-        manifest = record.manifest or {}
-        rel = manifest.get("staging")
+    rows = (
+        ImportRecord.objects.filter(user=user)
+        .filter(manifest__staging__isnull=False)
+        .values_list("manifest__staging", "manifest__status",
+                     "manifest__completed_at", "created_at")
+        .iterator()
+    )
+    for rel, status, completed_at, created_at in rows:
         if not isinstance(rel, str) or not rel:
             continue
         path = (Path(settings.DATA_DIR) / rel).resolve()
@@ -423,11 +430,11 @@ def staging_quota_room(user, incoming_bytes):
         if entry is None:
             entry = spools[path] = {
                 "path": path, "size": path.stat().st_size, "finished_at": None}
-        if manifest.get("status") in finished:
+        if status in finished:
             # A live co-owner keeps the path ineligible at any age, whichever
             # record the query returned first.
             if entry.get("live") is not True:
-                finished_at = _staging_finished_at(manifest, record.created_at)
+                finished_at = _staging_finished_at(completed_at, created_at)
                 if (entry["finished_at"] is None
                         or finished_at < entry["finished_at"]):
                     entry["finished_at"] = finished_at

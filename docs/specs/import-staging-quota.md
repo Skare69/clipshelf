@@ -89,8 +89,12 @@ schedule.
 ## Risks
 
 - The quota pass adds one `ImportRecord` query and one `stat()` per named
-  file to every accepted upload; record counts per user stay near
-  rate x retention (about 7200 at the defaults), so the cost is small.
+  file to every accepted upload. The query streams SQL-extracted manifest
+  keys only (`staging`, `status`, `completed_at`, plus `created_at`) with
+  `iterator()`: a done manifest can be many MB (the import result embeds
+  the legacy `seen` map verbatim), and that JSON is never transferred or
+  decoded in full. Record counts per user stay near rate x retention
+  (about 7200 at the defaults), so each row costs three small scalars.
 - Eviction removes audit material early; the receipt and result live in the
   database manifest, so no code path reads an evicted spool again.
 

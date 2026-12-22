@@ -29,6 +29,7 @@ from django.core.management import call_command
 from django.http import Http404
 from django.db import IntegrityError, connection, transaction
 from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from allauth.account.models import EmailAddress
 
@@ -3635,6 +3636,55 @@ class ImportStagingQuotaTests(ApiTestCase):
             candidates, [(Path(self._data_dir()) / control_rel).resolve()])
         self.assertNotIn(
             (Path(self._data_dir()) / evicted_rel).resolve(), candidates)
+
+    def test_quota_check_reads_extracted_keys_not_full_manifests(self):
+        # A done record's manifest carries the whole import result (the
+        # legacy "seen" map alone can hold MAX_IMPORT_HISTORY URLs), so the
+        # quota check must read SQL-extracted keys: one query whose every
+        # manifest reference sits inside a JSON_TYPE/JSON_EXTRACT span, and
+        # no full-manifest decode.
+        alice = self._login(self.alice)
+        rel, full, record = self._stage(self.alice, 0)
+        record.manifest["result"] = {"manifest": {"seen": {
+            f"https://example.com/{i}": "z" * 512 for i in range(2000)}}}
+        record.save(update_fields=["manifest"])
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertTrue(services.staging_quota_room(self.alice, 0))
+        self.assertEqual(len(ctx.captured_queries), 1)
+        sql = ctx.captured_queries[0]["sql"]
+        self.assertEqual(sql.lower().count("json_extract("), 3)
+        bare = re.sub(
+            r"(JSON_TYPE|JSON_EXTRACT)\([^()]*\)", "", sql, flags=re.IGNORECASE)
+        self.assertNotIn('."manifest"', bare)
+        # Bounded decode: the ~1 MB manifest never reaches json.loads.
+        loads = json.loads
+
+        def guard(value, *args, **kwargs):
+            if isinstance(value, str) and len(value) > 4096:
+                raise AssertionError("staging_quota_room decoded a manifest")
+            return loads(value, *args, **kwargs)
+
+        with mock.patch("json.loads", guard):
+            self.assertTrue(services.staging_quota_room(self.alice, 0))
+        self.assertTrue(os.path.isfile(full))
+
+    def test_quota_check_skips_records_without_a_usable_staging_path(self):
+        # The SQL key-path filter keeps rows that hold any staging value
+        # (JSON null, empty, non-string included): the Python type check must
+        # skip them, so only the usable spool counts and stays protected.
+        for i, manifest in enumerate((
+                {}, {"staging": None}, {"staging": ""},
+                {"staging": 17}, {"staging": "../../db.sqlite3"},
+                {"staging": "staging/missing.json"})):
+            ImportRecord.objects.create(
+                user=self.alice, input_digest=f"{i:064x}", manifest=manifest)
+        usable_rel, usable_full, usable = self._stage(
+            self.alice, 100, status="pending")
+        # A live 100-byte spool blocks a 50-byte quota: the unusable records
+        # add nothing, and eviction has no finished spool to unlink.
+        with override_settings(CLIPSHELF_MAX_IMPORT_STAGING_BYTES=50):
+            self.assertFalse(services.staging_quota_room(self.alice, 1))
+        self.assertTrue(os.path.isfile(usable_full))
 
 
 class ApiMutantKillTests(ApiTestCase):
