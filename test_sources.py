@@ -3543,6 +3543,27 @@ def test_prompt_bound_folds_whitespace():
     print("prompt bound folds whitespace ok")
 
 
+def test_url_bound_keeps_exact_text():
+    """Only prompts fold whitespace: norm keeps literal spaces in a url path,
+    so a url form still binds against the exact material text. A space run
+    the material holds verbatim stays bound, and a single space does not
+    bind across a line break or a field boundary (CLIP-285)."""
+    state = {"url": "https://x.example/a  b", "title": "", "description": "",
+             "page_text": "see x.example/c\nd", "links": [],
+             "allowed_categories": []}
+    spaced = "https://x.example/a  b"
+    wrapped = "https://x.example/c d"
+    across_fields = "https://x.example/a  b d"
+    warnings = []
+    findings = {"repos": [], "links": [spaced, wrapped, across_fields],
+                "prompts": [], "warnings": []}
+    interp._bound_to_material(findings, state, warnings)
+    assert findings["links"] == [spaced], findings["links"]
+    assert warnings == [f"link not in the material: {wrapped}",
+                        f"link not in the material: {across_fields}"], warnings
+    print("url bound keeps exact text ok")
+
+
 def test_prompt_image_only_kept_but_label_still_bound():
     """With slide or frame images sent, a prompt the text material never
     held stays on the model's word (images are not OCR'd), while a planted
@@ -4635,6 +4656,7 @@ def test():
     test_links_bound_to_material()
     test_prompts_bound_to_material()
     test_prompt_bound_folds_whitespace()
+    test_url_bound_keeps_exact_text()
     test_prompt_image_only_kept_but_label_still_bound()
     test_image_only_prompt_publishes()
     test_verify_urls_material_order()

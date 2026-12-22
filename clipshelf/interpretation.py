@@ -719,7 +719,9 @@ def _echoes_planted(prompt_ws, planted_ws):
 
 def _bound_to_material(findings, state, warnings, allow_image_prompts=False):
     """Keep only emitted URLs and prompts that occur in the material, URLs
-    including bare slugs.
+    including bare slugs. URLs match the exact casefolded text: norm keeps
+    literal spaces in a path, so folding whitespace would change which
+    forms bind.
 
     Prompt matching folds whitespace on both sides (_ws_casefold), so a
     prompt the model copied from wrapped or multi-line page text stays
@@ -736,11 +738,10 @@ def _bound_to_material(findings, state, warnings, allow_image_prompts=False):
     never come back as a prompt attributed to the innocent capturing
     member (CLIP-260), whole or as a fragment of itself.
     """
-    blob = _ws_casefold(_material_blob(state))
+    text = _material_blob(state)
+    blob = text.casefold()
+    folded = _ws_casefold(text)
     for key in ("repos", "links"):
-        # URL forms hold no whitespace, and folding only collapses whitespace
-        # runs, so the folded blob matches exactly the forms the raw blob
-        # matched: the URL bound keeps its strict text.
         kept = []
         for url in findings[key]:
             # scheme-stripped form covers bare-host text; for github entries
@@ -765,12 +766,12 @@ def _bound_to_material(findings, state, warnings, allow_image_prompts=False):
     planted = []
     for category in state.get("allowed_categories") or []:
         label = _ws_casefold(str(category))
-        if label and label not in blob:
+        if label and label not in folded:
             planted.append(label)
     kept = []
     for prompt in findings["prompts"]:
         prompt_ws = _ws_casefold(prompt)
-        if prompt_ws in blob:
+        if prompt_ws in folded:
             kept.append(prompt)
         elif allow_image_prompts and not _echoes_planted(prompt_ws, planted):
             kept.append(prompt)
