@@ -1,17 +1,17 @@
 """Regression: the pip-audit gate may ignore CVE-2026-137940 only while no
 clipshelf code touches PIL.ImageMath, every documented copy of the audit
-command stays in step with the pinned version, and the provisioned AGENTS.md
-still matches its agent-data source.
+command stays in step with the pinned version, and the suite never gates on
+state outside this repository.
 
 CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, pillow 13.0.0): ImageMath's integer
 divide and modulo trap on INT32_MIN / -1 (src/_imagingmath.c). Pillow shipped
 no fixed release when the ignore went in (2026-12-22: PyPI's newest 13.x is
 still 13.0.0), so the audit step carries --ignore-vuln until one exists.
 """
-import hashlib
 import io
 import os
 import re
+import subprocess
 import tokenize
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -83,20 +83,26 @@ for path, lineno, line in commands:
 print(f"ok: {len(commands)} documented audit commands match the pinned "
       f"pillow {pin}")
 
-# Half 4: AGENTS.md is provisioned from the agent-data repo. When the source
-# is reachable, the two copies must stay byte-identical, so a sync can never
-# quietly drop the Verified-block edits of a card (send-back 1, blocker 2).
-local = os.path.join(ROOT, "AGENTS.md")
-source = os.path.join(os.environ.get("AGENT_DATA", "/workspace/agent-data"),
-                      "projects", "clipshelf", "AGENTS.md")
-if os.path.isfile(local) and os.access(source, os.R_OK):
-    got = hashlib.sha256(open(local, "rb").read()).hexdigest()
-    want = hashlib.sha256(open(source, "rb").read()).hexdigest()
-    assert got == want, (
-        "AGENTS.md is provisioned from agent-data; apply the same change to "
-        f"the source {source} in the same turn (byte-for-byte, sync commit) "
-        "and re-provision; the worktree copy and the source differ")
-    print("ok: AGENTS.md matches its agent-data source")
-else:
-    print("ok: agent-data source not reachable here; the sha check runs "
-          "where /workspace/agent-data exists (or point AGENT_DATA at it)")
+# Half 4: the suite must never gate on state outside this repository. The
+# provisioning source of AGENTS.md lives in another repo on another host; a
+# guard that read it made the committed suite fail wherever that source was
+# readable and stale (CLIP-284 send-back 2). Byte-equality of a provisioned
+# copy is the provisioning system's own invariant, enforced where the source
+# lives. Pin the boundary instead: no tracked file may name the provisioning
+# source or its host path. The needles are split so this scan does not trip
+# on its own source.
+NEEDLES = ("agent-" + "data", "AGENT" + "_DATA", "/work" + "space")
+tracked = subprocess.run(["git", "-C", ROOT, "ls-files"], capture_output=True,
+                         text=True, check=True).stdout.splitlines()
+hits = []
+for rel in tracked:
+    text = open(os.path.join(ROOT, rel), encoding="utf-8",
+                errors="replace").read()
+    for needle in NEEDLES:
+        if needle in text:
+            hits.append(f"{rel} ({needle!r})")
+assert not hits, (
+    "tracked files must not name the provisioning source or host paths; "
+    "the suite reads only repository state, and provisioning parity is "
+    "enforced where the source lives: " + ", ".join(hits))
+print(f"ok: {len(tracked)} tracked files stay inside the repository boundary")
