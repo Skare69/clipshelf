@@ -329,17 +329,22 @@ def _extractor_argv(tool, proxy, outdir, url):
 
 
 def _kill_group(proc):
-    """SIGKILL the child's whole process group and reap it. The child is a
-    session leader (start_new_session=True), so its pgid is its pid, and every
+    """Kill the extractor's process tree and reap it. The child is a session
+    leader (start_new_session=True), so on POSIX its pgid is its pid and every
     extractor-spawned grandchild inherits the group (yt-dlp never detaches
-    ffmpeg). Killing only the direct child left an orphaned ffmpeg holding an
-    egress tunnel slot for up to TUNNEL_TIMEOUT after the job ended. The
-    bounded reaps keep an escaped pipe holder from hanging the caller."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
+    ffmpeg); os.killpg ends an orphaned ffmpeg with the job. Windows is a
+    shipped host and has no process groups (start_new_session is ignored
+    there), so only the direct child can be killed. The bounded reaps keep an
+    escaped pipe holder from hanging the caller."""
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None:
+        try:
+            killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            proc.kill()
+    else:
         proc.kill()
     try:
         proc.communicate(timeout=10)
@@ -350,16 +355,18 @@ def _kill_group(proc):
 
 
 def _run_grouped(argv, timeout):
-    """Bounded extractor subprocess run in its own session: on timeout the
-    whole process group dies, not only the direct child. Returns
-    (returncode, stdout, stderr) like subprocess.run(capture_output=True)."""
+    """Bounded extractor subprocess run in its own session: every failure out
+    of communicate — the timeout, an interrupted read, any other error —
+    kills the whole process group, the cleanup subprocess.run guarantees for
+    its child (killing only the direct child left an orphaned ffmpeg holding
+    an egress tunnel slot). Returns (returncode, stdout, stderr)."""
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=network.extractor_env(), shell=False,
                             start_new_session=True)
     try:
         try:
             out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except BaseException:
             _kill_group(proc)
             raise
     finally:

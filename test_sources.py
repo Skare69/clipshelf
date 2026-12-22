@@ -976,15 +976,18 @@ def test_profile_listing_bounds(tmp):
 
     # A subprocess timeout becomes (124, b"", tail) and then ListingError, and
     # kills the whole extractor process group (CLIP-297), not only the child.
+    # create=True: Windows has no os.killpg to patch; the assertion below is
+    # skipped there because signal.SIGKILL does not exist either.
     with mock.patch.object(acq.subprocess, "Popen") as popen, \
-            mock.patch("os.killpg") as killpg:
+            mock.patch("os.killpg", create=True) as killpg:
         proc = popen.return_value
         proc.pid = 4242
         proc.communicate.side_effect = [
             acq.subprocess.TimeoutExpired(cmd=["yt-dlp"], timeout=1), (b"", b"")]
         assert acq._run_listing(["yt-dlp"]) == \
             (124, b"", f"extractor exceeded {acq.EXTRACTOR_TIMEOUT}s time bound")
-        killpg.assert_called_once_with(4242, acq.signal.SIGKILL)
+        if hasattr(acq.signal, "SIGKILL"):
+            killpg.assert_called_once_with(4242, acq.signal.SIGKILL)
     message = expect_listing_error(
         "https://www.tiktok.com/@u",
         mock.patch.object(acq, "_run_listing",
