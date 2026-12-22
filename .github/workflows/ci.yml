@@ -52,7 +52,14 @@ jobs:
       - run: pip install ruff==0.16.9 pip-audit==2.10.1
       - run: ruff check
       # --no-deps: audit the pinned set itself, not a fresh re-resolution.
-      - run: pip-audit -r requirements.lock --no-deps
+      # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, pillow 13.0.0): ImageMath's
+      # integer divide/modulo of INT32_MIN by -1 traps (src/_imagingmath.c).
+      # Pillow shipped no fixed release when the ignore went in (2026-12-22:
+      # PyPI's newest 13.x is still 13.0.0), and the gate must not silently
+      # pass a live audit hole: clipshelf never imports or calls PIL.ImageMath,
+      # which test_no_imagemath.py enforces alongside this flag. Remove the
+      # flag as soon as requirements.txt can pin a fixed Pillow release.
+      - run: pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940
       # The one test list, shared with the agents' "Verified" block (AGENTS.md).
       - run: sh scripts/test.sh
         env:

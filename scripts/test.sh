@@ -24,6 +24,9 @@ $PY test_sources.py
 $PY test_follows.py
 # Lock gate: check is clock-independent (CLIP-102 age-gate replay on a fake index).
 $PY test_lock_deps.py
+# Pillow audit gate (CVE-2026-137940): ImageMath must stay unused and the
+# --ignore-vuln flag must match the pinned version (see the ci.yml audit step).
+$PY test_no_imagemath.py
 # Property checks: the trust-boundary parsers under a seeded stdlib fuzz loop.
 $PY test_properties.py
 # Publish-tag regression: docker-publish derives tags from the validated
