@@ -18,6 +18,8 @@ Do not paste these five preview bullets:
   expires live invitations to the removed collection only. Superseded
   by e0510a6.
 - a2a90a0d52a068b8a741421d79d694a43384da52 — superseded by 7ec562d.
+- 1ba457ce9172c9ba9a264b39ebbdd6b11d8e6264 — its prompt-bound bullet is
+  superseded by the two prompt-bound bullets in Bug fixes below.
 
 The preview shows "Skip refused import urls with a manifest warning"
 twice: cf8414bc7d2ca9302f32ef3d25c2517426f0ca4c and
@@ -104,6 +106,8 @@ Copy everything below this line into the release editor.
 - Make bench_import_history reproduce its cited measurement
 - Cap waitress request body size at the import ceiling
 - Cap legacy seen and removed urls in imports
+- Match prompt text across joined line breaks in the material bound
+- Keep prompts the model read from slide or frame images (image text is not OCR-verified)
 
 ## Changes
 
