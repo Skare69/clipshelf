@@ -2450,6 +2450,30 @@ class ImportTests(ApiTestCase):
         self.assertEqual(record.manifest["attempts"], 0)
         self.assertEqual(record.manifest["crash_attempts"], 0)
 
+    def test_reuploaded_below_cap_crash_history_survives_requeue(self):
+        # The lift's crash_attempts operand: a record below the cap whose
+        # crash history exceeds its run counter — crash_attempts=2, no
+        # attempts key, the shape after a requeue followed by recovery —
+        # keeps that history through a re-upload. Dropping the crash
+        # operand from the lift would hand back a fresh crash budget per
+        # re-upload, the exact bound this refusal closes.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record = ImportRecord.objects.get()
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "old failure"
+        record.manifest["crash_attempts"] = 2
+        record.save(update_fields=["manifest"])
+        self.assertNotIn("attempts", record.manifest)
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
+        self.assertIsNone(record.manifest["error"])
+        self.assertEqual(record.manifest["attempts"], 0)
+        # The lift carried the crash history below the cap.
+        self.assertEqual(record.manifest["crash_attempts"], 2)
+
     def test_import_concurrent_retry_reports_live_state(self):
         # Two retries of the same errored upload race: the winner re-queues
         # the record under the lock, the loser then sees it no longer

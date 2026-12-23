@@ -521,24 +521,28 @@ def requeue_errored_import(record, staging_rel):
         manifest = dict(locked.manifest or {})
         if manifest.get("status") != ImportRecord.Status.ERROR:
             return None
-        # Crash cap: attempts on an import record counts abandoned runs
-        # only (a normal failure writes neither counter), so max() is the
-        # record's whole crash history. At the cap, re-uploading the same
-        # payload must not queue one more worker crash: it ends the
-        # record again and the caller replays the stored error.
-        if max(int(manifest.get("crash_attempts") or 0),
-               int(manifest.get("attempts") or 0)) >= Job.MAX_ATTEMPTS:
+        # The record's whole crash history: attempts on an import record
+        # counts abandoned runs only (a normal failure writes neither
+        # counter), so max() merges the persistent counter with the
+        # legacy shape that carried the count in attempts. One value
+        # gates the cap and carries over to the fresh run — a mutant on
+        # either side of this single max() is caught by the same pins.
+        crash_history = max(int(manifest.get("crash_attempts") or 0),
+                            int(manifest.get("attempts") or 0))
+        # At the cap, re-uploading the same payload must not queue one
+        # more worker crash: it ends the record again and the caller
+        # replays the stored error.
+        if crash_history >= Job.MAX_ATTEMPTS:
             return None
         old_staging = manifest.get("staging")
         manifest.update({
             "status": ImportRecord.Status.PENDING,
             "staging": staging_rel,
             "attempts": 0,
-            # Records the pre-crash_attempts worker wrote carry their crash
-            # count in attempts; max() lifts the persistent counter to it,
-            # so an errored record without the key keeps its budget too.
-            "crash_attempts": max(int(manifest.get("crash_attempts") or 0),
-                                  int(manifest.get("attempts") or 0)),
+            # The crash history carries over to the fresh run, so a
+            # payload that kills the worker cannot outrun the cap by
+            # re-uploading.
+            "crash_attempts": crash_history,
             "error": None,
             "completed_at": None,
         })
