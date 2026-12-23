@@ -240,8 +240,10 @@ only gates claimability, so a due retry claims at its capture's arrival
 slot.
 Admission bounds what one member can hold in that FIFO:
 `MAX_PENDING_JOBS` = `MAX_IMPORT_ITEMS` (5000) pending jobs — queued,
-running, and retry rows — across all their captures and imports. An
-admission that would pass the bound answers HTTP 429 and admits no work.
+running, and retry rows, plus jobs blocked with `llm-not-configured` (the
+worker re-claims them once the LLM is set) — across all their captures
+and imports. An admission that would pass the bound answers HTTP 429 and
+admits no work.
 A follow listing stops queueing at the bound; its unseen posts queue on a
 later cycle. An admitted import creates its jobs only when the worker runs
 it, so its whole item count counts against the bound from admission until
