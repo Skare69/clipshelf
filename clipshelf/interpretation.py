@@ -12,20 +12,15 @@ list_models() wrap it. Tests fake _urlopen instead of reaching further in;
 the worker owns retries and policy around post().
 """
 import base64
-import functools
-import http.client
 import io
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import tempfile
-import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 from PIL import Image, ImageOps
@@ -181,146 +176,14 @@ class _TransportError(InterpretationError):
         super().__init__(message)
 
 
-class _DeadlineConnection(http.client.HTTPConnection):
-    """HTTP transport under one absolute deadline.
-
-    DNS wait, address attempts, sends, and response reads share the budget.
-    The response wrapper also bounds proxy response headers.
-    A resolver thread can outlive the wait but cannot connect or send.
-    """
-
-    def __init__(self, *args, deadline, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._deadline = deadline
-        self._create_connection = self._connect_socket
-
-    def _remaining(self):
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("deadline exceeded")
-        return remaining
-
-    def _resolve(self, address, family=0, flags=0):
-        self._remaining()
-        box = []
-
-        def lookup():
-            try:
-                box.append(socket.getaddrinfo(
-                    *address, family, socket.SOCK_STREAM, 0, flags))
-            except BaseException as exc:  # re-raised on the caller thread
-                box.append(exc)
-
-        worker = threading.Thread(target=lookup, daemon=True)
-        worker.start()
-        worker.join(self._remaining())
-        self._remaining()
-        if not box:
-            raise TimeoutError("deadline exceeded")
-        if isinstance(box[0], BaseException):
-            raise box[0]
-        return box[0]
-
-    def _connect_socket(self, address, timeout, source_address=None):
-        infos = self._resolve(address)
-        error = None
-        for family, socktype, proto, _canonname, sockaddr in infos:
-            self._remaining()
-            sock = None
-            try:
-                sock = socket.socket(family, socktype, proto)
-                if source_address:
-                    # Resolve source hostnames within the same budget too.
-                    source = self._resolve(
-                        (source_address[0] or None, source_address[1]),
-                        family, socket.AI_PASSIVE)
-                    sock.bind(source[0][4])
-                sock.settimeout(self._remaining())
-                sock.connect(sockaddr)
-                sock.settimeout(self._remaining())
-                return sock
-            except OSError as exc:
-                error = exc
-                if sock is not None:
-                    sock.close()
-        self._remaining()
-        if error is not None:
-            raise error
-        raise OSError("getaddrinfo returns an empty list")
-
-    def send(self, data):
-        # Auto-connect must finish before the send timeout is calculated.
-        if self.sock is None:
-            if not self.auto_open:
-                raise http.client.NotConnected()
-            self.connect()
-        self.sock.settimeout(self._remaining())
-        super().send(data)
-
-    def response_class(self, sock, *args, **kwargs):
-        resp = http.client.HTTPResponse(sock, *args, **kwargs)
-        resp.fp = io.BufferedReader(
-            network._DeadlineIO(sock, resp.fp, self._deadline))
-        return resp
-
-
-class _DeadlineHTTPSConnection(_DeadlineConnection, http.client.HTTPSConnection):
-    """HTTPS transport with the same deadline for the tunnel and TLS."""
-
-    def connect(self):
-        # HTTPConnection.connect uses our resolver and response wrapper for
-        # CONNECT. Avoid HTTPSConnection.connect's stale TLS timeout.
-        http.client.HTTPConnection.connect(self)
-        self.sock.settimeout(self._remaining())
-        server_hostname = self._tunnel_host or self.host
-        self.sock = self._context.wrap_socket(
-            self.sock, server_hostname=server_hostname)
-        self.sock.settimeout(self._remaining())
-
-
-class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
-    """Opener handler that hands _request's deadline to the connection."""
-
-    def __init__(self, deadline):
-        super().__init__()
-        self._deadline = deadline
-
-    def http_open(self, req):
-        return self.do_open(functools.partial(_DeadlineConnection,
-                                              deadline=self._deadline), req)
-
-
-class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
-    """HTTPS twin of _DeadlineHTTPHandler."""
-
-    def __init__(self, deadline):
-        super().__init__()
-        self._deadline = deadline
-
-    def https_open(self, req):
-        return self.do_open(functools.partial(_DeadlineHTTPSConnection,
-                                              deadline=self._deadline), req,
-                            context=self._context)
-
-
-class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """Refuse every redirect before urllib reads its body or follows it."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        fp.close()
-        raise _TransportError("unreachable", detail="redirect refused")
-
-
 def _urlopen(req, timeout, deadline):
-    """Test seam with one deadline across HTTP(S) transport.
+    """Test seam: one network.open_trusted() call, kept for the test fakes.
 
     Connections bound DNS wait, TCP connect, proxy CONNECT, TLS, sends, and
-    response reads. The redirect handler refuses every target before a body read.
+    response reads; every redirect is refused before a body read. Tests fake
+    _urlopen instead of reaching further in.
     """
-    opener = urllib.request.build_opener(
-        _NoRedirects(), _DeadlineHTTPHandler(deadline),
-        _DeadlineHTTPSHandler(deadline))
-    return opener.open(req, timeout=timeout)
+    return network.open_trusted(req, timeout, deadline)
 
 
 def _request(method, url, key, payload, timeout):

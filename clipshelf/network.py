@@ -10,8 +10,13 @@ which bypasses Python's resolver) is forced through extractor_egress(): a
 loopback-only CONNECT proxy that applies the identical public-destination
 policy per tunnel and pins the upstream IP. Extractors receive it as a fixed
 --proxy argument; no ambient config, cookies, or env proxies are honored.
+
+The admin-configured LLM endpoint (clipshelf.interpretation) is a separate
+trust path: open_trusted() reuses the deadline transport without the
+public-destination policy, and refuses every redirect before a body read.
 """
 import contextlib
+import functools
 import http.client
 import io
 import ipaddress
@@ -22,11 +27,14 @@ import socketserver
 import ssl
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 
 __all__ = ["NetworkError", "Refused", "TooLarge", "fetch_public",
-           "resolve_public", "extractor_egress", "extractor_env"]
+           "open_trusted", "resolve_public", "RedirectRefused",
+           "extractor_egress", "extractor_env"]
 
 MAX_REDIRECTS = 10
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
@@ -80,6 +88,33 @@ def _assert_public_ip(text):
         raise Refused(f"non-public destination refused: {text[:64]}")
 
 
+def _resolve_threaded(getaddr, deadline):
+    """One getaddrinfo call in a daemon thread, bounded by deadline.
+
+    getaddrinfo has no timeout parameter, so the lookup runs in a daemon
+    thread and an overrunning lookup is abandoned when the budget is spent.
+    deadline is a time.monotonic() instant. Returns the getaddrinfo result;
+    raises TimeoutError when the budget is spent, passes other errors through.
+    Shared by resolve_public and the trusted-endpoint transport.
+    """
+    box = []
+
+    def _lookup():
+        try:
+            box.append(getaddr())
+        except BaseException as exc:    # re-raised on the waiting thread
+            box.append(exc)
+
+    worker = threading.Thread(target=_lookup, daemon=True)
+    worker.start()
+    worker.join(max(deadline - time.monotonic(), 0.0))
+    if not box:                 # lookup still running: budget spent
+        raise TimeoutError("deadline exceeded")
+    if isinstance(box[0], BaseException):
+        raise box[0]
+    return box[0]
+
+
 def resolve_public(host, port, deadline=None):
     """All SOCK_STREAM addresses for host; every one must be globally routable.
 
@@ -95,22 +130,9 @@ def resolve_public(host, port, deadline=None):
         if deadline is None:
             infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
         else:
-            box = []
-
-            def _lookup():
-                try:
-                    box.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
-                except BaseException as exc:    # re-raised on the waiting thread
-                    box.append(exc)
-
-            worker = threading.Thread(target=_lookup, daemon=True)
-            worker.start()
-            worker.join(max(deadline - time.monotonic(), 0.0))
-            if not box:                 # lookup still running: budget spent
-                raise TimeoutError("fetch exceeded time bound")
-            if isinstance(box[0], BaseException):
-                raise box[0]
-            infos = box[0]
+            infos = _resolve_threaded(
+                functools.partial(socket.getaddrinfo, host, port, 0,
+                                  socket.SOCK_STREAM), deadline)
     except socket.gaierror as exc:
         raise NetworkError(f"cannot resolve {host[:255]!r}: {exc}")
     except TimeoutError as exc:
@@ -354,6 +376,153 @@ def fetch_public(url, max_bytes=DEFAULT_MAX_BYTES, timeout=DEFAULT_TIMEOUT,
         finally:
             conn.close()
     raise NetworkError(f"more than {MAX_REDIRECTS} redirects")
+
+
+# ------------------------------------------- trusted endpoint transport
+# The admin-configured LLM endpoint (clipshelf.interpretation) is a separate
+# trust path from public fetch policy: no IP pinning and no destination
+# allow-list, but one absolute deadline across DNS, connect, TLS, sends, and
+# reads, and every redirect refused before a body read.
+
+class RedirectRefused(urllib.error.URLError):
+    """A redirect was refused before its body was read.
+
+    str() is the bare reason: URLError.__str__ would wrap it in
+    '<urlopen error ...>', and callers re-word the reason verbatim.
+    """
+
+    def __str__(self):
+        return str(self.reason)
+
+
+class _DeadlineConnection(http.client.HTTPConnection):
+    """HTTP transport under one absolute deadline.
+
+    DNS wait, address attempts, sends, and response reads share the budget.
+    The response wrapper also bounds proxy response headers.
+    A resolver thread can outlive the wait but cannot connect or send.
+    """
+
+    def __init__(self, *args, deadline, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+        self._create_connection = self._connect_socket
+
+    def _remaining(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline exceeded")
+        return remaining
+
+    def _resolve(self, address, family=0, flags=0):
+        self._remaining()
+        return _resolve_threaded(
+            functools.partial(socket.getaddrinfo, *address, family,
+                              socket.SOCK_STREAM, 0, flags),
+            self._deadline)
+
+    def _connect_socket(self, address, timeout, source_address=None):
+        infos = self._resolve(address)
+        error = None
+        for family, socktype, proto, _canonname, sockaddr in infos:
+            self._remaining()
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if source_address:
+                    # Resolve source hostnames within the same budget too.
+                    source = self._resolve(
+                        (source_address[0] or None, source_address[1]),
+                        family, socket.AI_PASSIVE)
+                    sock.bind(source[0][4])
+                sock.settimeout(self._remaining())
+                sock.connect(sockaddr)
+                sock.settimeout(self._remaining())
+                return sock
+            except OSError as exc:
+                error = exc
+                if sock is not None:
+                    sock.close()
+        self._remaining()
+        if error is not None:
+            raise error
+        raise OSError("getaddrinfo returns an empty list")
+
+    def send(self, data):
+        # Auto-connect must finish before the send timeout is calculated.
+        if self.sock is None:
+            if not self.auto_open:
+                raise http.client.NotConnected()
+            self.connect()
+        self.sock.settimeout(self._remaining())
+        super().send(data)
+
+    def response_class(self, sock, *args, **kwargs):
+        resp = http.client.HTTPResponse(sock, *args, **kwargs)
+        resp.fp = io.BufferedReader(_DeadlineIO(sock, resp.fp, self._deadline))
+        return resp
+
+
+class _DeadlineHTTPSConnection(_DeadlineConnection, http.client.HTTPSConnection):
+    """HTTPS transport with the same deadline for the tunnel and TLS."""
+
+    def connect(self):
+        # HTTPConnection.connect uses our resolver and response wrapper for
+        # CONNECT. Avoid HTTPSConnection.connect's stale TLS timeout.
+        http.client.HTTPConnection.connect(self)
+        self.sock.settimeout(self._remaining())
+        server_hostname = self._tunnel_host or self.host
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=server_hostname)
+        self.sock.settimeout(self._remaining())
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    """Opener handler that hands the request deadline to the connection."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req):
+        return self.do_open(functools.partial(_DeadlineConnection,
+                                              deadline=self._deadline), req)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS twin of _DeadlineHTTPHandler."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self._deadline = deadline
+
+    def https_open(self, req):
+        return self.do_open(functools.partial(_DeadlineHTTPSConnection,
+                                              deadline=self._deadline), req,
+                            context=self._context)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect before urllib reads its body or follows it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise RedirectRefused("redirect refused")
+
+
+def open_trusted(req, timeout, deadline):
+    """Open one request to the trusted endpoint under one absolute deadline.
+
+    The endpoint is admin-configured (clipshelf.interpretation), so this
+    applies no IP policy: DNS wait, TCP connect, proxy CONNECT, TLS, sends,
+    and response reads share the deadline, and every redirect is refused
+    before a body read (RedirectRefused). The caller bounds the response
+    body itself.
+    """
+    opener = urllib.request.build_opener(
+        _NoRedirects(), _DeadlineHTTPHandler(deadline),
+        _DeadlineHTTPSHandler(deadline))
+    return opener.open(req, timeout=timeout)
 
 
 # ------------------------------------------------- bounded extractor proxy

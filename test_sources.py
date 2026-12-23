@@ -2096,7 +2096,7 @@ def test_request_deadline_bounded_read():
     worker = threading.Thread(target=stalled_302)
     worker.start()
     try:
-        with mock.patch.object(interp.http.client.HTTPResponse, "read",
+        with mock.patch.object(net.http.client.HTTPResponse, "read",
                                side_effect=AssertionError("redirect body read")):
             try:
                 interp._request("POST", f"http://127.0.0.1:{port}/chat/completions",
