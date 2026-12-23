@@ -38,9 +38,11 @@ schedule.
      setting and its value. No record is created; the request's own transient
      spool is removed by the existing failure handler, so the spool count
      stops growing.
-- Replays (same digest) and requeues behave as before; the quota check runs
-  after the replay return and the rate-limit consume, so a quota refusal
-  spends no rate budget and no retained bytes.
+- Replays (same digest) and requeues behave as before. The quota check runs
+  after the replay return and the rate-limit consume. A replay spends no
+  rate budget and retains no bytes. A quota refusal spends one import count
+  and retains no bytes. The consume runs first because it sheds load before
+  the quota pass, which queries the import records of the user.
 
 ## Boundaries and error cases
 
