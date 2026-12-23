@@ -507,8 +507,11 @@ def requeue_errored_import(record, staging_rel):
     for the caller to unlink (the sweep only reaches manifest-named files),
     or None when the record is no longer errored — a concurrent upload
     re-queued it or the worker moved it — so the caller replays instead.
-    attempts reset with the fresh run; the destination and format stay as
-    admitted (the worker re-derives the format from the bytes)."""
+    attempts reset with the fresh run; the persistent crash counter
+    (crash_attempts, incremented only by worker recovery) carries over, so
+    a payload that kills the worker cannot outrun the cap by re-uploading.
+    The destination and format stay as admitted (the worker re-derives the
+    format from the bytes)."""
     with transaction.atomic():
         locked = ImportRecord.objects.select_for_update().get(pk=record.pk)
         manifest = dict(locked.manifest or {})

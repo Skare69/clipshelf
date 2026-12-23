@@ -2320,6 +2320,37 @@ class ImportTests(ApiTestCase):
         conflict = self._post_import(alice, content, collection=other)
         self.assertEqual(conflict.status_code, 409)
 
+    def test_reuploaded_worker_crash_import_keeps_crash_count(self):
+        # A payload whose processing kills the worker reaches the terminal
+        # error after MAX_ATTEMPTS abandoned runs. Re-uploading the same
+        # bytes re-queues the record with a fresh run counter but keeps the
+        # persistent crash count, so one more abandoned run ends it in
+        # error again instead of restarting the crash loop for free.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record = ImportRecord.objects.get()
+        # The shape worker recovery stores for an abandoned run at the cap.
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "worker stopped while processing"
+        record.manifest["attempts"] = Job.MAX_ATTEMPTS
+        record.manifest["crash_attempts"] = Job.MAX_ATTEMPTS
+        record.save(update_fields=["manifest"])
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
+        self.assertIsNone(record.manifest["error"])
+        self.assertEqual(record.manifest["attempts"], 0)
+        # The crash count survives the re-upload.
+        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS)
+        # One more abandoned run after the re-upload is terminal again.
+        record.update_manifest({"status": ImportRecord.Status.RUNNING})
+        worker._recover_abandoned()
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "error")
+        self.assertEqual(record.manifest["error"], "worker stopped while processing")
+        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS + 1)
+
     def test_import_concurrent_retry_reports_live_state(self):
         # Two retries of the same errored upload race: the winner re-queues
         # the record under the lock, the loser then sees it no longer

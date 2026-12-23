@@ -157,14 +157,23 @@ def _recover_abandoned():
         for record in models.ImportRecord.objects.filter(
                 manifest__status=models.ImportRecord.Status.RUNNING):
             attempts = int(record.manifest.get("attempts") or 0) + 1
-            if attempts >= models.Job.MAX_ATTEMPTS:
+            # crash_attempts counts abandoned runs across re-uploads:
+            # requeue_errored_import resets attempts for each fresh run but
+            # never touches crash_attempts, so a payload that kills the
+            # worker cannot buy a fresh crash budget per re-upload. max()
+            # keeps the attempts-based terminal for records written before
+            # crash_attempts existed.
+            crash_attempts = int(record.manifest.get("crash_attempts") or 0) + 1
+            if max(attempts, crash_attempts) >= models.Job.MAX_ATTEMPTS:
                 updates = {"status": models.ImportRecord.Status.ERROR,
                            "attempts": attempts,
+                           "crash_attempts": crash_attempts,
                            "completed_at": timezone.now().isoformat(),
                            "error": "worker stopped while processing"}
             else:
                 updates = {"status": models.ImportRecord.Status.PENDING,
-                           "attempts": attempts}
+                           "attempts": attempts,
+                           "crash_attempts": crash_attempts}
             record.update_manifest(updates)
             import_ids.append(record.id)
         return [job.id for job in jobs], import_ids

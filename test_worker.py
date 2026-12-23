@@ -549,11 +549,15 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
         fresh.refresh_from_db()
         self.assertEqual(
             (fresh.manifest["status"], fresh.manifest["attempts"]), ("pending", 1))
+        self.assertEqual(fresh.manifest["crash_attempts"], 1)
         near_limit.refresh_from_db()
         self.assertEqual(
             (near_limit.manifest["status"], near_limit.manifest["attempts"]),
             ("error", 5))
         self.assertEqual(near_limit.manifest["error"], "worker stopped while processing")
+        # The attempts-based terminal still fires for a legacy record whose
+        # crash_attempts counter starts fresh.
+        self.assertEqual(near_limit.manifest["crash_attempts"], 1)
 
     def test_disabled_user_pauses_without_processing(self):
         job = self.make_job()
