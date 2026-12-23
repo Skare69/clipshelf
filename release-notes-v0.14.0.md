@@ -145,7 +145,7 @@ Copy everything below this line into the release editor.
 - Cap waitress request body size at the import ceiling
 - Cap legacy seen and removed urls in imports
 - Match prompt text across joined line breaks in the material bound
-- Keep prompts the model read from slide or frame images, unless a foreign category label rides the capture (image text is not OCR-verified)
+- Keep prompts the model read from slide or frame images (image text is not OCR-verified); an image capture sends no category labels, so no foreign label can steer a prompt
 
 ## Changes
 
