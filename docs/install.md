@@ -66,8 +66,9 @@ runs `android-release` or `docker-publish` from the Actions tab. By GitHub's
 default, every account with write access to the repository can do both. The
 shared `wait-ci` gate then holds the run until `ci.yml` is green on the same
 commit on `main`. The `signed-apk` job in android-release and the `publish`
-job in docker-publish use the `release` environment. An approval there gates
-the signing key and the image push.
+job in docker-publish use the `release` environment. An approval gates the
+signed APK build and the release tags; the build job pushes an untagged
+digest before approval.
 
 Apply the release policy once, as the repository owner:
 
@@ -75,12 +76,16 @@ Apply the release policy once, as the repository owner:
    Environments → release. Each signed APK build and each image publish then
    waits for an approval before it starts. Until this step, the two release
    jobs run as before, with no approval wait.
-2. Restrict who can start a release: Settings → Actions → Policies. An actor
+2. Store the four CLIPSHELF_RELEASE_* secrets as environment secrets of
+   `release` and delete the repository copies. Repository secrets reach every
+   workflow in the repository. Environment secrets reach only the jobs that
+   name `release`, and step 1 makes those jobs wait for an approval.
+3. Restrict who can start a release: Settings → Actions → Policies. An actor
    allowlist for the two release workflows separates who writes code from
    who releases. Limiting repository write access works too.
-3. Restrict who can create release tags: Settings → Rules → Rulesets. Add a
+4. Restrict who can create release tags: Settings → Rules → Rulesets. Add a
    tag ruleset for `v*` that allows creation to trusted roles only.
-4. Restrict write access to the GHCR image: open the image page → Package
+5. Restrict write access to the GHCR image: open the image page → Package
    settings. GHCR has no immutable-tag option. A version tag such as `1.0.0`
    stays overwritable, so package write restriction is the available control.
 

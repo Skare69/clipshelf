@@ -47,7 +47,7 @@ jobs:
           for name in CLIPSHELF_RELEASE_KEYSTORE_BASE64 CLIPSHELF_RELEASE_STORE_PASSWORD \
                       CLIPSHELF_RELEASE_KEY_ALIAS CLIPSHELF_RELEASE_KEY_PASSWORD; do
             if [ -z "${!name}" ]; then
-              echo "::error::missing repository secret ${name} (required for release signing)"
+              echo "::error::missing release environment secret ${name} (required for release signing)"
               missing=1
             fi
           done
