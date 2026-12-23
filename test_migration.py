@@ -1045,6 +1045,78 @@ class BackupRestoreTests(MigrationMixin, TransactionTestCase):
             con.close()
         self.assertGreaterEqual(rows, 1)
 
+    def test_restore_revokes_live_cookie_and_token_sessions_on_real_schema(self):
+        """CLIP-321: the revocation SQL in restore names the real tables, so a
+        session that was live before the restore must fail auth afterward.
+        RestoreRevocationTests assert against hand-built tables; this round
+        trip runs the real login flow against the migrated schema and fails
+        when the restore SQL is removed or drifts from a schema rename."""
+        password = "correct horse battery staple 42!"
+        user = models.User.objects.create_user(
+            username="revoked", email="revoked@example.com", password=password)
+        EmailAddress.objects.create(
+            user=user, email=user.email, primary=True, verified=True)
+        # Real login flows: the browser form login issues the session cookie,
+        # the allauth app login issues the X-Session-Token.
+        cookie_client = Client()
+        cookie_client.get("/accounts/login/")
+        login_response = cookie_client.post(
+            "/accounts/login/",
+            data={
+                "login": user.email,
+                "password": password,
+                "csrfmiddlewaretoken": cookie_client.cookies[
+                    settings.CSRF_COOKIE_NAME].value,
+            },
+            HTTP_ORIGIN="http://testserver",
+        )
+        self.assertEqual(login_response.status_code, 302, login_response.content)
+        token_client = Client()
+        response = token_client.post(
+            "/_allauth/app/v1/auth/login",
+            data=json.dumps({"email": user.email, "password": password}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        token = response.json()["meta"]["session_token"]
+
+        # Both credentials authenticate /api/entries alone before the restore.
+        self.assertEqual(cookie_client.get("/api/entries").status_code, 200)
+        self.assertEqual(
+            token_client.get(
+                "/api/entries", headers={"x-session-token": token}).status_code,
+            200)
+
+        data_dir = self.tmp / "backup-data"
+        data_dir.mkdir()
+        target = self.tmp / "revoke-backup"
+        fresh = self.tmp / "fresh-data"
+        fresh_db = fresh / "db.sqlite3"
+        with override_settings(DATA_DIR=str(data_dir)):
+            call_command("backup", "--output", str(target), stdout=io.StringIO())
+        with override_settings(DATA_DIR=str(fresh),
+                               DATABASES={"default": {
+                                   "ENGINE": "django.db.backends.sqlite3",
+                                   "NAME": str(fresh_db)}}):
+            call_command("restore", "--input", str(target), stdout=io.StringIO())
+        # Production stops the app, restore swaps the database file, and the
+        # app serves the restored copy through fresh connections. Do the same
+        # here: override_settings(DATABASES=...) does not close the wrapper's
+        # open connection (Django marks DATABASES a complex override), so stop
+        # it explicitly and publish the restored file into the live path.
+        connections.close_all()
+        live_db = Path(connections["default"].settings_dict["NAME"])
+        for suffix in ("-wal", "-shm"):
+            Path(str(live_db) + suffix).unlink(missing_ok=True)
+        shutil.copyfile(fresh_db, live_db)
+        self.assertEqual(
+            cookie_client.get("/api/entries").status_code, 401,
+            "the restored snapshot must not revive the cookie session")
+        self.assertEqual(
+            token_client.get(
+                "/api/entries", headers={"x-session-token": token}).status_code,
+            401, "the restored snapshot must not revive the X-Session-Token")
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_backup_directory_and_snapshot_are_private_under_default_umask(self):
         """Under umask 0022 the backup directory is 0700 and db.sqlite3 0600:
