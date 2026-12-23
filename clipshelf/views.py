@@ -967,10 +967,11 @@ def api_import(request):
             # reaches files a record names.
             old_staging = services.requeue_errored_import(existing, rel_path)
             if old_staging is None:
-                # A concurrent retry re-queued the record, or the worker
-                # moved it, after the status read above: `existing` is a
-                # stale snapshot that would answer the old error for a
-                # queued import. Re-read and replay the live state.
+                # The record must replay: a concurrent retry re-queued it
+                # or the worker moved it after the status read above (the
+                # stale `existing` snapshot would answer the old error for
+                # a queued import), or its crash budget is spent and the
+                # stored error stands. Re-read and replay the live state.
                 existing.refresh_from_db()
                 return _import_replay(existing, spooled)
             old_path = (Path(root) / str(old_staging)).resolve()

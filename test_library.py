@@ -2320,43 +2320,45 @@ class ImportTests(ApiTestCase):
         conflict = self._post_import(alice, content, collection=other)
         self.assertEqual(conflict.status_code, 409)
 
-    def test_reuploaded_worker_crash_import_keeps_crash_count(self):
-        # A payload whose processing kills the worker reaches the terminal
-        # error after MAX_ATTEMPTS abandoned runs. Re-uploading the same
-        # bytes re-queues the record with a fresh run counter but keeps the
-        # persistent crash count, so one more abandoned run ends it in
-        # error again instead of restarting the crash loop for free.
+    def test_reuploaded_capped_crash_import_replays_stored_error(self):
+        # A record the worker crash cap ended must not buy one more crash
+        # per re-upload: every further crash stops capture processing for
+        # all users. Re-uploading the same bytes replays the stored error
+        # and leaves the record errored.
         alice = self._login(self.alice)
         content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
         self.assertEqual(self._post_import(alice, content).status_code, 201)
         record = ImportRecord.objects.get()
+        old_staging = record.manifest["staging"]
+        staging = os.path.join(os.path.realpath(self._data_dir()), "staging")
         # The shape worker recovery stores for an abandoned run at the cap.
         record.manifest["status"] = "error"
         record.manifest["error"] = "worker stopped while processing"
         record.manifest["attempts"] = Job.MAX_ATTEMPTS
         record.manifest["crash_attempts"] = Job.MAX_ATTEMPTS
         record.save(update_fields=["manifest"])
-        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        retry = self._post_import(alice, content)
+        self.assertEqual(retry.status_code, 200)
+        payload = retry.json()["import"]
+        self.assertEqual(payload["id"], str(record.id))
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["error"], "worker stopped while processing")
         record.refresh_from_db()
-        self.assertEqual(record.manifest["status"], "pending")
-        self.assertIsNone(record.manifest["error"])
-        self.assertEqual(record.manifest["attempts"], 0)
-        # The crash count survives the re-upload.
-        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS)
-        # One more abandoned run after the re-upload is terminal again.
-        record.update_manifest({"status": ImportRecord.Status.RUNNING})
-        worker._recover_abandoned()
-        record.refresh_from_db()
+        # The record stayed errored: no requeue, no fresh crash budget.
         self.assertEqual(record.manifest["status"], "error")
         self.assertEqual(record.manifest["error"], "worker stopped while processing")
-        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS + 1)
+        self.assertEqual(record.manifest["attempts"], Job.MAX_ATTEMPTS)
+        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS)
+        self.assertEqual(record.manifest["staging"], old_staging)
+        # The re-spooled copy was discarded; the record still owns its spool.
+        self.assertEqual(os.listdir(staging), [os.path.basename(old_staging)])
 
-    def test_reuploaded_legacy_crash_import_carries_crash_count(self):
+    def test_reuploaded_legacy_capped_crash_import_replays_stored_error(self):
         # The pre-crash_attempts worker wrote only attempts. The exact
         # record the crash-cap acceptance names — error "worker stopped
-        # while processing" at the cap, no crash_attempts key — must keep
-        # its crash count through a same-bytes re-upload, so one more
-        # abandoned run ends it in error again.
+        # while processing" at the cap, no crash_attempts key — must not
+        # buy one more crash per re-upload either: its attempts value is
+        # its crash history, so the re-upload replays the stored error.
         alice = self._login(self.alice)
         content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
         self.assertEqual(self._post_import(alice, content).status_code, 201)
@@ -2366,20 +2368,39 @@ class ImportTests(ApiTestCase):
         record.manifest["attempts"] = Job.MAX_ATTEMPTS
         record.save(update_fields=["manifest"])
         self.assertNotIn("crash_attempts", record.manifest)
+        retry = self._post_import(alice, content)
+        self.assertEqual(retry.status_code, 200)
+        payload = retry.json()["import"]
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["error"], "worker stopped while processing")
+        record.refresh_from_db()
+        # The refusal ran before the lift: the record keeps its legacy
+        # shape and its stored error, and no crash budget was minted.
+        self.assertEqual(record.manifest["status"], "error")
+        self.assertEqual(record.manifest["error"], "worker stopped while processing")
+        self.assertEqual(record.manifest["attempts"], Job.MAX_ATTEMPTS)
+        self.assertNotIn("crash_attempts", record.manifest)
+
+    def test_reuploaded_below_cap_legacy_import_carries_crash_count(self):
+        # Below the cap the requeue still works, and the lift carries the
+        # legacy abandoned-run history into crash_attempts: this record
+        # errored normally after 3 abandoned runs, so only 2 more crashes
+        # may end it, not a fresh 5.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record = ImportRecord.objects.get()
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "old failure"
+        record.manifest["attempts"] = 3
+        record.save(update_fields=["manifest"])
         self.assertEqual(self._post_import(alice, content).status_code, 201)
         record.refresh_from_db()
         self.assertEqual(record.manifest["status"], "pending")
         self.assertIsNone(record.manifest["error"])
         self.assertEqual(record.manifest["attempts"], 0)
-        # The re-upload lifts the persistent counter to the legacy
-        # attempts value instead of dropping the crash history.
-        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS)
-        # One more abandoned run after the re-upload is terminal again.
-        record.update_manifest({"status": ImportRecord.Status.RUNNING})
-        worker._recover_abandoned()
-        record.refresh_from_db()
-        self.assertEqual(record.manifest["status"], "error")
-        self.assertEqual(record.manifest["error"], "worker stopped while processing")
+        # The lift carried the legacy crash history below the cap.
+        self.assertEqual(record.manifest["crash_attempts"], 3)
 
     def test_reuploaded_import_keeps_crash_count_above_reset_attempts(self):
         # A re-upload resets attempts to 0, so a carried crash counter can
