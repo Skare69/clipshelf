@@ -1219,6 +1219,25 @@ def prop_prompts_bound_images(rng):
         assert all(w.startswith("prompt not in the material") for w in warnings), warnings
 
 
+def prop_foreign_labels(rng):
+    """_foreign_labels returns exactly the whitespace-folded allowed_categories
+    labels the whitespace-folded material never holds (CLIP-260)."""
+    words = ["alpha", "Beta", "gamma delta", "Epsilon", "zeta", "eta theta"]
+    for _ in range(RUNS):
+        material = " ".join(rng.choice(words) for _ in range(rng.randint(0, 12)))
+        state = {"url": "https://example.com/p", "title": "t", "description": "",
+                 "page_text": material, "links": [],
+                 "allowed_categories": (rng.sample(words, rng.randint(0, len(words)))
+                                        + [f"canary-{rng.randint(0, 999)}"])}
+        blob = " ".join(material.split()).casefold()
+        expected = sorted({" ".join(str(c).split()).casefold()
+                           for c in state["allowed_categories"]
+                           if " ".join(str(c).split()).casefold()
+                           and " ".join(str(c).split()).casefold() not in blob})
+        got = sorted(interpretation._foreign_labels(state))
+        assert got == expected, (got, expected)
+
+
 PROPERTIES = [
     ("norm", prop_norm),
     ("legacy_media_path", prop_legacy_media_path),
@@ -1231,6 +1250,7 @@ PROPERTIES = [
     ("validated", prop_validated),
     ("prompts_bound", prop_prompts_bound),
     ("prompts_bound_images", prop_prompts_bound_images),
+    ("foreign_labels", prop_foreign_labels),
     ("validate_url", prop_validate_url),
     ("url_form_case", prop_url_form_case),
     ("url_admission_control_free", prop_url_admission_control_free),
