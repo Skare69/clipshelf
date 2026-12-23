@@ -488,9 +488,11 @@ def changed_targets(base_ref):
 
 def changed_lines(base_ref):
     """New-side changed line ranges (inclusive, per file) vs base_ref, read
-    from the same merge-base diff changed_targets uses (--unified=0). Files
-    deleted or content-unchanged vs the base hold no ranges, so a delta run
-    keeps only in-scope modules with lines to mutate."""
+    from the same merge-base diff changed_targets uses (--unified=0). A file
+    added in the range has no old side ('--- /dev/null') and holds its full
+    new-side extent; files deleted or content-unchanged vs the base hold no
+    ranges, so a delta run keeps only in-scope modules with lines to
+    mutate."""
     out = subprocess.run(["git", "diff", "--unified=0", f"{base_ref}...HEAD"],
                          cwd=REPO, capture_output=True, text=True, check=True)
     ranges = {}
@@ -499,7 +501,7 @@ def changed_lines(base_ref):
     for line in out.stdout.splitlines():
         if line.startswith("diff --git "):
             rel, saw_minus = None, False
-        elif line.startswith("--- ") and line != "--- /dev/null":
+        elif line.startswith("--- "):  # '--- /dev/null' too: an added file
             saw_minus = True
         elif saw_minus and line.startswith("+++ b/"):
             rel, saw_minus = line[6:], False
@@ -881,6 +883,10 @@ def self_check():
     for rel, text in files.items():  # every module changes; one module is deleted
         (fake_repo / rel).write_text(text + "DELTA = 2\n", encoding="utf-8")
     (fake_repo / "clipshelf" / "gone.py").unlink()
+    (fake_repo / "clipshelf" / "newmod.py").write_text(  # added module: no base side
+        "LIMIT = 3\nDELTA = 9\n", encoding="utf-8")
+    subprocess.run(["git", "add", "clipshelf/newmod.py"], cwd=fake_repo,
+                   check=True, capture_output=True)  # commit -a skips new files
     subprocess.run(["git", *git_id, "commit", "-aqm", "head"], cwd=fake_repo,
                    check=True, capture_output=True)
     outside = ws.parent / "x.py"
@@ -894,19 +900,23 @@ def self_check():
             seen.append(source.read_bytes()), envs.append(dict(env)), (0, ""))[2]
         REPO, TEMP_ROOT = fake_repo, ws.parent / "runs"
         scope = changed_targets("base")
-        assert set(scope) == {"clipshelf/lib.py", "scripts/lock_deps.py",
+        assert set(scope) == {"clipshelf/lib.py", "clipshelf/newmod.py",
+                              "scripts/lock_deps.py",
                               "deploy/check_build_tools.py",
                               "check_licenses.py"}, scope
         lines = changed_lines("base")
         assert all(lines.get(t) for t in scope), (lines, scope)
         assert lines["mod.py"] == [(3, 3)], lines["mod.py"]
+        assert lines["clipshelf/newmod.py"] == [(1, 2)], lines["clipshelf/newmod.py"]
         assert "clipshelf/gone.py" not in lines, lines  # deleted: no +++ side
         args = argparse.Namespace(diff=None, lines="base", targets=None, timeout=60,
                                   max_mutants=0, fail_under=0)
         logs = []
         assert run(args, logs.append) == 0, logs  # delta gate over the fake repo
+        assert not any("no changed lines" in line for line in logs), logs
         delta = [line.split()[1] for line in logs if line.startswith("[")]
         assert set(delta) == {"check_licenses.py:2", "clipshelf/lib.py:2",
+                              "clipshelf/newmod.py:1", "clipshelf/newmod.py:2",
                               "deploy/check_build_tools.py:2",
                               "scripts/lock_deps.py:2"}, delta
         for site in delta:  # every reported site sits on a changed line
