@@ -508,7 +508,8 @@ def requeue_errored_import(record, staging_rel):
     or None when the record is no longer errored — a concurrent upload
     re-queued it or the worker moved it — so the caller replays instead.
     attempts reset with the fresh run; the persistent crash counter
-    (crash_attempts, incremented only by worker recovery) carries over, so
+    (crash_attempts, incremented only by worker recovery) carries over,
+    lifted to attempts for records the pre-crash_attempts worker wrote, so
     a payload that kills the worker cannot outrun the cap by re-uploading.
     The destination and format stay as admitted (the worker re-derives the
     format from the bytes)."""
@@ -522,6 +523,11 @@ def requeue_errored_import(record, staging_rel):
             "status": ImportRecord.Status.PENDING,
             "staging": staging_rel,
             "attempts": 0,
+            # Records the pre-crash_attempts worker wrote carry their crash
+            # count in attempts; max() lifts the persistent counter to it,
+            # so an errored record without the key keeps its budget too.
+            "crash_attempts": max(int(manifest.get("crash_attempts") or 0),
+                                  int(manifest.get("attempts") or 0)),
             "error": None,
             "completed_at": None,
         })

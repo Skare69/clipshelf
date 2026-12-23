@@ -2351,6 +2351,36 @@ class ImportTests(ApiTestCase):
         self.assertEqual(record.manifest["error"], "worker stopped while processing")
         self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS + 1)
 
+    def test_reuploaded_legacy_crash_import_carries_crash_count(self):
+        # The pre-crash_attempts worker wrote only attempts. The exact
+        # record the crash-cap acceptance names — error "worker stopped
+        # while processing" at the cap, no crash_attempts key — must keep
+        # its crash count through a same-bytes re-upload, so one more
+        # abandoned run ends it in error again.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record = ImportRecord.objects.get()
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "worker stopped while processing"
+        record.manifest["attempts"] = Job.MAX_ATTEMPTS
+        record.save(update_fields=["manifest"])
+        self.assertNotIn("crash_attempts", record.manifest)
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
+        self.assertIsNone(record.manifest["error"])
+        self.assertEqual(record.manifest["attempts"], 0)
+        # The re-upload lifts the persistent counter to the legacy
+        # attempts value instead of dropping the crash history.
+        self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS)
+        # One more abandoned run after the re-upload is terminal again.
+        record.update_manifest({"status": ImportRecord.Status.RUNNING})
+        worker._recover_abandoned()
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "error")
+        self.assertEqual(record.manifest["error"], "worker stopped while processing")
+
     def test_import_concurrent_retry_reports_live_state(self):
         # Two retries of the same errored upload race: the winner re-queues
         # the record under the lock, the loser then sees it no longer
