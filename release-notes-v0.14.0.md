@@ -9,7 +9,7 @@ e0510a6, and 8732c62. The extract wording comes from 7ec562d. The rate
 limit wording comes from 57ce97e. The restore, tab, prompt-binding, and
 token bullets follow 5cc544d, 3972ebc, 1ba457c, and 6b24c08.
 
-Snapshot: origin/main at 5cc544d3f095cd6241a465f3266329b82485704d.
+Snapshot: origin/main at 7594a4d0c221d9e516b489f55c3168dac092febd.
 
 Do not paste these preview bullets:
 
@@ -37,8 +37,9 @@ twice (cf8414b and 7ec562d carry the same subject). The curated notes
 merge it with the refusal report into one bullet. The preview also
 lists release-note and gate meta bullets (the mutation floor changes
 a40d643 and d06e397, the release-note fixes a65c4ad, 57ce97e, 0440830,
-and 1dc5805, and the robolectric cache changes d6ee352 and 285e3d0).
-The curated notes below carry none of them.
+and 1dc5805, and the robolectric cache changes d6ee352 and 285e3d0),
+and the duplicate claim-order test module drop 536f8b5. The curated
+notes below carry none of them.
 
 The notes claim no GitHub URL identity behavior. Repeated or
 differently capitalized GitHub URLs were recognized as one URL in
@@ -51,6 +52,8 @@ Copy everything below this line into the release editor.
 
 ## Bug fixes
 
+- Make the whatsapp export close button stop a running export
+- Claim worker jobs in arrival order so the shared FIFO holds
 - A backup restore now expires existing sessions, so revoked access
   cannot return through a restored session. Memberships removed and
   accounts disabled after the backup come back. Re-apply the removals
@@ -132,6 +135,7 @@ Copy everything below this line into the release editor.
 
 ## Changes
 
+- Pin the worker claim order in test_worker.py
 - State the release image verification scope
 - Tag the release image only after both platforms verify the pushed digest
 - Note the pending-job bound upgrade gap
