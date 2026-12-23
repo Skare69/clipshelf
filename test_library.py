@@ -2381,6 +2381,49 @@ class ImportTests(ApiTestCase):
         self.assertEqual(record.manifest["status"], "error")
         self.assertEqual(record.manifest["error"], "worker stopped while processing")
 
+    def test_reuploaded_import_keeps_crash_count_above_reset_attempts(self):
+        # A re-upload resets attempts to 0, so a carried crash counter can
+        # be larger than the fresh attempts value. The max() lift in
+        # requeue_errored_import must keep the counter: reading the wrong
+        # manifest key or dropping the carried value would hand the payload
+        # a fresh crash budget on every re-upload.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record = ImportRecord.objects.get()
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "worker stopped while processing"
+        record.manifest["attempts"] = 0
+        record.manifest["crash_attempts"] = 3
+        record.save(update_fields=["manifest"])
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
+        self.assertEqual(record.manifest["attempts"], 0)
+        # The carried counter survives the attempts reset.
+        self.assertEqual(record.manifest["crash_attempts"], 3)
+
+    def test_reuploaded_errored_import_without_counters_starts_at_zero(self):
+        # An errored record that no worker run ever touched — neither
+        # attempts nor crash_attempts in the manifest, the case for a
+        # record that failed validation before any run — must re-queue
+        # with a crash counter of 0, not 1: a phantom first crash would
+        # spend one crash of the budget before the payload runs.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one", "url": "https://example.com/clip-one"}]).encode()
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record = ImportRecord.objects.get()
+        self.assertNotIn("attempts", record.manifest)
+        self.assertNotIn("crash_attempts", record.manifest)
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "rejected before the first run"
+        record.save(update_fields=["manifest"])
+        self.assertEqual(self._post_import(alice, content).status_code, 201)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
+        self.assertEqual(record.manifest["attempts"], 0)
+        self.assertEqual(record.manifest["crash_attempts"], 0)
+
     def test_import_concurrent_retry_reports_live_state(self):
         # Two retries of the same errored upload race: the winner re-queues
         # the record under the lock, the loser then sees it no longer
