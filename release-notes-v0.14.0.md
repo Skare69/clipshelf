@@ -45,8 +45,9 @@ none of them.
 
 The notes claim no GitHub URL identity behavior. Repeated or
 differently capitalized GitHub URLs were recognized as one URL in
-v0.13.1 (24955dd). No commit after v0.13.1 touches
-clipshelf/interpretation.py lines 740-800.
+v0.13.1 (24955dd). No commit after v0.13.1 touches the url identity
+functions _url_identity and _fetch_candidates in
+clipshelf/interpretation.py.
 
 Copy everything below this line into the release editor.
 
