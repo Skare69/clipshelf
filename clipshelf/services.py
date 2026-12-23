@@ -8,6 +8,7 @@ transactions, recheck the current account/destination, never move committed
 contributions, and keep the last good findings when reprocessing fails.
 """
 import hashlib
+import json
 import logging
 import os
 import re
@@ -21,6 +22,9 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+# The public allauth ratelimit wrapper cannot take an explicit limit config;
+# the internal consume (same machinery as admin reauthentication) can.
+from allauth.core.internal import ratelimit
 from clipshelf import acquisition, asset_files, interpretation, judgment, lib, publication, transcription
 from clipshelf.interpretation import GuardrailBlocked
 from clipshelf.lib import _str
@@ -388,13 +392,60 @@ def import_for_request(user, request_id, input_digest, collection):
 
 def _staging_finished_at(completed_at, created_at):
     """Completion time of a finished import; rows predating the policy fall
-    back to their upload time. Local copy of the worker's rule (services
-    never imports clipshelf.worker)."""
+    back to their upload time. The one completion-time rule:
+    staging_quota_room here and the worker's staging sweep
+    (worker._staging_sweep_candidates) both read it through
+    clipshelf.services."""
     parsed = (parse_datetime(completed_at)
               if isinstance(completed_at, str) else None)
     if parsed is None:
         return created_at
     return parsed if timezone.is_aware(parsed) else timezone.make_aware(parsed)
+
+
+STAGING_SUBDIR = "staging"
+
+
+def staging_spool_file(path):
+    """The one spool containment rule: resolve `path` (a manifest value or a
+    path fragment relative to DATA_DIR) against DATA_DIR and return the
+    resolved path when it is a regular file strictly inside
+    DATA_DIR/staging, else None. staging_quota_room, admit_upload,
+    discard_spool and the worker's upload sweep all qualify spool paths
+    through this one function; no caller keeps its own copy of the rule."""
+    if not path or not isinstance(path, (str, Path)):
+        return None
+    root = (Path(settings.DATA_DIR) / STAGING_SUBDIR).resolve()
+    resolved = (Path(settings.DATA_DIR) / path).resolve()
+    if resolved.is_relative_to(root) and resolved != root and resolved.is_file():
+        return resolved
+    return None
+
+
+def new_import_spool():
+    """Reserve a fresh upload spool: ensure DATA_DIR/staging exists and
+    return (manifest_rel, absolute_path) for a not-yet-written file named
+    staging/import-<hex>.json. The record admitted for it owns the path via
+    manifest["staging"]; an upload that never commits unlinks it."""
+    os.makedirs(Path(settings.DATA_DIR) / STAGING_SUBDIR, exist_ok=True)
+    rel = f"{STAGING_SUBDIR}/import-{uuid.uuid4().hex}.json"
+    return rel, os.path.join(settings.DATA_DIR, rel)
+
+
+def discard_spool(path):
+    """Unlink one spool file after re-qualifying it through the containment
+    rule; returns True when a file was removed. Every spool no record
+    committed goes through here (replay discard, refused upload, parse
+    error, replaced requeue spool, quota eviction), so nothing outside
+    DATA_DIR/staging is ever unlinked."""
+    spool = staging_spool_file(path)
+    if spool is None:
+        return False
+    try:
+        os.remove(spool)
+    except OSError:
+        return False
+    return True
 
 
 def staging_quota_room(user, incoming_bytes):
@@ -410,7 +461,6 @@ def staging_quota_room(user, incoming_bytes):
     completed_at): a done manifest can be many MB, so the check never
     transfers or decodes one in full."""
     quota = settings.CLIPSHELF_MAX_IMPORT_STAGING_BYTES
-    root = (Path(settings.DATA_DIR) / "staging").resolve()
     finished = (ImportRecord.Status.DONE, ImportRecord.Status.ERROR)
     spools = {}
     rows = (
@@ -423,8 +473,8 @@ def staging_quota_room(user, incoming_bytes):
     for rel, status, completed_at, created_at in rows:
         if not isinstance(rel, str) or not rel:
             continue
-        path = (Path(settings.DATA_DIR) / rel).resolve()
-        if not (path.is_relative_to(root) and path != root and path.is_file()):
+        path = staging_spool_file(rel)
+        if path is None:
             continue
         entry = spools.get(path)
         if entry is None:
@@ -451,11 +501,7 @@ def staging_quota_room(user, incoming_bytes):
         for entry in oldest:
             if total + incoming_bytes <= quota:
                 break
-            try:
-                entry["path"].unlink()
-            except (FileNotFoundError, OSError):
-                pass
-            else:
+            if discard_spool(entry["path"]):
                 total -= entry["size"]
     return total + incoming_bytes <= quota
 
@@ -549,6 +595,149 @@ def requeue_errored_import(record, staging_rel):
         locked.manifest = manifest
         locked.save(update_fields=["manifest"])
     return old_staging
+
+
+# Browser export must carry media/data only — never session material or tool options.
+_BANNED_IMPORT_KEYS = {
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "sessionid",
+    "options",
+    "path",
+}
+
+MAX_IMPORT_DEPTH = 12
+
+
+def _scan_import_keys(node, depth=0):
+    """Browser-export key screen (moved from the view it used to guard):
+    refuse uploads whose JSON carries session/credential material or
+    unknown tool options at any depth, and cap nesting. Raises
+    ValidationError; api_guard maps it to a 400 with the same detail the
+    view's ApiError used to carry."""
+    if depth > MAX_IMPORT_DEPTH:
+        raise ValidationError("export nesting exceeds the supported depth")
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if str(key).lower() in _BANNED_IMPORT_KEYS:
+                raise ValidationError(f"export must not contain {key!r}")
+            _scan_import_keys(value, depth + 1)
+    elif isinstance(node, list):
+        for value in node:
+            _scan_import_keys(value, depth + 1)
+
+
+class ImportAdmission:
+    """Typed outcome of admit_upload. kind is "replay" (the upload repeats an
+    already-admitted record; the caller discards its fresh spool and serves
+    the record's receipt), "requeued" (an errored record moved back to
+    pending on the fresh spool) or "admitted" (new record created); record
+    is the ImportRecord the kind answers with."""
+
+    __slots__ = ("kind", "record")
+
+    def __init__(self, kind, record):
+        self.kind = kind
+        self.record = record
+
+
+def admit_upload(request, user, request_id, input_digest, collection,
+                 staging_rel, upload_bytes):
+    """The one ordered admission path for a spooled upload: digest replay
+    lookup, rate budget, staging quota, element budget and shape parse, then
+    the errored-record re-queue or the new-record admission — the order the
+    view's comments used to enforce, stated here in code. Raises
+    ValidationError: code="rate_limited", code="staging_quota" and
+    code="job_budget" map to HTTP 429 in the view, code="conflict" maps to
+    409 through api_guard, the parser's shape errors map to 400. `request_id`
+    is the parsed client UUID; `upload_bytes` is the spooled size the quota
+    counts. Returns an ImportAdmission; the caller still owns the fresh
+    spool file and unlinks it unless the admission commits."""
+    from clipshelf import imports  # engine cycle: clipshelf.imports imports services
+
+    # Upload retry identity is the file digest, not the request id alone;
+    # every previously accepted request id is durably bound to its record.
+    existing = import_for_request(user, request_id, input_digest, collection)
+    requeue = (
+        existing is not None
+        and (existing.manifest or {}).get("status") == ImportRecord.Status.ERROR
+    )
+    if existing is not None and not requeue:
+        return ImportAdmission("replay", existing)
+
+    # New work only: a first admission or an errored record's re-run queues
+    # one job per URL-only item the worker interprets on the operator's LLM
+    # key, so it spends the per-user budget here, after the digest replay
+    # above. A resend of an accepted import replays without spending, so the
+    # outbox retry of a timed-out upload cannot drive the replay into a 429.
+    allowed = ratelimit.consume(
+        request,
+        app="clipshelf",
+        action="import",
+        config={"import": getattr(
+            settings, "CLIPSHELF_IMPORT_RATE", "10/h/user")},
+        user=user,
+    )
+    if not allowed:
+        raise ValidationError(
+            "too many imports; try again soon", code="rate_limited")
+
+    # Retained spool JSON accumulates per user; refuse an upload that would
+    # push that user's spools past the quota. It runs after the replay return
+    # and the rate consume — a replay spends no budget and grows no retention
+    # — and the caller unlinks the transient spool on every refusal, so a
+    # refusal retains no bytes.
+    if not staging_quota_room(user, upload_bytes):
+        raise ValidationError(
+            f"staging quota exceeded: retained import uploads pass "
+            f"CLIPSHELF_MAX_IMPORT_STAGING_BYTES "
+            f"({settings.CLIPSHELF_MAX_IMPORT_STAGING_BYTES} bytes per user)",
+            code="staging_quota")
+
+    with open(os.path.join(settings.DATA_DIR, staging_rel), "rb") as fh:
+        imports.check_element_budget(fh)
+        fh.seek(0)
+        try:
+            data = json.load(fh)
+        except (ValueError, RecursionError):
+            raise ValidationError("file is not valid JSON")
+    # The engine's parser is the one shape authority: admission raises the
+    # same rejections the worker would, and api_guard maps them to a 400 the
+    # uploader sees instead of a later failure with no entries.
+    fmt, args = imports.parse_upload(data)
+    _scan_import_keys(data)
+
+    if requeue:
+        # A re-run passes the same bound as a new record (new records check
+        # inside admit_import): the errored run's jobs sit in the pending
+        # count and its whole item count counts again, so a giant errored
+        # import re-runs only after the backlog drains.
+        ensure_job_budget(user, len(args["items"]))
+        # An errored import no longer blocks its bytes: the validated
+        # re-upload moves the record back to pending on this fresh spool and
+        # the worker runs it again. The re-queue runs after the checks above,
+        # so a 400 keeps the stored error intact instead of leaving a pending
+        # record whose spool the caller unlinks. The replaced spool is
+        # unlinked here: the sweep only reaches files a record names.
+        old_staging = requeue_errored_import(existing, staging_rel)
+        if old_staging is None:
+            # A concurrent retry re-queued the record, or the worker moved
+            # it, after the status read above: `existing` is a stale snapshot
+            # that would answer the old error for a queued import. Re-read
+            # and replay the live state.
+            existing.refresh_from_db()
+            return ImportAdmission("replay", existing)
+        discard_spool(old_staging)
+        return ImportAdmission("requeued", existing)
+
+    record, created = admit_import(
+        user, request_id, input_digest, collection, staging_rel, fmt,
+        item_count=len(args["items"]))
+    if not created:
+        return ImportAdmission("replay", record)
+    return ImportAdmission("admitted", record)
 
 
 # ---------------------------------------------------------------------------

@@ -30,7 +30,6 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
 
 from clipshelf import (
     acquisition,
@@ -531,16 +530,6 @@ def _run_source(source, say=None):
 # once on staging_cleanup_candidates. Nothing here deletes anything.
 
 
-def _staging_finished_at(manifest, created_at):
-    """Completion time of a finished import; rows predating the policy fall
-    back to their upload time."""
-    finished = manifest.get("completed_at")
-    parsed = parse_datetime(finished) if isinstance(finished, str) else None
-    if parsed is None:
-        return created_at
-    return parsed if timezone.is_aware(parsed) else timezone.make_aware(parsed)
-
-
 def _staging_sweep_candidates(manifest_paths, accepts, now=None):
     """Shared ImportRecord staging-retention rule.
 
@@ -565,7 +554,8 @@ def _staging_sweep_candidates(manifest_paths, accepts, now=None):
                 continue
             claims.setdefault(path, []).append(
                 (manifest.get("status"),
-                 _staging_finished_at(manifest, record.created_at)))
+                 services._staging_finished_at(
+                     manifest.get("completed_at"), record.created_at)))
     return sorted(
         path for path, owners in claims.items()
         if all(status in finished for status, _ in owners)
@@ -578,10 +568,9 @@ def _upload_staging_cleanup_candidates(now=None):
     directory, so a file no record names is unreachable; paths must be files
     under DATA_DIR/staging.
     """
-    root = (Path(settings.DATA_DIR) / "staging").resolve()
     return _staging_sweep_candidates(
         lambda manifest: [manifest.get("staging")],
-        lambda path: path.is_relative_to(root) and path != root and path.is_file(),
+        lambda path: services.staging_spool_file(path) is not None,
         now=now)
 
 

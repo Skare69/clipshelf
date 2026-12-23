@@ -249,7 +249,8 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
 
 # --- Per-user request budgets: env-overridable rate limits ---
 # Six views spend a per-user budget through allauth's ratelimit machinery
-# (allauth.core.internal.ratelimit, consumed in clipshelf/views.py). The
+# (allauth.core.internal.ratelimit, consumed in clipshelf/services.py by
+# admit_upload and by five views in clipshelf/views.py). The
 # values are allauth rate strings "count/period/user". Blank behaves as
 # unset: compose.yaml passes "" when the .env omits it. Deliberately
 # stricter than allauth's parser: "30/h" (per-IP) and "ip"/"key" scopes are

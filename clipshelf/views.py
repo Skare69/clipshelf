@@ -7,7 +7,6 @@ maintained allauth session token); proxy/forwarded headers are never read.
 """
 
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -63,24 +62,12 @@ DEFAULT_PAGE = 50
 MAX_PAGE = 500
 MAX_NAME_LEN = 200
 MAX_ROSTER = 500                 # member rows the detail endpoint returns
-MAX_IMPORT_DEPTH = 12
 MAX_IMPORT_RECEIPT_URLS = 20
 FEED_DEFAULT_LIMIT = 100
 FEED_MAX_LIMIT = 500
 FEED_SCAN_MAX = 5000             # newest entries the feed scan reads
-STAGING_SUBDIR = "staging"
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-# Browser export must carry media/data only — never session material or tool options.
-_BANNED_IMPORT_KEYS = {
-    "cookie",
-    "cookies",
-    "credential",
-    "credentials",
-    "sessionid",
-    "options",
-    "path",
-}
 _INERT_TYPES = {"text/html", "application/xhtml+xml", "application/xml", "text/xml"}
 
 
@@ -811,19 +798,6 @@ def api_job_retry(request, job_id):
 # --- browser tiktok.json import ------------------------------------------------
 
 
-def _scan_import_keys(node, depth=0):
-    if depth > MAX_IMPORT_DEPTH:
-        raise ApiError(400, detail="export nesting exceeds the supported depth")
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if str(key).lower() in _BANNED_IMPORT_KEYS:
-                raise ApiError(400, detail=f"export must not contain {key!r}")
-            _scan_import_keys(value, depth + 1)
-    elif isinstance(node, list):
-        for value in node:
-            _scan_import_keys(value, depth + 1)
-
-
 def _import_receipt(record):
     manifest = record.manifest or {}
     payload = {
@@ -851,7 +825,7 @@ def _import_receipt(record):
 
 def _import_replay(record, spooled):
     """Same-digest retry: discard the re-spooled copy and replay the receipt."""
-    os.remove(spooled)
+    services.discard_spool(spooled)
     return JsonResponse(_import_receipt(record))
 
 
@@ -882,11 +856,7 @@ def api_import(request):
     if not services.can_write(user, collection):
         raise ApiError(403, detail="destination not writable")
 
-    root = _data_root()
-    staging = os.path.join(root, STAGING_SUBDIR)
-    os.makedirs(staging, exist_ok=True)
-    rel_path = f"{STAGING_SUBDIR}/import-{uuid_mod.uuid4().hex}.json"
-    spooled = os.path.join(root, rel_path)
+    rel_path, spooled = services.new_import_spool()
     digest = hashlib.sha256()
     written = 0
     try:
@@ -897,116 +867,29 @@ def api_import(request):
                     raise ApiError(413, detail="import exceeds the configured ceiling")
                 digest.update(chunk)
                 out.write(chunk)
-
-        # Upload retry identity is the file digest, not the request id alone;
-        # every previously accepted request id is durably bound to its record.
-        existing = services.import_for_request(
-            user, request_id, digest.hexdigest(), collection
-        )
-        requeue = (
-            existing is not None
-            and (existing.manifest or {}).get("status") == ImportRecord.Status.ERROR
-        )
-        if existing is not None and not requeue:
-            return _import_replay(existing, spooled)
-
-        # New work only: a first admission or an errored record's re-run
-        # queues one job per URL-only item the worker interprets on the
-        # operator's LLM key, so it spends the per-user budget here, after
-        # the digest replay above. A resend of an accepted import replays
-        # without spending, so the outbox retry of a timed-out upload
-        # cannot drive the replay into a 429. A refused upload must not
-        # leave its spool behind; the handler below unlinks it.
-        allowed = ratelimit.consume(
-            request,
-            app="clipshelf",
-            action="import",
-            config={"import": getattr(
-                settings, "CLIPSHELF_IMPORT_RATE", "10/h/user")},
-            user=user,
-        )
-        if not allowed:
-            raise ApiError(429, detail="too many imports; try again soon")
-
-        # Retained spool JSON accumulates per user; refuse an upload that
-        # would push that user's spools past the quota. It runs after the
-        # replay return and the rate consume — a replay spends no budget and
-        # grows no retention — and the except handler below unlinks the
-        # transient spool, so a refusal retains no bytes.
-        if not services.staging_quota_room(user, upload.size or 0):
-            raise ApiError(429, detail=f"staging quota exceeded: retained import uploads pass CLIPSHELF_MAX_IMPORT_STAGING_BYTES ({settings.CLIPSHELF_MAX_IMPORT_STAGING_BYTES} bytes per user)")
-
-        with open(spooled, "rb") as fh:
-            imports.check_element_budget(fh)
-            fh.seek(0)
-            try:
-                data = json.load(fh)
-            except (ValueError, RecursionError):
-                raise ApiError(400, detail="file is not valid JSON")
-        # The engine's parser is the one shape authority: admission raises the
-        # same rejections the worker would, and api_guard maps them to a 400
-        # the uploader sees instead of a later failure with no entries.
-        fmt, args = imports.parse_upload(data)
-        _scan_import_keys(data)
-
-        if requeue:
-            # A re-run passes the same bound as a new record (new records
-            # check inside admit_import): the errored run's jobs sit in the
-            # pending count and its whole item count counts again, so a
-            # giant errored import re-runs only after the backlog drains.
-            try:
-                services.ensure_job_budget(user, len(args["items"]))
-            except ValidationError as exc:
-                raise ApiError(429, detail=vmessage(exc))
-            # An errored import no longer blocks its bytes: the validated
-            # re-upload moves the record back to pending on this fresh spool
-            # and the worker runs it again. The re-queue runs after the
-            # checks above, so a 400 keeps the stored error intact instead
-            # of leaving a pending record whose spool the error handler
-            # unlinks. The replaced spool is unlinked here: the sweep only
-            # reaches files a record names.
-            old_staging = services.requeue_errored_import(existing, rel_path)
-            if old_staging is None:
-                # The record must replay: a concurrent retry re-queued it
-                # or the worker moved it after the status read above (the
-                # stale `existing` snapshot would answer the old error for
-                # a queued import), or its crash budget is spent and the
-                # stored error stands. Re-read and replay the live state.
-                existing.refresh_from_db()
-                return _import_replay(existing, spooled)
-            old_path = (Path(root) / str(old_staging)).resolve()
-            if (old_path.is_relative_to((Path(root) / STAGING_SUBDIR).resolve())
-                    and old_path.is_file()):
-                try:
-                    os.remove(old_path)
-                except OSError:
-                    pass
-            return JsonResponse(
-                {"import": {"id": str(existing.id), "status": "pending"}}, status=201)
-
-        record, created = services.admit_import(
-            user, request_id, digest.hexdigest(), collection, rel_path, fmt,
-            item_count=len(args["items"])
-        )
-        if not created:
-            return _import_replay(record, spooled)
+        # The admission order (replay lookup, rate budget, staging quota,
+        # parse, re-queue or admit) is services.admit_upload's; the view maps
+        # its refusals to statuses and owns the fresh spool until admission
+        # commits.
+        outcome = services.admit_upload(
+            request, user, request_id, digest.hexdigest(), collection,
+            rel_path, upload.size or 0)
     except ValidationError as exc:
         # admit_import raises the pending-job bound past the parse checks;
         # every other shape stays a 400 through api_guard, as before.
-        try:
-            os.remove(spooled)
-        except OSError:
-            pass
-        if getattr(exc, "code", None) == "job_budget":
+        services.discard_spool(spooled)
+        if getattr(exc, "code", None) in ("rate_limited", "staging_quota",
+                                          "job_budget"):
             raise ApiError(429, detail=vmessage(exc))
         raise
     except Exception:
-        try:
-            os.remove(spooled)
-        except OSError:
-            pass
+        services.discard_spool(spooled)
         raise
-    return JsonResponse({"import": {"id": str(record.id), "status": "pending"}}, status=201)
+    if outcome.kind == "replay":
+        return _import_replay(outcome.record, spooled)
+    return JsonResponse(
+        {"import": {"id": str(outcome.record.id), "status": "pending"}},
+        status=201)
 
 
 # ------------------------------------------------------------- followed sources
