@@ -117,8 +117,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 .count{margin-left:auto;font-size:var(--t1);font-weight:600;color:inherit}
 .count.alert{background:var(--err);color:var(--label);border-radius:var(--r-ctl);min-width:20px;
   padding:1px 6px;text-align:center}
-/* Short windows: the category list scrolls instead of running under the footer; 2px room keeps focus rings unclipped. */
-.cats{display:flex;flex-direction:column;gap:2px;min-height:0;overflow-y:auto;padding:2px;margin:-2px}
+/* Short windows: the category list scrolls instead of running under the footer; 4px room keeps focus rings unclipped. */
+.cats{display:flex;flex-direction:column;gap:2px;min-height:0;overflow-y:auto;padding:4px;margin:-4px}
 .cats h2{font-size:var(--t1);font-weight:700;color:var(--ink2);padding:0 12px 6px}
 .cats a{display:flex;align-items:center;gap:8px;min-height:36px;padding:0 12px;border-radius:var(--r-ctl);
   color:var(--ink);text-decoration:none;font-size:var(--t2);font-weight:500}
@@ -159,12 +159,15 @@ h1{font:800 var(--t5)/1.1 var(--sans);font-stretch:88%;letter-spacing:-.015em}
 .seg button:first-child{border-left:0}
 .seg button:hover{background:var(--hover);color:var(--ink)}
 .seg button[aria-pressed=true]{background:var(--ink);color:var(--label)}
+/* overflow:hidden would clip an outside ring (outline-offset 2px needs 4px of room), so the focus ring sits 4px inside the button. */
+.seg button:focus-visible{outline-offset:-4px}
 .seg button.ico{display:inline-grid;place-items:center;width:40px;padding:0}
 .seg button.ico svg{width:20px;height:20px}
 /* Layout only changes the look, not the content: it sits apart at the right end of the filter toolbar. */
 .libtools .seg[aria-label="Layout"]{margin-left:auto}
 .toolbar select{height:38px;min-height:0;font-size:var(--t2)}
-.catrow{display:none;gap:8px;overflow-x:auto;margin:0 -16px;padding:0 16px 4px;scrollbar-width:none}
+/* The 4px top padding gives the chips' focus rings room; the -4px top margin cancels the layout shift. */
+.catrow{display:none;gap:8px;overflow-x:auto;margin:-4px -16px 0;padding:4px 16px;scrollbar-width:none}
 .catrow button{flex:none;min-height:36px;padding:0 12px;border:1px solid var(--field);border-radius:var(--r-ctl);
   background:var(--label);color:var(--ink);font:600 var(--t2)/1 var(--sans)}
 .catrow button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--label)}
