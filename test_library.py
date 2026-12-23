@@ -3840,6 +3840,31 @@ class ImportStagingQuotaTests(ApiTestCase):
             self.assertFalse(services.staging_quota_room(self.alice, 1))
         self.assertTrue(os.path.isfile(usable_full))
 
+    def test_replayed_upload_leaves_no_spool_under_a_relative_data_dir(self):
+        # CLIPSHELF_DATA_DIR may be a relative path. A same-digest retry
+        # must still discard its re-spooled copy: the spool path the view
+        # holds has to pass services.discard_spool's containment check, or
+        # each replay leaves a file no record names, which neither the
+        # quota nor the sweep ever reaches.
+        alice = self._login(self.alice)
+        content = json.dumps([{"id": "1", "desc": "clip one",
+                               "url": "https://example.com/clip-one"}]).encode()
+        previous = os.getcwd()
+        with tempfile.TemporaryDirectory() as cwd:
+            os.chdir(cwd)
+            try:
+                with override_settings(DATA_DIR=Path("reldata")):
+                    self.assertEqual(
+                        self._post_import(alice, content).status_code, 201)
+                    staging = os.path.join("reldata", "staging")
+                    staged = os.listdir(staging)
+                    self.assertEqual(len(staged), 1)
+                    self.assertEqual(
+                        self._post_import(alice, content).status_code, 200)
+                    self.assertEqual(os.listdir(staging), staged)
+            finally:
+                os.chdir(previous)
+
 
 class ApiMutantKillTests(ApiTestCase):
     def test_entries_unknown_collection_answers_404(self):

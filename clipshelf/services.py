@@ -407,12 +407,13 @@ STAGING_SUBDIR = "staging"
 
 
 def staging_spool_file(path):
-    """The one spool containment rule: resolve `path` (a manifest value or a
-    path fragment relative to DATA_DIR) against DATA_DIR and return the
-    resolved path when it is a regular file strictly inside
-    DATA_DIR/staging, else None. staging_quota_room, admit_upload,
-    discard_spool and the worker's upload sweep all qualify spool paths
-    through this one function; no caller keeps its own copy of the rule."""
+    """The one spool containment rule: resolve `path` (a manifest value
+    relative to DATA_DIR, or an absolute path such as new_import_spool's)
+    against DATA_DIR and return the resolved path when it is a regular file
+    strictly inside DATA_DIR/staging, else None. staging_quota_room,
+    admit_upload, discard_spool and the worker's upload sweep all qualify
+    spool paths through this one function; no caller keeps its own copy of
+    the rule."""
     if not path or not isinstance(path, (str, Path)):
         return None
     root = (Path(settings.DATA_DIR) / STAGING_SUBDIR).resolve()
@@ -429,7 +430,9 @@ def new_import_spool():
     manifest["staging"]; an upload that never commits unlinks it."""
     os.makedirs(Path(settings.DATA_DIR) / STAGING_SUBDIR, exist_ok=True)
     rel = f"{STAGING_SUBDIR}/import-{uuid.uuid4().hex}.json"
-    return rel, os.path.join(settings.DATA_DIR, rel)
+    # realpath: a relative DATA_DIR must yield an absolute spool path, or
+    # discard_spool would join the already-relative path onto DATA_DIR again.
+    return rel, os.path.join(os.path.realpath(settings.DATA_DIR), rel)
 
 
 def discard_spool(path):
