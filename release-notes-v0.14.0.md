@@ -7,9 +7,9 @@ paste the curated notes below over the preview. The corrected invitation
 wording comes from a65c4ad ("fix: narrow the invitation release notes"),
 e0510a6, and 8732c62. The extract wording comes from 7ec562d. The rate
 limit wording comes from 57ce97e. The restore, tab, prompt-binding, and
-token bullets follow 5cc544d, 3972ebc, 1ba457c, and 6b24c08.
+token bullets follow 5cc544d, 3972ebc, 1156ad7, e2547f1, and 6b24c08.
 
-Snapshot: origin/main at 7594a4d0c221d9e516b489f55c3168dac092febd.
+Snapshot: origin/main at e2547f1a63ffe970ac0ba71db324b6998cd03573.
 
 Do not paste these preview bullets:
 
@@ -38,8 +38,10 @@ merge it with the refusal report into one bullet. The preview also
 lists release-note and gate meta bullets (the mutation floor changes
 a40d643 and d06e397, the release-note fixes a65c4ad, 57ce97e, 0440830,
 and 1dc5805, and the robolectric cache changes d6ee352 and 285e3d0),
-and the duplicate claim-order test module drop 536f8b5. The curated
-notes below carry none of them.
+the release-note commits 72a3dfaf488010e344a90224265f2486b875a449 and
+2743c2deece15916fa0d1eb7cba601a65f0b343b, and the duplicate
+claim-order test module drop 536f8b5. The curated notes below carry
+none of them.
 
 The notes claim no GitHub URL identity behavior. Repeated or
 differently capitalized GitHub URLs were recognized as one URL in
@@ -52,6 +54,7 @@ Copy everything below this line into the release editor.
 
 ## Bug fixes
 
+- Keep the url bound on exact material text
 - Make the whatsapp export close button stop a running export
 - Claim worker jobs in arrival order so the shared FIFO holds
 - A backup restore now expires existing sessions, so revoked access
@@ -135,6 +138,9 @@ Copy everything below this line into the release editor.
 
 ## Changes
 
+- Keep the audit-gate regression test inside the repository
+- Keep every documented pip-audit command in step with the CVE ignore
+- Ignore CVE-2026-137940 in the pip-audit gate until Pillow ships a fix
 - Pin the worker claim order in test_worker.py
 - State the release image verification scope
 - Tag the release image only after both platforms verify the pushed digest
