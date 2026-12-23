@@ -2331,10 +2331,15 @@ class ImportTests(ApiTestCase):
         record = ImportRecord.objects.get()
         old_staging = record.manifest["staging"]
         staging = os.path.join(os.path.realpath(self._data_dir()), "staging")
-        # The shape worker recovery stores for an abandoned run at the cap.
+        # The real post-requeue crash shape: a below-cap requeue reset
+        # attempts to 0 and kept the crash history in crash_attempts, and
+        # the run that reached the cap is the one recovery ended. attempts
+        # below the cap keeps this test on the crash_attempts operand
+        # alone — dropping that operand from the cap check must fail here,
+        # not be rescued by attempts.
         record.manifest["status"] = "error"
         record.manifest["error"] = "worker stopped while processing"
-        record.manifest["attempts"] = Job.MAX_ATTEMPTS
+        record.manifest["attempts"] = Job.MAX_ATTEMPTS - 3
         record.manifest["crash_attempts"] = Job.MAX_ATTEMPTS
         record.save(update_fields=["manifest"])
         retry = self._post_import(alice, content)
@@ -2347,7 +2352,7 @@ class ImportTests(ApiTestCase):
         # The record stayed errored: no requeue, no fresh crash budget.
         self.assertEqual(record.manifest["status"], "error")
         self.assertEqual(record.manifest["error"], "worker stopped while processing")
-        self.assertEqual(record.manifest["attempts"], Job.MAX_ATTEMPTS)
+        self.assertEqual(record.manifest["attempts"], Job.MAX_ATTEMPTS - 3)
         self.assertEqual(record.manifest["crash_attempts"], Job.MAX_ATTEMPTS)
         self.assertEqual(record.manifest["staging"], old_staging)
         # The re-spooled copy was discarded; the record still owns its spool.
