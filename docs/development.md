@@ -88,11 +88,25 @@ suite still passes is a survived mutant — a behavior no test guards.
   only the offline test suite (no network, no other commands), and nothing
   the harness creates is deleted.
 - Scope: `DEFAULT_TARGETS` in `mutate.py` — the pure-logic domain modules.
-  For a change-sized run use `python mutate.py --diff origin/main`; view,
+  For a change-sized run use the delta gate below; view,
   command and gate-script modules (`scripts/`, `deploy/`,
   `check_licenses.py`) join the scope the same way. Tests, migrations and
   wiring (settings, urls) are never mutated (the suite is the oracle), and
   modules a branch deletes are skipped instead of failing the run.
+- Delta gate: `python mutate.py --lines <ref>` mutates every mutable site on
+  the lines that `git diff <ref>...HEAD` changed, in the in-scope modules of
+  the scope rule above. In-scope modules without changed lines and sites on
+  unchanged lines do not enter the run. A run whose changed lines hold no
+  mutable site exits 0 with a note. A site counts as changed when its AST
+  node starts on a changed line; a swap inside a multi-line expression whose
+  node starts on an unchanged line does not enter the delta sample (the
+  default-scope run owns it). Use the delta gate to check that the tests pin
+  a late change: `--diff` samples whole changed modules, so its evenly
+  spaced sample rarely lands on a changed line. On the v0.14.0 range
+  (5cc544d..d68fce4, measured 2026-12-23), 1 of the 116 `--diff` sample
+  sites sat on a changed line, while the delta run mutates all 49
+  changed-line sites of the range, the new `_kill_group` and
+  `_echoes_planted` branches included.
 - Release review: `python mutate.py --diff <previous tag> --max-mutants 116`
   samples 116 evenly spaced sites from every in-scope module the release
   touched, gate scripts included.

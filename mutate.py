@@ -26,6 +26,7 @@ Usage:
   python mutate.py --targets clipshelf/lib.py
   python mutate.py --diff origin/main       # changed in-scope modules only
   python mutate.py --diff v0.9.0            # release review: everything since the tag
+  python mutate.py --lines origin/main      # delta gate: only changed-line sites
   python mutate.py --max-mutants 20         # evenly sampled smoke run
   python mutate.py --fail-under 70          # gate; exit 1 below the score
   python mutate.py self-check               # fast harness self-test, no repo
@@ -35,6 +36,7 @@ import ast
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -384,10 +386,11 @@ def sample(items, n):
 
 
 def score_run(target_files, ws, temp_root, timeout, max_mutants, log,
-              cover=None, static=frozenset()):
+              cover=None, static=frozenset(), lines=None):
     """Copy sources in, mutate one site at a time, select the covering
     invocations, classify, restore. cover is coverage_pass output (or None:
-    every mutant runs the full suite)."""
+    every mutant runs the full suite). lines is changed_lines output: when
+    given, only sites whose AST line falls in a changed range mutate."""
     if cover is None:
         cover = [None] * len(SUITE_CMDS)
     total = killed = timeouts = 0
@@ -402,12 +405,20 @@ def score_run(target_files, ws, temp_root, timeout, max_mutants, log,
     for rel in target_files:
         tree = ast.parse(baseline_text[rel])
         nodes, sites = collect_sites(tree)
+        if lines is not None:
+            ranges = lines.get(rel, ())
+            sites = [s for s in sites
+                     if any(lo <= nodes[s[0]].lineno <= hi for lo, hi in ranges)]
         for (index, label), source in mutant_sources(tree, sites):
             mutants.append((rel, nodes[index].lineno, label, source))
     if max_mutants and len(mutants) > max_mutants:
         log(f"sampling {max_mutants} of {len(mutants)} sites, evenly spaced")
         mutants = sample(mutants, max_mutants)
-    log(f"{len(mutants)} mutants across {len(target_files)} module(s)")
+    if lines is not None:
+        log(f"{len(mutants)} mutants on changed lines across "
+            f"{len(target_files)} module(s)")
+    else:
+        log(f"{len(mutants)} mutants across {len(target_files)} module(s)")
     for n, (rel, lineno, label, source) in enumerate(mutants, 1):
         (ws / rel).write_text(source, encoding="utf-8")
         env = dict(os.environ)
@@ -475,6 +486,33 @@ def changed_targets(base_ref):
     return targets
 
 
+def changed_lines(base_ref):
+    """New-side changed line ranges (inclusive, per file) vs base_ref, read
+    from the same merge-base diff changed_targets uses (--unified=0). Files
+    deleted or content-unchanged vs the base hold no ranges, so a delta run
+    keeps only in-scope modules with lines to mutate."""
+    out = subprocess.run(["git", "diff", "--unified=0", f"{base_ref}...HEAD"],
+                         cwd=REPO, capture_output=True, text=True, check=True)
+    ranges = {}
+    rel = None
+    saw_minus = False
+    for line in out.stdout.splitlines():
+        if line.startswith("diff --git "):
+            rel, saw_minus = None, False
+        elif line.startswith("--- ") and line != "--- /dev/null":
+            saw_minus = True
+        elif saw_minus and line.startswith("+++ b/"):
+            rel, saw_minus = line[6:], False
+            ranges[rel] = []
+        elif rel is not None and line.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+            if m and (m.group(2) is None or int(m.group(2)) > 0):
+                start = int(m.group(1))
+                count = int(m.group(2) or 1)
+                ranges[rel].append((start, start + count - 1))
+    return ranges
+
+
 def copy_tracked(repo, ws):
     """Copy the working-tree content of git-tracked files only; ignored and
     untracked files (personal data, caches, keystores) stay behind. Symlinks
@@ -498,6 +536,11 @@ def run(args, log=print):
         if not targets:
             log(f"no in-scope changed modules vs {args.diff}")
             return 0
+    elif args.lines and not args.targets:
+        targets = changed_targets(args.lines)
+        if not targets:
+            log(f"no in-scope changed modules vs {args.lines}")
+            return 0
     else:
         targets = args.targets or DEFAULT_TARGETS
     rels = []
@@ -512,6 +555,19 @@ def run(args, log=print):
     if missing:
         log(f"target(s) not found: {', '.join(missing)}")
         return 2
+    line_filter = None
+    if args.lines:
+        line_filter = changed_lines(args.lines)
+        dropped = [t for t in targets if not line_filter.get(t)]
+        targets = [t for t in targets if line_filter.get(t)]
+        if dropped:
+            log(f"no changed lines vs {args.lines} in: {', '.join(dropped)}")
+        if not targets:
+            log(f"no in-scope lines changed vs {args.lines}")
+            return 0
+        changed = sum(hi - lo + 1 for t in targets for lo, hi in line_filter[t])
+        log(f"delta vs {args.lines}: {changed} changed line(s) "
+            f"across {len(targets)} in-scope module(s)")
     run_id = time.strftime("%Y%m%d-%H%M%S")
     temp_root = TEMP_ROOT / f"run-{run_id}"
     ws = temp_root / "workspace"
@@ -549,7 +605,8 @@ def run(args, log=print):
     static = importing_cmds(ws, targets, SUITE_CMDS)
     total, killed, survived, nocovs, timeouts = score_run(targets, ws, temp_root,
                                                           timeout, args.max_mutants,
-                                                          log, cover=cover, static=static)
+                                                          log, cover=cover, static=static,
+                                                          lines=line_filter)
     score = 100.0 * killed / total if total else 0.0
     log(f"\nscore: {killed}/{total} killed = {score:.1f}% (gate: >= {args.fail_under}%)")
     if timeouts:
@@ -734,6 +791,30 @@ def self_check():
     assert calls[:len(SUITE_CMDS)] == [list(SUITE_CMDS[i]) for i in CHEAP_FIRST], calls
     assert len(calls) == 10 * len(SUITE_CMDS), len(calls)
 
+    # delta line filter: only the sites whose AST line falls in a changed
+    # range mutate; a range holding one site mutates exactly that site.
+    sel_log.clear()
+    try:
+        run_suite = fake
+        total, killed, survived, nocovs, timeouts = score_run(
+            ["mod2.py"], sel, sel, 60, 0, sel_log.append, cover=cover,
+            lines={"mod2.py": [(5, 7)]})
+    finally:
+        run_suite = real_run_suite
+    assert total == 6 and (killed, len(survived), len(nocovs), timeouts) == (0, 6, 0, 0), \
+        (total, killed, survived, nocovs, timeouts)
+    assert sorted(line.split()[1].rsplit(":", 1)[1] for line in sel_log
+                  if line.startswith("[")) == ["5", "5", "6", "6", "7", "7"], sel_log
+    sel_log.clear()
+    try:
+        run_suite = fake
+        total, killed, survived, nocovs, timeouts = score_run(
+            ["mod2.py"], sel, sel, 60, 0, sel_log.append, cover=cover,
+            lines={"mod2.py": [(1, 1)]})
+    finally:
+        run_suite = real_run_suite
+    assert total == 1, (total, sel_log)  # only the line-1 constant site mutates
+
     # wrapper script mode end to end: a real subprocess over plain unittest;
     # case ids keep the __main__ prefix, fold_script_cases makes the whole
     # script one unit.
@@ -798,7 +879,7 @@ def self_check():
                 git_id + ["commit", "-qm", "base"], ["tag", "base"]):
         subprocess.run(["git", *cmd], cwd=fake_repo, check=True, capture_output=True)
     for rel, text in files.items():  # every module changes; one module is deleted
-        (fake_repo / rel).write_text(text + "# changed\n", encoding="utf-8")
+        (fake_repo / rel).write_text(text + "DELTA = 2\n", encoding="utf-8")
     (fake_repo / "clipshelf" / "gone.py").unlink()
     subprocess.run(["git", *git_id, "commit", "-aqm", "head"], cwd=fake_repo,
                    check=True, capture_output=True)
@@ -816,13 +897,28 @@ def self_check():
         assert set(scope) == {"clipshelf/lib.py", "scripts/lock_deps.py",
                               "deploy/check_build_tools.py",
                               "check_licenses.py"}, scope
-        args = argparse.Namespace(diff="base", targets=None, timeout=60,
+        lines = changed_lines("base")
+        assert all(lines.get(t) for t in scope), (lines, scope)
+        assert lines["mod.py"] == [(3, 3)], lines["mod.py"]
+        assert "clipshelf/gone.py" not in lines, lines  # deleted: no +++ side
+        args = argparse.Namespace(diff=None, lines="base", targets=None, timeout=60,
+                                  max_mutants=0, fail_under=0)
+        logs = []
+        assert run(args, logs.append) == 0, logs  # delta gate over the fake repo
+        delta = [line.split()[1] for line in logs if line.startswith("[")]
+        assert set(delta) == {"check_licenses.py:2", "clipshelf/lib.py:2",
+                              "deploy/check_build_tools.py:2",
+                              "scripts/lock_deps.py:2"}, delta
+        for site in delta:  # every reported site sits on a changed line
+            rel, lineno = site.rsplit(":", 1)
+            assert any(lo <= int(lineno) <= hi for lo, hi in lines[rel]), (site, lines[rel])
+        args = argparse.Namespace(diff="base", lines=None, targets=None, timeout=60,
                                   max_mutants=0, fail_under=0)
         logs = []
         assert run(args, logs.append) == 0, logs  # deleted module must not exit 2
         assert not any("not found" in line for line in logs), logs
-        args = argparse.Namespace(diff=None, targets=[str(source)], timeout=60,
-                                  max_mutants=0, fail_under=0)
+        args = argparse.Namespace(diff=None, lines=None, targets=[str(source)],
+                                  timeout=60, max_mutants=0, fail_under=0)
         logs = []
         assert run(args, logs.append) == 0, logs
         assert len(seen) > 1 and set(seen) == {original[0]}, seen
@@ -830,8 +926,8 @@ def self_check():
         logs = []
         assert run(args, logs.append) != 0, logs
         assert any("outside the repo" in line for line in logs), logs
-        args = argparse.Namespace(diff=None, targets=[str(source)], timeout=None,
-                                  max_mutants=0, fail_under=0)
+        args = argparse.Namespace(diff=None, lines=None, targets=[str(source)],
+                                  timeout=None, max_mutants=0, fail_under=0)
         logs = []
         assert run(args, logs.append) == 0, logs  # timeout=None: derived from the baseline
         assert any("baseline suite" in line and "per-command timeout" in line
@@ -852,7 +948,11 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--targets", nargs="+", metavar="FILE", help="modules to mutate")
-    parser.add_argument("--diff", metavar="REF", help="mutate only in-scope modules changed vs REF")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--diff", metavar="REF",
+                       help="mutate only in-scope modules changed vs REF")
+    group.add_argument("--lines", metavar="REF",
+                       help="delta gate: mutate only sites on lines changed vs REF")
     parser.add_argument("--max-mutants", type=int, default=0, help="evenly sample this many sites")
     parser.add_argument("--timeout", type=int, default=None,
                         help="seconds per command; default derives from the measured "
