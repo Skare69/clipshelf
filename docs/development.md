@@ -106,7 +106,9 @@ suite still passes is a survived mutant — a behavior no test guards.
   (5cc544d..d68fce4, measured 2026-12-23), 1 of the 116 `--diff` sample
   sites sat on a changed line, while the delta run mutates all 49
   changed-line sites of the range, the new `_kill_group` and
-  `_echoes_planted` branches included.
+  `_echoes_planted` branches included. The board maps its
+  `test:mutation:delta <from> <to>` review command to this gate: run
+  `python mutate.py --lines <from>` on the tree checked out at `<to>`.
 - Release review: `python mutate.py --diff <previous tag> --max-mutants 116`
   samples 116 evenly spaced sites from every in-scope module the release
   touched, gate scripts included.
