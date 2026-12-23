@@ -8,8 +8,12 @@ wording comes from a65c4ad ("fix: narrow the invitation release notes"),
 e0510a6, and 8732c62. The extract wording comes from 7ec562d. The rate
 limit wording comes from 57ce97e. The restore, tab, prompt-binding, and
 token bullets follow 5cc544d, 3972ebc, 1156ad7, e2547f1, and 6b24c08.
+The image-text prompt bullet loosens the CLIP-260 bound. Without images the bound is
+strict: it drops a prompt that the text material never held. With slide or frame images
+sent, image text is on the model's word, so the bound keeps such a prompt. It still drops
+a prompt that echoes an allowed_categories entry that the text material never held.
 
-Snapshot: origin/main at e2547f1a63ffe970ac0ba71db324b6998cd03573.
+Snapshot: origin/main at d68fce4a11b48b6140ebffdac1fe3eb76eab3457.
 
 Do not paste these preview bullets:
 
@@ -30,7 +34,6 @@ Do not paste these preview bullets:
 - f54a9c0ab098cde18d2e0cc6d98a40c4a060205f and
   74a8cbccac51e194262a361900db4d44acdd0cdd — superseded yt-dlp bumps.
   Keep only the 2026.12.12 bump.
->>>>>>> 6e5a9f9 (docs: correct the planned v0.14.0 release notes)
 
 The preview shows "Skip refused import urls with a manifest warning"
 twice (cf8414b and 7ec562d carry the same subject). The curated notes
@@ -55,6 +58,13 @@ Copy everything below this line into the release editor.
 
 ## Bug fixes
 
+- Keep the phone snackbar above the floating add and update buttons
+- Close the send-back gaps in the extractor group-kill fix
+- Kill the whole extractor process group on timeout
+- Raise every phone control to a 44px touch target
+- Keep wrapped tag chips' tap areas off their neighbours on touch
+- Read only extracted manifest keys in the staging quota check
+- Count llm-config-blocked jobs in the per-user pending-job bound
 - Keep the url bound on exact material text
 - Make the whatsapp export close button stop a running export
 - Claim worker jobs in arrival order so the shared FIFO holds
