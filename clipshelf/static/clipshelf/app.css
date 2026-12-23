@@ -198,9 +198,12 @@ h1{font:800 var(--t5)/1.1 var(--sans);font-stretch:88%;letter-spacing:-.015em}
 .label:has(.lt:hover) .ltitle{text-decoration:underline}
 /* Raise only the controls: a raised container would swallow clicks on its gaps. */
 .label :is(.tags,.acts) :is(a,button){position:relative;z-index:1}
-/* The summary and prompt text sit above the hit area too, so the mouse can select
-   them; the gaps around them still open the details. */
-.label :is(.contents,.code){position:relative;z-index:1}
+/* Hover-capable pointers only: the summary and prompt text sit above the hit area
+   there, so the mouse can select them; the gaps around them still open the details.
+   On touch the text falls through to the hit area, so a tap on it opens the details. */
+@media (hover:hover) and (pointer:fine){
+  .label :is(.contents,.code){position:relative;z-index:1}
+}
 .src{color:var(--ink2)}
 .src:hover{color:var(--ink)}
 .lhead{display:flex;align-items:center;gap:8px;min-width:0;font-size:var(--t1);font-weight:700;color:var(--ink2)}
