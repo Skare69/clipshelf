@@ -2089,3 +2089,61 @@ class PendingJobBoundTests(AccountTestCase):
         with self.assertRaises(ValidationError) as raised:
             services.ensure_job_budget(self.user, 1)
         self.assertIn(str(services.MAX_PENDING_JOBS), str(raised.exception))
+
+    def post_retry(self, job):
+        # The body the web UI sends: api_csrf rejects a cookie request
+        # whose body is not application/json.
+        return self.client.post(
+            f"/api/jobs/{job.id}/retry",
+            data="{}", content_type="application/json",
+        )
+
+    def _done_job(self):
+        capture = Capture.objects.create(
+            user=self.user, client_request_id=uuid4(), raw_text="",
+            collection=self.collection, request_hash="0" * 64)
+        job = Job.objects.create(
+            capture=capture, collection=self.collection,
+            url="https://example.com/retry-me")
+        job.mark_done()
+        return job
+
+    def test_saturated_retry_answers_429_and_keeps_the_job_done(self):
+        """A done job sits outside services.pending_jobs, so its retry
+        adds one row to the shared FIFO and spends the bound like a
+        capture admission; the refusal leaves the job done."""
+        with patch.object(services, "MAX_PENDING_JOBS", 5):
+            self.saturate(5)
+            job = self._done_job()
+            response = self.post_retry(job)
+            self.assertEqual(response.status_code, 429)
+            self.assertIn(
+                str(services.MAX_PENDING_JOBS), response.json()["detail"])
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.DONE)
+            self.assertEqual(services.pending_jobs(self.user).count(), 5)
+
+    def test_retry_below_the_bound_queues_the_job(self):
+        with patch.object(services, "MAX_PENDING_JOBS", 5):
+            self.saturate(4)
+            job = self._done_job()
+            response = self.post_retry(job)
+            self.assertEqual(response.status_code, 200)
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.QUEUED)
+            self.assertEqual(services.pending_jobs(self.user).count(), 5)
+
+    def test_blocked_config_error_retry_spends_no_bound(self):
+        """A blocked CONFIG_ERROR job already holds the bound (the worker
+        re-claims it), so requeueing it adds no pending row and still
+        requeues at the cap."""
+        with patch.object(services, "MAX_PENDING_JOBS", 5):
+            self.saturate(4)
+            job = self._done_job()
+            Job.objects.filter(id=job.id).update(
+                state=Job.State.BLOCKED, error=Job.CONFIG_ERROR)
+            self.assertEqual(services.pending_jobs(self.user).count(), 5)
+            response = self.post_retry(job)
+            self.assertEqual(response.status_code, 200)
+            job.refresh_from_db()
+            self.assertEqual(job.state, Job.State.QUEUED)

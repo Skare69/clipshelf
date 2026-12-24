@@ -786,6 +786,19 @@ def api_job_retry(request, job_id):
     # eligibility projection and this write is refused, never double-queued.
     with transaction.atomic():
         current = Job.objects.select_for_update().get(pk=job.pk)
+        # A done or blocked-ordinary job sits outside services.pending_jobs,
+        # so its requeue adds one row to the shared FIFO: it spends the same
+        # per-user bound as a capture admission, before the eligibility
+        # check. Blocked CONFIG_ERROR jobs already hold the bound (the
+        # worker re-claims them), and queued/running/retry jobs refuse
+        # below, so neither spends again.
+        if not services.pending_jobs(user).filter(id=current.pk).exists():
+            try:
+                services.ensure_job_budget(user, 1)
+            except ValidationError as exc:
+                if getattr(exc, "code", None) == "job_budget":
+                    raise ApiError(429, detail=vmessage(exc))
+                raise
         # Requeue only: retained source/findings stay until the worker replaces
         # them; attempts/backoff history is untouched.
         try:
