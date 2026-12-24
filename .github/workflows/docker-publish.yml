@@ -75,11 +75,16 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          # No tags: until verify passes, the image is addressable only by the
-          # digest this step outputs. publish attaches the release tags to
-          # that exact digest, so a release tag can never point at bytes the
-          # checks did not see.
+          # Push by digest through the outputs form (CLIP-353): a bare
+          # "push: true" with no tag fails in buildx ("tag is needed when
+          # pushing to registry", run 51588304937 for v0.14.0). No tags: until
+          # verify passes, the image is addressable only by the digest this
+          # step outputs. publish attaches the release tags to that exact
+          # digest, so a release tag can never point at bytes the checks did
+          # not see. ci.yml's docker-untagged-push job runs this exact form
+          # against a throwaway registry; test_workflow_tags.py compares the
+          # two places.
+          outputs: type=image,name=${{ steps.env.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             IMAGE_VERSION=${{ steps.ver.outputs.version }}
             IMAGE_REVISION=${{ github.sha }}

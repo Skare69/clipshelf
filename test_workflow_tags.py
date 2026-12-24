@@ -16,6 +16,13 @@ CLIP-263: the image is built exactly once and pushed untagged — addressable
 only by its digest. The verify matrix pulls that digest (amd64 natively, arm64
 under QEMU) and publish attaches the release tags to that exact digest. The
 structural asserts below pin that wiring.
+
+CLIP-353: the push goes through the outputs form (push-by-digest), not a bare
+"push: true". buildx refuses to push without a tag ("tag is needed when
+pushing to registry", run 51588304937 for v0.14.0). ci.yml's
+docker-untagged-push job mirrors the build step's form against a local
+registry service on every push. The parity asserts below compare the two
+places, so the mirror cannot drift from the real step.
 """
 import os
 import re
@@ -117,11 +124,18 @@ check_refused("garbage version input", "workflow_dispatch", "branch",
 print("ok: every publish tag derives from the validated version; latest ships only on a v* tag push")
 
 # CLIP-263 structural pin: the release tags can only serve the digest the
-# verify matrix checked.
+# verify matrix checked. CLIP-353: the push goes through the outputs form,
+# because a bare "push: true" with no tag cannot push at all.
 text = open(WORKFLOW).read()
 assert text.count("docker/build-push-action") == 1, "the image must be built exactly once"
 build_with = text.split("docker/build-push-action", 1)[1].split("\n      - ", 1)[0]
-assert "push: true" in build_with and "\n          tags:" not in build_with, \
+# Comment lines are prose, not build inputs; the pin must not trip on them.
+build_with = "\n".join(l for l in build_with.splitlines() if not l.lstrip().startswith("#"))
+assert "push: true" not in build_with, \
+    "a bare push: true with no tag fails in buildx (CLIP-353)"
+assert "push-by-digest=true" in build_with and "push=true" in build_with, \
+    "the pushed build must export by digest (CLIP-353)"
+assert "\n          tags:" not in build_with, \
     "the pushed build must not carry tags (digest-only push)"
 assert "digest: ${{ steps.image.outputs.digest }}" in text, \
     "the build job must expose the pushed digest"
@@ -140,3 +154,43 @@ assert "published tag does not reference the verified platform images" in text, 
 assert text.count("IMAGE_VERSION=") == 1, \
     "the single (verified) build carries the version build args"
 print("ok: publish tags only the digest the verify matrix checked")
+
+# CLIP-353 parity pin: ci.yml's docker-untagged-push job runs the same
+# build-push-action pin, the same outputs form, and publish's single-source
+# imagetools create against a local registry. The two places cannot share one
+# source, so this test compares them: drift fails CI on every push, long
+# before a tag exists.
+CI_WORKFLOW = os.path.join(os.path.dirname(__file__), ".github/workflows/ci.yml")
+ci_text = open(CI_WORKFLOW).read()
+PUSH_PIN = "docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc"  # v7.4.0
+assert text.count(PUSH_PIN) == 1 and ci_text.count(PUSH_PIN) == 1, \
+    "the untagged push and its mirror must use the same pinned build-push-action"
+
+UNTAGGED_OUTPUTS = ("outputs: type=image,name=${{ steps.env.outputs.image }},"
+                    "push-by-digest=true,name-canonical=true,push=true")
+
+
+def outputs_form(source, where):
+    """The outputs line of the first build-push-action with-block."""
+    seg = source.split("docker/build-push-action@", 1)[1]
+    line = next((l.strip() for l in seg.splitlines()
+                 if l.strip().startswith("outputs: ")), None)
+    assert line, f"{where}: the build step must push through the outputs form"
+    return line
+
+
+dp_form = outputs_form(text, "docker-publish.yml")
+ci_form = outputs_form(ci_text, "ci.yml")
+assert dp_form == UNTAGGED_OUTPUTS, \
+    (dp_form, "docker-publish push form drifted from the verified form")
+assert ci_form == dp_form, \
+    (ci_form, "ci.yml must run docker-publish's exact push form")
+assert ".github/fixtures/untagged-push" in ci_text, \
+    "the mirror must build the scratch fixture (two platforms, no QEMU)"
+assert ci_text.count("docker buildx imagetools create") == 1, \
+    "the mirror must run exactly one imagetools create"
+ci_create = next(l.strip() for l in ci_text.splitlines()
+                 if l.strip().startswith("run: docker buildx imagetools create"))
+assert ci_create.count("-t ") == 1 and ci_create.count("@$DIGEST") == 1, \
+    "the mirror must tag the pushed digest from exactly one source"
+print("ok: ci.yml mirrors the untagged push form and the single-source imagetools create")

@@ -107,3 +107,69 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 7
           if-no-files-found: error
+
+  docker-untagged-push:
+    # CLIP-353 regression gate for docker-publish's build job: that job must
+    # push the multi-platform image by digest, without a tag (run
+    # 51588304937 for v0.14.0: a bare "push: true" failed with "tag is needed
+    # when pushing to registry"). This mirror runs the same build-push-action
+    # pin with the same outputs form against a throwaway local registry, then
+    # publish's single-source imagetools create, on every push and pull
+    # request — long before any tag exists. test_workflow_tags.py compares
+    # the two places, so the mirror cannot drift from the real step. The
+    # FROM scratch fixture has no layers and no RUN, so the arm64 leg needs
+    # no QEMU.
+    runs-on: ubuntu-latest
+    services:
+      # Digest pin: the multi-arch index of registry:2 (checked 2026-12-24).
+      registry:
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # network=host: the buildkit container must reach the service registry
+      # on the host's localhost:5000. Plain HTTP to localhost is allowed by
+      # default, in buildkit and in the buildx CLI (imagetools steps below).
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+      - name: Resolve image name
+        id: env
+        run: echo "image=localhost:5000/clipshelf-untagged-check" >> "$GITHUB_OUTPUT"
+      - name: Build and push by digest (untagged)
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .github/fixtures/untagged-push
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=${{ steps.env.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+      - name: The untagged push left no tag in the registry
+        run: |
+          tags=$(curl -sf http://localhost:5000/v2/clipshelf-untagged-check/tags/list)
+          echo "$tags"
+          if [ "$(echo "$tags" | jq '(.tags // []) | length')" -ne 0 ]; then
+            echo "::error::the untagged push must leave no tag in the registry"
+            exit 1
+          fi
+          echo "ok: the registry holds only the untagged manifests"
+      - name: Attach a tag to the pushed digest (publish's single-source create)
+        env:
+          IMAGE: ${{ steps.env.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: docker buildx imagetools create -t "$IMAGE:v0.0.0-check" "$IMAGE@$DIGEST"
+      - name: Prove the tag serves the pushed platform images
+        env:
+          IMAGE: ${{ steps.env.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          # Same children comparison as publish: imagetools create
+          # re-serializes the index, so the list digest can differ, but the
+          # platform manifests it points at cannot.
+          pushed=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" | jq -r '.manifests[]?.digest' | sort)
+          tagged=$(docker buildx imagetools inspect --raw "$IMAGE:v0.0.0-check" | jq -r '.manifests[]?.digest' | sort)
+          if [ -z "$pushed" ] || [ "$pushed" != "$tagged" ]; then
+            echo "::error::tag does not reference the pushed platform images"
+            exit 1
+          fi
+          echo "ok: untagged push-by-digest and single-source imagetools create work"
