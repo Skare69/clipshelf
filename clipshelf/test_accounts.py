@@ -2065,8 +2065,9 @@ class PendingJobBoundTests(AccountTestCase):
         record.refresh_from_db()
         self.assertEqual(
             record.manifest.get("status"), ImportRecord.Status.PENDING)
-        # With a live backlog the same re-run refuses: the errored run's
-        # jobs sit in the pending count and the items count again.
+        # With a live backlog the same re-run refuses: the unrelated
+        # pending jobs fill the pending count and the re-run reserves its
+        # whole item count again.
         record.update_manifest({"status": ImportRecord.Status.ERROR})
         self.saturate(2500)
         response = self.post_import(3000)

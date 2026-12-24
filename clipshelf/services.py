@@ -346,8 +346,8 @@ def ensure_job_budget(user, additional):
     the jobs exist). Callers run this after the replay checks, so a
     resend neither spends nor rejects. `additional` is the request's
     upper bound of new pending jobs (one per capture URL, one per import
-    item — an over-count only refuses early; a re-run also counts its
-    errored run's already-created rows twice). Two admissions that read
+    item — an over-count only refuses early; a re-run reserves its whole
+    item count again, like a new record). Two admissions that read
     the same reserve before either record commits can overshoot by one
     request's items. Raises ValidationError(code="job_budget"); the web
     views map it to HTTP 429 and the ingest command answers its usual
@@ -714,9 +714,9 @@ def admit_upload(request, user, request_id, input_digest, collection,
 
     if requeue:
         # A re-run passes the same bound as a new record (new records check
-        # inside admit_import): the errored run's jobs sit in the pending
-        # count and its whole item count counts again, so a giant errored
-        # import re-runs only after the backlog drains.
+        # inside admit_import): the user's other pending jobs sit in the
+        # pending count and the re-run reserves its whole item count again,
+        # so a giant errored import re-runs only after the backlog drains.
         ensure_job_budget(user, len(args["items"]))
         # An errored import no longer blocks its bytes: the validated
         # re-upload moves the record back to pending on this fresh spool and
