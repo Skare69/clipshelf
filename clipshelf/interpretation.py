@@ -596,65 +596,84 @@ def _parse_json_content(content):
     return json.loads(text[start:end + 1])
 
 
-# The characters a category name may differ in without changing the name:
-# whitespace, sentence punctuation, quotes, brackets, dashes, ellipsis.
-# Every other character stays inside its word, so a symbol or a combining
-# mark is never folded away: 'C++' and 'C#' stay apart from 'C' (a \w+ fold
-# dropped the symbols and merged them).
+# The characters that separate the words of a category name: whitespace,
+# dashes, quotes and brackets, wherever they occur. Sentence punctuation
+# and every other character stay inside their word: the words of a name
+# are the split runs with the sentence punctuation (. , ; : ! ? …) taken
+# off the end only, so a symbol or a combining mark is never folded away
+# ('C++' and 'C#' stay apart from 'C'; a \w+ fold dropped the symbols and
+# merged them) and a dot that starts or sits inside a word belongs to the
+# name ('.NET' is not 'Net', 'Node.js' is not 'Node js').
 _NAME_SEPARATORS = re.compile(
-    r"[\s.,;:!?\"'()\[\]{}\-\u2018\u2019\u201c\u201d\u00ab\u00bb"
-    r"\u2013\u2014\u2026]+")
+    r"[\s(){}\[\]\"'\-\u00ab\u00bb\u2018\u2019\u201c\u201d\u2013\u2014]+")
+_SENTENCE_PUNCT = ".,;:!?\u2026"
+
+
+def _split_words(text):
+    """The words of a category name, rule 2 of the fold: _NAME_SEPARATORS
+    runs split the text wherever they occur, and _SENTENCE_PUNCT comes off
+    the end of each word only. The words keep their original case."""
+    return [w for w in
+            (word.rstrip(_SENTENCE_PUNCT)
+             for word in _NAME_SEPARATORS.split(text)) if w]
+
+
+def _format_words(text):
+    """Rules 1+2 of the fold: the words of _split_words, casefolded. Two
+    names with equal lists spell one name up to case and the rule 2
+    punctuation."""
+    return [w.casefold() for w in _split_words(text)]
 
 
 def _variant_words(text):
-    """Formatting-folded word list for _variant_category: casefold, split
-    on whitespace and _NAME_SEPARATORS only, and one trailing plural s off
-    each word of at least 4 characters. 'as' and 'is' keep their s, and a
-    short name keeps it too: 'CSS' never folds into 'CS', 'AWS' into 'AW',
-    'DNS' into 'DN', 'iOS development' into 'IO development' (CLIP-337).
-    A '.' that opens the name goes back onto the first word ('.NET' is one
-    name, not the word 'NET', so it never maps onto 'Net'). Two names with
-    equal word lists are formatting variants of one name; a different
-    word, or a symbol inside a word, makes the lists differ, however much
-    of the string the names share."""
-    words = [w[:-1] if len(w) > 3 and w.endswith("s") else w
-             for w in _NAME_SEPARATORS.split(text.casefold()) if w]
-    if words and text.startswith("."):
-        words[0] = text[:1] + words[0]
-    return words
+    """Rules 1+2+3 of the fold: _format_words plus one trailing plural s
+    off each word of at least 5 characters whose original s is lower case.
+    'Recipe' folds onto 'Recipes' and 'Canva' onto 'Canvas', while a short
+    name keeps its s in every letter case: 'CSS' never folds into 'CS',
+    'News' not into 'New', 'iOS' not into 'IO'. The plural fold still
+    merges a rare long pair that differs only by that s; the collection
+    then holds both spellings until a capture uses one. A different word,
+    or a symbol inside a word, makes the lists differ, however much of the
+    string the names share."""
+    out = []
+    for word in _split_words(text):
+        folded = word.casefold()
+        if len(folded) > 4 and word[-1] == "s":
+            folded = folded[:-1]
+        out.append(folded)
+    return out
 
 
 def _variant_category(text, labels):
-    """The collection label the reply spells up to formatting, or None.
+    """The collection label the reply spells as one name, or None.
 
     CLIP-329: an image capture sends no labels (CLIP-314), so its reply
     cannot echo the collection's spellings and every reply became a new
     category. The server maps the reply onto an existing name when the two
-    _variant_words lists are equal: case, spacing, sentence punctuation,
-    and one plural s per word of at least 4 characters differ only as
-    formatting. A different word never maps ('Image generation' stays new
-    next to 'Video generation'), neither does a different symbol ('C++
-    programming' stays new next to 'C programming'), a short name keeps
-    its s ('CSS' stays new next to 'CS', CLIP-337), and a '.' that opens
-    the reply stays inside its word ('.NET' stays new next to 'Net'). No
-    ratio ever compares the strings: a similarity
-    threshold merged names that share most characters, and a fold that
-    dropped symbols merged 'C++' into 'C'. Most used first
-    (worker._categories), so the first formatting variant wins.
-    The stored label comes back verbatim, so a mapped name is always an
-    already-stored short visible label and nothing new joins the
+    names are equal after the folds of _format_words and _variant_words,
+    and only after those folds (CLIP-337). An exact match (rules 1 and 2)
+    wins over a plural match (rule 3); most used first within each pass
+    (worker._categories), so the first spelling wins. No ratio ever
+    compares the strings: a similarity threshold merged names that share
+    most characters, and a fold that dropped symbols merged 'C++' into
+    'C'. The stored label comes back verbatim, so a mapped name is always
+    an already-stored short visible label and nothing new joins the
     vocabulary through this path.
     """
-    reply = _variant_words(text)
-    if not reply:
+    exact = _format_words(text)
+    if not exact:
         return None
     for label in labels:
-        if _variant_words(str(label)) == reply:
+        if _format_words(str(label)) == exact:
+            return str(label)
+    plural = _variant_words(text)
+    for label in labels:
+        if _variant_words(str(label)) == plural:
             return str(label)
     return None
 
 
-def _validated(raw, source_url, categories, warnings, map_near=False):
+def _validated(raw, source_url, categories, warnings, map_near):
     """Full findings validation: types, sizes, URL shapes, category labels.
 
     map_near (image captures) maps a reply category onto an existing

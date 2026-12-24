@@ -533,7 +533,7 @@ def prop_validated(rng):
     out = interpretation._validated(
         shape(["ok"], ["https://github.com/o/r\x1b]52;c;SGVsbG8=\x07"],
               [hostile, "https://x.test/ok"]),
-        "https://example.com/s", [], dropped)
+        "https://example.com/s", [], dropped, map_near=False)
     assert out["repos"] == [], out["repos"]
     assert out["links"] == ["https://x.test/ok"], out["links"]
     assert sum("control characters" in w for w in dropped) == 2, dropped
@@ -559,7 +559,8 @@ def prop_validated(rng):
     bad = []
     for raw in corpus:
         try:
-            out = interpretation._validated(raw, "https://example.com/s", [], [])
+            out = interpretation._validated(raw, "https://example.com/s", [], [],
+                                        map_near=False)
         except ValueError:
             continue
         except Exception as exc:
@@ -573,27 +574,30 @@ def prop_validated(rng):
             if lib.has_controls(url):
                 bad.append(("control bytes kept", repr(url)[:60]))
     # CLIP-329: with map_near the reply may map onto the vocabulary, but
-    # only up to formatting: a mapped label is a stored label whose folded
-    # word list equals the reply's folded word list. A different word never
-    # maps, however much of the string the names share (a whole-string
+    # only after the folds: an exact match (case; whitespace, dashes,
+    # quotes and brackets between words; sentence punctuation at the end
+    # of a word) wins over a plural match (one trailing s off a word of at
+    # least 5 characters whose original s is lower case). A different word
+    # never maps, however much of the string the names share (a whole-string
     # similarity ratio merged 'Image generation' into 'Video generation'),
     # and a symbol is part of its word (a \w+ fold dropped it and merged
     # 'C++ programming' into 'C programming').
-    format_chars = set(".,;:!?\"'()[]{}-\u2018\u2019\u201c\u201d\u00ab\u00bb"
-                       "\u2013\u2014\u2026")
+    dash_quote = "-\u2013\u2014\"'\u2018\u2019\u201c\u201d\u00ab\u00bb()[]{}"
+    sentence = ".,;:!?\u2026"
 
     def ref_words(text):
-        # the spec's formatting fold, spelled as a character scan against
-        # the rule and not the code's regex: casefold; whitespace and the
-        # format characters separate words; every other character (symbols
-        # such as + # &, combining marks, digits, letters) stays inside its
-        # word; one trailing plural s per word of at least 4 characters (a
-        # shorter word keeps its s, so 'CSS' never folds into 'CS'); a '.'
-        # that opens the text goes back onto the first word ('.NET' is not
-        # the word 'NET')
+        # the spec's folds, spelled as a character scan against the rule
+        # and not the code's regex: whitespace, dashes, quotes and brackets
+        # separate words wherever they occur; sentence punctuation comes
+        # off the end of a word only, so a dot that starts or sits inside
+        # a word belongs to the name ('.NET' is not 'Net', 'Node.js' is
+        # not 'Node js'); every other character (symbols such as + # &,
+        # combining marks, digits, letters) stays inside its word; and one
+        # trailing plural s off each word of at least 5 characters whose
+        # original s is lower case. Returns (exact, plural).
         words, word = [], ""
-        for ch in text.casefold():
-            if ch.isspace() or ch in format_chars:
+        for ch in text:
+            if ch.isspace() or ch in dash_quote:
                 if word:
                     words.append(word)
                 word = ""
@@ -601,11 +605,20 @@ def prop_validated(rng):
                 word += ch
         if word:
             words.append(word)
-        words = [w[:-1] if len(w) > 3 and w.endswith("s") else w
-                 for w in words]
-        if words and text[:1] == ".":
-            words[0] = "." + words[0]
-        return words
+        kept = [w for w in (w.rstrip(sentence) for w in words) if w]
+        exact = [w.casefold() for w in kept]
+        plural = []
+        for w in kept:
+            folded = w.casefold()
+            if len(folded) > 4 and w[-1] == "s":
+                folded = folded[:-1]
+            plural.append(folded)
+        return exact, plural
+
+    def ref_match(a, b):
+        """The mapping condition: equal exact folds or equal plural folds."""
+        fa, fb = ref_words(a), ref_words(b)
+        return fa[0] == fb[0] or fa[1] == fb[1]
 
     def check_variant(vocab, entries, tag):
         out = interpretation._validated(
@@ -624,7 +637,7 @@ def prop_validated(rng):
                 continue
             if label not in vocab:
                 bad.append((tag + ": invented a string", repr(label)[:60]))
-            elif not any(ref_words(e) == ref_words(label) for e in stripped):
+            elif not any(ref_match(e, label) for e in stripped):
                 bad.append((tag + ": merged a different name",
                             repr((label, stripped))[:80]))
         # sensitivity: an entry that spelling-variants a vocabulary label
@@ -632,8 +645,8 @@ def prop_validated(rng):
         for entry in stripped:
             if entry in vocab:
                 continue
-            if any(ref_words(v) == ref_words(entry) for v in vocab) and \
-                    not any(ref_words(c) == ref_words(entry)
+            if any(ref_match(v, entry) for v in vocab) and \
+                    not any(ref_match(c, entry)
                             for c in out["categories"]):
                 bad.append((tag + ": variant did not map", repr(entry)[:60]))
     # fixed false-merge shapes: distinct names that share most characters
@@ -656,6 +669,9 @@ def prop_validated(rng):
     check_variant(["Net"], [".NET"], "fixed")
     # 'as' keeps its s: the fold never strips a word this short
     check_variant(["a"], ["as"], "fixed")
+    # 'News' keeps its s (4 letters) and an all-caps long word keeps it too
+    check_variant(["New"], ["News"], "fixed")
+    check_variant(["Recipe"], ["RECIPES"], "fixed")
     vocab_pool = ["Recipes", "Coding", "Travel", "Video generation", "a",
                   "DIY Crafts"]
     for _ in range(RUNS):

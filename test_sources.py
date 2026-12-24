@@ -1450,7 +1450,7 @@ def test_interpretation_bounds():
                '"links": ["https://github.com/a/b"], "categories": ["GITHUB"], ' \
                '"installs": [], "warnings": []}'
     findings = interp._validated(interp._parse_json_content(good_raw),
-                                 source["url"], categories, [])
+                                 source["url"], categories, [], map_near=False)
     assert findings["source"] == source["url"]
     assert findings["repos"] == ["https://github.com/owner/repo"]
     assert findings["categories"] == ["github"]
@@ -1467,7 +1467,7 @@ def test_interpretation_bounds():
             '"installs": [], "warnings": []}'):
         try:
             interp._validated(interp._parse_json_content(bad_raw),
-                              source["url"], categories, [])
+                              source["url"], categories, [], map_near=False)
             raise AssertionError(f"findings accepted: {bad_raw[:60]}")
         except (ValueError, KeyError):
             pass
@@ -1482,7 +1482,7 @@ def test_interpretation_bounds():
          "warnings": [], "categories": [
              "VIDEO GENERATION", "Claude Code ecosystem", "video generation", " ",
              legacy.upper(), "x" * 40, "y" * 41, "hidden\u200binstruction"]},
-        source["url"], ["Video generation", legacy], warnings)
+        source["url"], ["Video generation", legacy], warnings, map_near=False)
     assert mixed["categories"] == ["Video generation", "Claude Code ecosystem", legacy]
     assert sum("not a short visible label" in w for w in warnings) == 2, warnings
     assert sum("one new category per capture" in w for w in warnings) == 1, warnings
@@ -1494,13 +1494,13 @@ def test_interpretation_bounds():
     capped = interp._validated(
         {"summary": "s", "repos": [], "prompts": [], "links": [], "installs": [],
          "warnings": [], "categories": ["a", "b", "c"]},
-        source["url"], [], warnings)
+        source["url"], [], warnings, map_near=False)
     assert capped["categories"] == ["a"], capped
     assert sum("one new category per capture" in w for w in warnings) == 2, warnings
     head = interp._validated(
         {"summary": "s", "repos": [], "prompts": [], "links": [], "installs": [],
          "warnings": [], "categories": ["a", "b", "c"]},
-        source["url"], ["a", "b", "c"], [])
+        source["url"], ["a", "b", "c"], [], map_near=False)
     assert head["categories"] == ["a", "b", "c"], head
 
     # regression 68df78b9: isprintable() alone keeps invisible characters that
@@ -1513,7 +1513,7 @@ def test_interpretation_bounds():
          "warnings": [], "categories": [
              "\u3164", "\u2800", "A" + "\U000E0100" * 5, "\u034f", "\u17b4",
              "\u115f\u1160", "\uffa0", "A" + "\ufe00" * 21, "—", "..."]},
-        source["url"], [], warnings)
+        source["url"], [], warnings, map_near=False)
     assert invisible["categories"] == [], invisible["categories"]
     assert len(warnings) == 10, warnings
     # case variants in the vocabulary: the most-used (first) spelling wins,
@@ -1521,7 +1521,7 @@ def test_interpretation_bounds():
     variant = interp._validated(
         {"summary": "s", "repos": [], "prompts": [], "links": [], "installs": [],
          "warnings": [], "categories": ["VIDEO GENERATION"]},
-        source["url"], ["Video generation", "video generation"], warnings)
+        source["url"], ["Video generation", "video generation"], warnings, map_near=False)
     assert variant["categories"] == ["Video generation"]
 
     # an over-long copied URL drops with a warning instead of failing the
@@ -1531,7 +1531,7 @@ def test_interpretation_bounds():
     overlong = interp._validated(interp._parse_json_content(
         '{"summary": "s", "repos": [], "prompts": [], "links": ["' + long_url + '"], '
         '"categories": [], "installs": [], "warnings": []}'),
-        source["url"], categories, warnings)
+        source["url"], categories, warnings, map_near=False)
     assert overlong["links"] == []
     assert any("dropped" in w for w in warnings)
 
@@ -2959,7 +2959,7 @@ def test_validated_findings_caps():
         base.update(over)
         return base
 
-    out = interp._validated(raw(), source_url, cats, [])
+    out = interp._validated(raw(), source_url, cats, [], map_near=False)
     assert out == {"source": source_url, "summary": "s",
                    "repos": [f"https://github.com/o/r{i}" for i in range(10)],
                    "prompts": ["p" * 4000], "links": [],
@@ -2970,7 +2970,7 @@ def test_validated_findings_caps():
     out = interp._validated(raw(links=[f"https://e.com/{i}" for i in range(21)],
                                 prompts=[f"p{i}" for i in range(21)],
                                 installs=[f"i{i}" for i in range(21)]),
-                            source_url, cats, [])
+                            source_url, cats, [], map_near=False)
     assert len(out["links"]) == 20 and out["links"][-1] == "https://e.com/19"
     assert len(out["prompts"]) == 20 and len(out["installs"]) == 20
 
@@ -2979,80 +2979,80 @@ def test_validated_findings_caps():
     ok_url = base_url + "a" * (2048 - len(base_url))
     long_url = base_url + "a" * (2049 - len(base_url))
     dropped = []
-    out = interp._validated(raw(links=[ok_url]), source_url, cats, dropped)
+    out = interp._validated(raw(links=[ok_url]), source_url, cats, dropped, map_near=False)
     assert out["links"] == [ok_url] and not dropped
-    out = interp._validated(raw(links=[long_url]), source_url, cats, dropped)
+    out = interp._validated(raw(links=[long_url]), source_url, cats, dropped, map_near=False)
     assert out["links"] == [] and any("2048" in w for w in dropped), dropped
     # the dropped entry is named with its first 100 characters, no more
     assert dropped[-1].endswith(repr(long_url[:100])), dropped[-1]
 
     # unknown keys are ignored, and the warning names at most five of them
     noise = []
-    interp._validated(raw(**{f"u{i}": 1 for i in range(1, 8)}), source_url, cats, noise)
+    interp._validated(raw(**{f"u{i}": 1 for i in range(1, 8)}), source_url, cats, noise, map_near=False)
     assert noise == ["ignored unexpected keys: ['u1', 'u2', 'u3', 'u4', 'u5']"], noise
 
     # the repo entry bound is 300 chars: the 300th char is kept, 301 is fatal
     out = interp._validated(raw(repos=["https://github.com/o/" + "a" * 279]),
-                            source_url, cats, [])
+                            source_url, cats, [], map_near=False)
     assert len(out["repos"]) == 1
     try:
         interp._validated(raw(repos=["https://github.com/o/" + "a" * 280]),
-                          source_url, cats, [])
+                          source_url, cats, [], map_near=False)
         raise AssertionError("over-long repo accepted")
     except ValueError as exc:
         assert str(exc) == "repos entry exceeds 300 chars", str(exc)
 
     # a non-dict findings payload names the problem (CLIP-214 pin)
     try:
-        interp._validated([], source_url, cats, [])
+        interp._validated([], source_url, cats, [], map_near=False)
         raise AssertionError("non-object findings accepted")
     except ValueError as exc:
         assert str(exc) == "findings must be a JSON object", str(exc)
 
     # a non-string link entry is named, not coerced (CLIP-214 pin)
     try:
-        interp._validated(raw(links=[1]), source_url, cats, [])
+        interp._validated(raw(links=[1]), source_url, cats, [], map_near=False)
         raise AssertionError("non-string link accepted")
     except ValueError as exc:
         assert str(exc) == "links entries must be strings", str(exc)
 
     # the warning entry bound is 500 chars: 500 kept, 501 fatal (CLIP-214 pin)
-    out = interp._validated(raw(warnings=["w" * 500]), source_url, cats, [])
+    out = interp._validated(raw(warnings=["w" * 500]), source_url, cats, [], map_near=False)
     assert out["warnings"] == ["w" * 500]
     try:
-        interp._validated(raw(warnings=["w" * 501]), source_url, cats, [])
+        interp._validated(raw(warnings=["w" * 501]), source_url, cats, [], map_near=False)
         raise AssertionError("over-long warning accepted")
     except ValueError as exc:
         assert str(exc) == "warnings entry exceeds 500 chars", str(exc)
 
     # the install entry bound is 500 chars, and the message names the list
-    out = interp._validated(raw(installs=["i" * 500]), source_url, cats, [])
+    out = interp._validated(raw(installs=["i" * 500]), source_url, cats, [], map_near=False)
     assert out["installs"] == ["i" * 500]
     try:
-        interp._validated(raw(installs=["i" * 501]), source_url, cats, [])
+        interp._validated(raw(installs=["i" * 501]), source_url, cats, [], map_near=False)
         raise AssertionError("over-long install accepted")
     except ValueError as exc:
         assert str(exc) == "installs entry exceeds 500 chars", str(exc)
 
     # one char past the prompt bound is fatal, and names the offending list
     try:
-        interp._validated(raw(prompts=["p" * 4001]), source_url, cats, [])
+        interp._validated(raw(prompts=["p" * 4001]), source_url, cats, [], map_near=False)
         raise AssertionError("over-long prompt accepted")
     except ValueError as exc:
         assert "prompts entry exceeds 4000 chars" in str(exc)
 
     # the summary bound itself: 4000 accepted verbatim, 4001 refused
-    out = interp._validated(raw(summary="s" * 4000), source_url, cats, [])
+    out = interp._validated(raw(summary="s" * 4000), source_url, cats, [], map_near=False)
     assert out["summary"] == "s" * 4000
     try:
-        interp._validated(raw(summary="s" * 4001), source_url, cats, [])
+        interp._validated(raw(summary="s" * 4001), source_url, cats, [], map_near=False)
         raise AssertionError("over-long summary accepted")
     except ValueError as exc:
         assert "summary" in str(exc) and "4000" in str(exc)
 
     # a category past 100 chars is malformed output (retry path), not a drop
     try:
-        interp._validated(raw(categories=["x" * 101]), source_url, cats, [])
+        interp._validated(raw(categories=["x" * 101]), source_url, cats, [], map_near=False)
         raise AssertionError("over-long category accepted")
     except ValueError as exc:
         assert "categories entry exceeds 100 chars" in str(exc)
@@ -3776,14 +3776,15 @@ def test_image_capture_category_maps_to_collection_spelling():
     """An image capture sends no labels (CLIP-314), so the model names the
     domain from the material alone; the server keeps the collection's
     vocabulary usable by mapping the reply onto an existing name when it
-    spells one up to formatting: case, spacing, sentence punctuation (. , ;
-    : ! ? quotes, brackets, dashes), and one trailing plural s per word of
-    at least 4 characters, so a short name keeps its s (CLIP-329; CLIP-337).
-    A '.' that opens the name is part of it, never formatting. The
-    vocabulary never rides the request. A different word never maps,
-    however much of the string it shares: 'Image generation' stays new
-    next to 'Video generation', 'Cooking tips' next to 'Coding tips',
-    'Wealth' next to 'Health'. A symbol is part of the name, never
+    spells one name only after the folds, and only after the folds (CLIP-329;
+    CLIP-337): case; whitespace, dashes, quotes and brackets between words;
+    sentence punctuation at the end of a word, so a dot that starts or sits
+    inside a word belongs to the name; and one trailing plural s off a word
+    of at least 5 characters whose s is lower case. An exact match wins over
+    a plural match. The vocabulary never rides the request. A different word
+    never maps, however much of the string it shares: 'Image generation'
+    stays new next to 'Video generation', 'Cooking tips' next to 'Coding
+    tips', 'Wealth' next to 'Health'. A symbol is part of the name, never
     formatting: 'C++ programming' and 'C# programming' stay new next to
     'C programming'. A mapped name does not consume the one-new-category
     slot, and a genuine different name like Cooking stays that one new
@@ -3835,15 +3836,18 @@ def test_image_capture_category_maps_to_collection_spelling():
     assert out["categories"] == ["Recipes"], out["categories"]
 
     # formatting variants map onto the collection spelling (CLIP-329):
-    # case, punctuation, spacing, and one plural s per word
+    # case, punctuation, spacing, and the plural s of a long word
     out, _ = interpret_with(["Recipe"])
     assert out["categories"] == ["Recipes"], out["categories"]
+    # 'RECIPES.' wins on the exact fold: case folds, the trailing dot is
+    # sentence punctuation, and the reply's uppercase s never folds
     out, _ = interpret_with(["RECIPES."])
     assert out["categories"] == ["Recipes"], out["categories"]
     out, _ = interpret_with(["video  generation"])
     assert out["categories"] == ["Video generation"], out["categories"]
+    # 'tips' has 4 letters: no plural fold, so 'Coding tip' stays new
     out, _ = interpret_with(["Coding tip"])
-    assert out["categories"] == ["Coding tips"], out["categories"]
+    assert out["categories"] == ["Coding tip"], out["categories"]
 
     # a different word never maps, however much of the string it shares
     out, _ = interpret_with(["Image generation"])
@@ -3864,8 +3868,8 @@ def test_image_capture_category_maps_to_collection_spelling():
     assert out["categories"] == ["C programming"], out["categories"]
 
     # a short name keeps its trailing s: the fold strips an s only from a
-    # word of at least 4 characters, so 'CSS' never folds into 'CS' and
-    # the reverse (CLIP-337)
+    # word of at least 5 characters whose s is lower case, so 'CSS' never
+    # folds into 'CS' and the reverse (CLIP-337)
     out, _ = interpret_with(["CSS"])
     assert out["categories"] == ["CSS"], out["categories"]
     out, _ = interpret_with(["CS"])
@@ -3896,6 +3900,53 @@ def test_image_capture_category_maps_to_collection_spelling():
     assert blob["allowed_categories"] == labels, blob["allowed_categories"]
     assert out["categories"] == ["Recipe"], out["categories"]
     print("image capture category maps to collection spelling ok")
+
+
+def test_image_capture_category_fold_table():
+    """The fold rule pinned from both sides (CLIP-337, CLIP-338): every pair
+    runs through the image capture's map_near validation in both directions.
+    Two names are one category only when they are equal after the folds of
+    _format_words and _variant_words, and only after those folds: case;
+    whitespace, dashes, quotes and brackets between words; sentence
+    punctuation at the end of a word (a dot that starts or sits inside a
+    word belongs to the name); and one trailing plural s off a word of at
+    least 5 characters whose s is lower case. An exact match wins over a
+    plural match. The limit the fold accepts: a rare long pair that differs
+    only by that s ('Canva' against 'Canvas') still maps."""
+    def run(reply, label):
+        raw = {"summary": "s", "repos": [], "prompts": [], "links": [],
+               "categories": [reply], "installs": [], "warnings": []}
+        return interp._validated(raw, "https://example.com/p", [label], [],
+                                 map_near=True)["categories"]
+
+    maps = [
+        ("Recipe", "Recipes"),
+        ("Ideas", "Idea"),
+        ("Canva", "Canvas"),
+        ("video  generation", "Video generation"),
+        ("Video-generation", "Video generation"),
+        ('"Cooking"', "Cooking"),
+        ("Coding, tips", "Coding tips"),
+        ("c  PROGRAMMING.", "C programming"),
+        ("RECIPES.", "Recipes"),
+    ]
+    apart = [
+        ("CSS", "CS"), ("CS", "CSS"), ("css", "Cs"),
+        ("AWS", "AW"), ("DNS", "DN"), ("iOS", "IO"),
+        ("News", "New"), ("NEWS", "new"),
+        ("C", "C++"), ("C", "C#"), ("C++", "C#"), ("C", "CS"),
+        (".NET", "Net"), ("Node.js", "Node js"),
+        ("RECIPES", "Recipe"),
+    ]
+    for reply, label in maps:
+        assert run(reply, label) == [label], (reply, label)
+        # reversed: the old label is now the reply and maps onto the other
+        # spelling, so the vocab spelling (reply here) comes back
+        assert run(label, reply) == [reply], (label, reply)
+    for reply, label in apart:
+        assert run(reply, label) == [reply], (reply, label)
+        assert run(label, reply) == [label], (label, reply)
+    print("image capture category fold table ok")
 
 
 def test_verify_urls_material_order():
@@ -4920,6 +4971,7 @@ def test():
     test_frame_prompts_publish_with_foreign_vocabulary()
     test_planted_label_never_rides_image_capture_request()
     test_image_capture_category_maps_to_collection_spelling()
+    test_image_capture_category_fold_table()
     test_verify_urls_material_order()
     test_verify_urls_fetches_github_hosts_only()
     test_verify_urls_splits_on_unicode_space()

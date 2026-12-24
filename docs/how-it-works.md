@@ -63,9 +63,16 @@ The container runs both roles from one image: `Dockerfile` `ENTRYPOINT deploy/en
 4. **Interpret** — one admin-managed OpenAI-compatible endpoint (any local or
    remote vision model) reads the acquired material and returns repos, prompts,
    links and a category, with warnings for anything it could not see or verify.
-   The model reuses the collection's categories and names a new one only when
-   none fits. GitHub READMEs are interpreted too; Hugging Face, arXiv and Colab
-   pages stay metadata only.
+   A text capture sees the collection's category labels and reuses one when
+   it fits. An image capture sees no labels; the worker maps its reply onto
+   an existing name when the two names are equal after the folds of
+   `_variant_words` — case; whitespace, dashes, quotes and brackets between
+   words; sentence punctuation at the end of a word, so a dot that starts or
+   sits inside a word stays; one plural s off a word of at least 5 characters
+   whose s is lower case — and names a new one only when none matches. The
+   fold accepts a rare long pair that differs only by that plural s (`Canva`
+   against `Canvas`). GitHub READMEs are interpreted too; Hugging Face, arXiv
+   and Colab pages stay metadata only.
    Pick a provider from the list — OpenAI, Anthropic, Gemini, OpenRouter, Groq,
    Mistral, xAI, Z.AI, Ollama, llama.cpp, LM Studio, vLLM, or anything else you type —
    and the model names are fetched from that endpoint rather than guessed.
@@ -151,6 +158,7 @@ sequenceDiagram
     Worker->>Acq: acquire url into staging/job-id
     Acq-->>Worker: source dict, assets published to assets dir
     Worker->>Model: material, categories, screening key
+    Note over Model: an image capture sends no labels to the model; the worker maps the reply onto an existing name when the folds match
     Model-->>Worker: validated findings JSON
     Worker->>Services: store_findings, screening gate
     Services->>DB: Entry and Contribution rows, job done
