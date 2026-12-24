@@ -3792,7 +3792,7 @@ def test_image_capture_category_maps_to_collection_spelling():
     config = {"base_url": "http://h/v1", "model": "m"}
     labels = ["Recipes", "Coding", "Travel", "Video generation",
               "Coding tips", "Health", "C programming", "CS", "CSS",
-              "IO development", "AW", "DN", "Net"]
+              "IO development", "AW", "DN", "Net", ".NET"]
     source = {"url": "https://example.com/p", "title": "t", "desc": "",
               "text": "a cooking carousel: preheat, bake, serve",
               "links": [], "assets": [{"kind": "video", "path": "v.mp4"}],
@@ -3878,6 +3878,9 @@ def test_image_capture_category_maps_to_collection_spelling():
     assert out["categories"] == ["DNS"], out["categories"]
     # a '.' that opens the name is part of it: '.NET' stays new next to 'Net'
     out, _ = interpret_with([".NET"])
+    assert out["categories"] == [".NET"], out["categories"]
+    # case and a trailing dot are still formatting on a dotted name
+    out, _ = interpret_with([".net."])
     assert out["categories"] == [".NET"], out["categories"]
 
     # a mapped name does not consume the one-new-category slot
