@@ -1,6 +1,11 @@
 pluginManagement {
     repositories {
         google()
+        // Same Maven Central mirror rationale as dependencyResolutionManagement
+        // below: plugin-classpath modules (for example the Kotlin Gradle
+        // plugin) also download from mavenCentral(), and a Central 429 aborts
+        // configuration. mavenCentral() stays as the fallback.
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -9,6 +14,12 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        // Full mirror of Maven Central, tried before mavenCentral(). Maven
+        // Central rate-limits CI runners (HTTP 429 on the large Robolectric
+        // android-all jars), and Gradle aborts resolution on a non-404 error
+        // instead of trying the next repository. mavenCentral() stays as the
+        // fallback for artifacts the mirror does not serve.
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
         mavenCentral()
     }
 }
