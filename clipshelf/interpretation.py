@@ -493,9 +493,12 @@ def _variant_words(text):
     off each word of at least 5 characters whose original s is lower case.
     'Recipe' folds onto 'Recipes' and 'Canva' onto 'Canvas', while a short
     name keeps its s in every letter case: 'CSS' never folds into 'CS',
-    'News' not into 'New', 'iOS' not into 'IO'. The plural fold still
-    merges a rare long pair that differs only by that s; the collection
-    then holds both spellings until a capture uses one. A different word,
+    'News' not into 'New', 'iOS' not into 'IO'. The plural fold merges
+    long names that differ only by that s: 'Pandas' folds onto 'Panda',
+    'Windows' onto 'Window', 'Teams' onto 'Team', 'Sales' onto 'Sale', so
+    a capture about one lands in the existing singular spelling, while a
+    pair the fold keeps apart leaves both spellings in the collection. A
+    different word,
     or a symbol inside a word, makes the lists differ, however much of the
     string the names share."""
     out = []

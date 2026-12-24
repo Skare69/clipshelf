@@ -70,8 +70,9 @@ The container runs both roles from one image: `Dockerfile` `ENTRYPOINT deploy/en
    words; sentence punctuation at the end of a word, so a dot that starts or
    sits inside a word stays; one plural s off a word of at least 5 characters
    whose s is lower case — and names a new one only when none matches. The
-   fold accepts a rare long pair that differs only by that plural s (`Canva`
-   against `Canvas`). GitHub READMEs are interpreted too; Hugging Face, arXiv
+   fold merges long names that differ only by that plural s (`Pandas` lands
+   in `Panda`, `Windows` in `Window`, `Teams` in `Team`, `Sales` in `Sale`).
+   GitHub READMEs are interpreted too; Hugging Face, arXiv
    and Colab pages stay metadata only.
    Pick a provider from the list — OpenAI, Anthropic, Gemini, OpenRouter, Groq,
    Mistral, xAI, Z.AI, Ollama, llama.cpp, LM Studio, vLLM, or anything else you type —

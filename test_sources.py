@@ -3986,8 +3986,10 @@ def test_image_capture_category_fold_table():
     punctuation at the end of a word (a dot that starts or sits inside a
     word belongs to the name); and one trailing plural s off a word of at
     least 5 characters whose s is lower case. An exact match wins over a
-    plural match. The limit the fold accepts: a rare long pair that differs
-    only by that s ('Canva' against 'Canvas') still maps."""
+    plural match. The merges the fold accepts: long names that differ only
+    by that s ('Pandas' against 'Panda', 'Windows' against 'Window',
+    'Teams' against 'Team', 'Sales' against 'Sale', 'Canva' against
+    'Canvas') still map."""
     def run(reply, label):
         raw = {"summary": "s", "repos": [], "prompts": [], "links": [],
                "categories": [reply], "installs": [], "warnings": []}
@@ -4009,6 +4011,9 @@ def test_image_capture_category_fold_table():
     apart = [
         ("CSS", "CS"), ("CS", "CSS"), ("css", "Cs"),
         ("AWS", "AW"), ("DNS", "DN"), ("iOS", "IO"),
+        # 'x' is not sentence punctuation: 'Linux' stays new next to
+        # 'Linu', where only one side ends in the letter (CLIP-349)
+        ("Linux", "Linu"),
         ("News", "New"), ("NEWS", "new"),
         ("C", "C++"), ("C", "C#"), ("C++", "C#"), ("C", "CS"),
         (".NET", "Net"), ("Node.js", "Node js"),
