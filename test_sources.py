@@ -3777,11 +3777,13 @@ def test_image_capture_category_maps_to_collection_spelling():
     domain from the material alone; the server keeps the collection's
     vocabulary usable by mapping the reply onto an existing name when it
     spells one up to formatting: case, spacing, sentence punctuation (. , ;
-    : ! ? quotes, brackets, dashes), and one trailing plural s per word
-    (CLIP-329). The vocabulary never rides the request. A different word
-    never maps, however much of the string it shares: 'Image generation'
-    stays new next to 'Video generation', 'Cooking tips' next to 'Coding
-    tips', 'Wealth' next to 'Health'. A symbol is part of the name, never
+    : ! ? quotes, brackets, dashes), and one trailing plural s per word of
+    at least 4 characters, so a short name keeps its s (CLIP-329; CLIP-337).
+    A '.' that opens the name is part of it, never formatting. The
+    vocabulary never rides the request. A different word never maps,
+    however much of the string it shares: 'Image generation' stays new
+    next to 'Video generation', 'Cooking tips' next to 'Coding tips',
+    'Wealth' next to 'Health'. A symbol is part of the name, never
     formatting: 'C++ programming' and 'C# programming' stay new next to
     'C programming'. A mapped name does not consume the one-new-category
     slot, and a genuine different name like Cooking stays that one new
@@ -3789,7 +3791,8 @@ def test_image_capture_category_maps_to_collection_spelling():
     its near variant stays new."""
     config = {"base_url": "http://h/v1", "model": "m"}
     labels = ["Recipes", "Coding", "Travel", "Video generation",
-              "Coding tips", "Health", "C programming"]
+              "Coding tips", "Health", "C programming", "CS", "CSS",
+              "IO development", "AW", "DN", "Net"]
     source = {"url": "https://example.com/p", "title": "t", "desc": "",
               "text": "a cooking carousel: preheat, bake, serve",
               "links": [], "assets": [{"kind": "video", "path": "v.mp4"}],
@@ -3859,6 +3862,23 @@ def test_image_capture_category_maps_to_collection_spelling():
     # formatting around the plain name still maps
     out, _ = interpret_with(["c  PROGRAMMING."])
     assert out["categories"] == ["C programming"], out["categories"]
+
+    # a short name keeps its trailing s: the fold strips an s only from a
+    # word of at least 4 characters, so 'CSS' never folds into 'CS' and
+    # the reverse (CLIP-337)
+    out, _ = interpret_with(["CSS"])
+    assert out["categories"] == ["CSS"], out["categories"]
+    out, _ = interpret_with(["CS"])
+    assert out["categories"] == ["CS"], out["categories"]
+    out, _ = interpret_with(["iOS development"])
+    assert out["categories"] == ["iOS development"], out["categories"]
+    out, _ = interpret_with(["AWS"])
+    assert out["categories"] == ["AWS"], out["categories"]
+    out, _ = interpret_with(["DNS"])
+    assert out["categories"] == ["DNS"], out["categories"]
+    # a '.' that opens the name is part of it: '.NET' stays new next to 'Net'
+    out, _ = interpret_with([".NET"])
+    assert out["categories"] == [".NET"], out["categories"]
 
     # a mapped name does not consume the one-new-category slot
     out, _ = interpret_with(["Recipe", "Meal Prep"])

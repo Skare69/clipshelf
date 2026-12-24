@@ -609,12 +609,19 @@ _NAME_SEPARATORS = re.compile(
 def _variant_words(text):
     """Formatting-folded word list for _variant_category: casefold, split
     on whitespace and _NAME_SEPARATORS only, and one trailing plural s off
-    each word of at least 3 characters (so 'as' and 'is' keep their s).
-    Two names with equal word lists are formatting variants of one name; a
-    different word, or a symbol inside a word, makes the lists differ,
-    however much of the string the names share."""
-    return [w[:-1] if len(w) > 2 and w.endswith("s") else w
-            for w in _NAME_SEPARATORS.split(text.casefold()) if w]
+    each word of at least 4 characters. 'as' and 'is' keep their s, and a
+    short name keeps it too: 'CSS' never folds into 'CS', 'AWS' into 'AW',
+    'DNS' into 'DN', 'iOS development' into 'IO development' (CLIP-337).
+    A '.' that opens the name goes back onto the first word ('.NET' is one
+    name, not the word 'NET', so it never maps onto 'Net'). Two names with
+    equal word lists are formatting variants of one name; a different
+    word, or a symbol inside a word, makes the lists differ, however much
+    of the string the names share."""
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") else w
+             for w in _NAME_SEPARATORS.split(text.casefold()) if w]
+    if words and text.startswith("."):
+        words[0] = text[:1] + words[0]
+    return words
 
 
 def _variant_category(text, labels):
@@ -624,10 +631,13 @@ def _variant_category(text, labels):
     cannot echo the collection's spellings and every reply became a new
     category. The server maps the reply onto an existing name when the two
     _variant_words lists are equal: case, spacing, sentence punctuation,
-    and one plural s per word differ only as formatting. A different word
-    never maps ('Image generation' stays new next to 'Video generation')
-    and neither does a different symbol ('C++ programming' stays new next
-    to 'C programming'). No ratio ever compares the strings: a similarity
+    and one plural s per word of at least 4 characters differ only as
+    formatting. A different word never maps ('Image generation' stays new
+    next to 'Video generation'), neither does a different symbol ('C++
+    programming' stays new next to 'C programming'), a short name keeps
+    its s ('CSS' stays new next to 'CS', CLIP-337), and a '.' that opens
+    the reply stays inside its word ('.NET' stays new next to 'Net'). No
+    ratio ever compares the strings: a similarity
     threshold merged names that share most characters, and a fold that
     dropped symbols merged 'C++' into 'C'. Most used first
     (worker._categories), so the first formatting variant wins.

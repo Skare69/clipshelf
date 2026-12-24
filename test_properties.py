@@ -587,7 +587,10 @@ def prop_validated(rng):
         # the rule and not the code's regex: casefold; whitespace and the
         # format characters separate words; every other character (symbols
         # such as + # &, combining marks, digits, letters) stays inside its
-        # word; one trailing plural s per word of at least 3 characters
+        # word; one trailing plural s per word of at least 4 characters (a
+        # shorter word keeps its s, so 'CSS' never folds into 'CS'); a '.'
+        # that opens the text goes back onto the first word ('.NET' is not
+        # the word 'NET')
         words, word = [], ""
         for ch in text.casefold():
             if ch.isspace() or ch in format_chars:
@@ -598,8 +601,11 @@ def prop_validated(rng):
                 word += ch
         if word:
             words.append(word)
-        return [w[:-1] if len(w) > 2 and w.endswith("s") else w
-                for w in words]
+        words = [w[:-1] if len(w) > 3 and w.endswith("s") else w
+                 for w in words]
+        if words and text[:1] == ".":
+            words[0] = "." + words[0]
+        return words
 
     def check_variant(vocab, entries, tag):
         out = interpretation._validated(
@@ -640,6 +646,16 @@ def prop_validated(rng):
     check_variant(["C programming"], ["C++ programming"], "fixed")
     check_variant(["C programming"], ["C# programming"], "fixed")
     check_variant(["C"], ["C++"], "fixed")
+    # CLIP-337: a short name keeps its trailing s ('CSS' never folds into
+    # 'CS' and the reverse), and a '.' that opens the name stays inside it
+    check_variant(["CS"], ["CSS"], "fixed")
+    check_variant(["CSS"], ["CS"], "fixed")
+    check_variant(["IO development"], ["iOS development"], "fixed")
+    check_variant(["AW"], ["AWS"], "fixed")
+    check_variant(["DN"], ["DNS"], "fixed")
+    check_variant(["Net"], [".NET"], "fixed")
+    # 'as' keeps its s: the fold never strips a word this short
+    check_variant(["a"], ["as"], "fixed")
     vocab_pool = ["Recipes", "Coding", "Travel", "Video generation", "a",
                   "DIY Crafts"]
     for _ in range(RUNS):
