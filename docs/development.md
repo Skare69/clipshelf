@@ -243,6 +243,23 @@ and every GitHub Action is pinned to a commit SHA. Bump these deliberately,
 one review per bump; the publish workflow additionally verifies the built
 image's installed packages against the lock before pushing.
 
+Android dependencies resolve without a checksum gate. The Gradle build
+(`android/`) reads repositories in this order: `google()`, then Google's
+Maven Central mirror `https://maven-central.storage-download.googleapis.com/maven2/`,
+then `mavenCentral()` as the fallback. Maven Central itself lists that mirror
+as `google-maven-central` in its `.meta/repository-metadata.xml`. The mirror
+sits first because Maven Central rate-limits CI runners with HTTP 429 on the
+large Robolectric android-all jars, and Gradle aborts resolution on a non-404
+error instead of trying the next repository (ci.yml failed this way on
+2026-12-24, run 51601927479). Trust basis: unlike the Python side, the
+Android build verifies no artifact checksums — there is no
+`android/gradle/verification-metadata.xml` and Gradle dependency locking is
+off — so the build trusts the mirror to serve the same bytes as Maven
+Central. That trust rests on the mirror's operator (Google, announced
+2015-11-05) and on Maven Central naming the mirror in the metadata file
+above; the mirror's own index page states "This is not an officially
+supported Google product".
+
 ## Licenses
 
 Bundled third-party code is inventoried in
