@@ -781,6 +781,29 @@ class ImportTests(MigrationMixin, TestCase):
         self.assertIn("https://example.invalid/]52;c;SGVsbG8=", value)
         self.assertIn("error: boom ]52;c;R2VpbA= done", value)
 
+    def test_pending_requeued_import_prints_no_error_text(self):
+        # A re-uploaded file requeues an errored record:
+        # requeue_errored_import writes manifest["error"] = None, so the
+        # get('error', '') default never applies. pending must not print
+        # the literal "None" for the healthy record.
+        staging_rel = "staging/requeued.json"
+        record = models.ImportRecord.objects.create(
+            user=self.user, input_digest=uuid.uuid4().hex,
+            manifest={"status": "error", "error": "boom",
+                      "staging": staging_rel,
+                      "collection_id": str(self.personal.id)})
+        old = services.requeue_errored_import(record, staging_rel)
+        self.assertEqual(old, staging_rel)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
+        self.assertIsNone(record.manifest["error"])
+        out = io.StringIO()
+        with override_settings(DATA_DIR=str(self.tmp)):
+            call_command("pending", "--user", "m1@example.com", stdout=out)
+        value = out.getvalue()
+        self.assertNotIn("None", value)
+        self.assertIn("status=pending", value)
+
     def test_staged_legacy_record_imports_with_missing_media_recorded(self):
         # The browser-upload path: a legacy library.json staged under DATA_DIR
         # and drained through run_staged_import, with no import-cache present.

@@ -34,7 +34,7 @@ class Command(BaseCommand):
         for record in imports:
             self.stdout.write(
                 f"import  {str(record.id)[:8]} status={record.manifest.get('status', '?'):8} "
-                f"{lib.strip_controls(record.manifest.get('error', ''))}")
+                f"{lib.strip_controls(record.manifest.get('error') or '')}")
         total = jobs.count()
         self.stdout.write(self.style.SUCCESS(
             f"{total} pending job(s), {imports.count()} open import(s) for {user.email}"))
