@@ -289,14 +289,24 @@ directory and on existing backups once.
 already holds a database. Both take the exclusive data lock: stop web and
 worker first.
 
-Restore publishes the snapshot's access state as it was: a membership removed
-or an account disabled after the backup comes back when you serve the
-restored data. Restore itself expires every snapshot session and bumps every
-account's `session_version`, so cookies and API session tokens from before
-the restore never validate and every user must log in again. Check the
-snapshot's memberships and account states against your revocation records
-and re-apply what happened after the backup (remove members, disable
-accounts) before you serve the restored data.
+Restore publishes the snapshot's access state as it was. A membership removed
+after the backup comes back when you serve the restored data. An account
+disabled after the backup comes back enabled. A password changed after the
+backup reverts to its snapshot value, so the old password works again until
+the account changes it.
+
+Restore itself expires every snapshot session and bumps every account's
+`session_version`. Cookies and API session tokens from before the restore
+never validate, and every user must log in again. Restore also expires every
+invitation link that the snapshot holds live: admin signup invitations and
+shared-collection invitation links.
+
+A link revoked after the backup stays dead. Every link that was live at
+backup time is dead too. Send new invitations to anyone who still needs one.
+Check the snapshot's memberships and account states against your revocation
+records. Remove members and disable accounts again where the snapshot came
+back with old state. Reset the passwords that changed after the backup,
+before you serve the restored data.
 
 ```
 CLIPSHELF_DATA_DIR=./data .venv/bin/python clipshelf.py backup --output /backups/clipshelf-2026-10-06

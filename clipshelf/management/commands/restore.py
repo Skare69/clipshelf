@@ -11,13 +11,20 @@ retries safely. Failed or crashed attempts leave their staged files and
 assets.gen-* directories on disk; cleanup is a manual operator decision.
 
 Revocation reconciliation: a snapshot predates every post-backup account
-disable and password change, and its django_session rows would revive
-pre-revocation browser cookies and X-Session-Token values. Restore bumps
-every session_version and drops every session row in the staged copy before
-publication, so restored credentials cannot validate. It cannot undo the
-snapshot's access state itself: removed memberships and disabled accounts
-come back as they were at backup time; re-apply those before serving
-(docs/operations.md).
+disable, invitation revocation, and password change. Its django_session
+rows would revive pre-revocation browser cookies and X-Session-Token
+values. Restore bumps every session_version and drops every session row in
+the staged copy, so restored credentials cannot validate. The snapshot also
+holds every invitation link that was live at backup time, so a link revoked
+after the backup comes back live. Restore expires every still-live signup
+and collection invitation row in the staged copy, so no restored link
+admits anyone. Invite again anyone who still needs access.
+
+Restore cannot undo the snapshot's access state. Removed memberships and
+disabled accounts come back as they were. A password changed after the
+backup reverts to its snapshot value, so the old password works again.
+Re-apply removals and disables, and reset passwords changed after the
+backup, before serving (docs/operations.md).
 """
 import json
 import os
@@ -30,6 +37,7 @@ from pathlib import Path
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connections
+from django.utils import timezone
 
 from clipshelf.management.locks import data_lock
 
@@ -42,8 +50,10 @@ REQUIRED_SOURCE_TABLES = frozenset(
 class Command(BaseCommand):
     help = ("Restore a clipshelf backup into the current (empty) data directory. "
             "Refuses to touch a live instance. Run only on an isolated instance "
-            "with web/worker stopped. Expires every snapshot session and bumps "
-            "every session_version; re-apply post-backup revocations before serving.")
+            "with web/worker stopped. Expires every snapshot session and "
+            "invitation link and bumps every session_version. Re-apply "
+            "post-backup revocations, and reset passwords changed after the "
+            "backup, before serving.")
     owns_data_lock = True
 
     def add_arguments(self, parser):
@@ -129,12 +139,29 @@ class Command(BaseCommand):
                 # session row so restored credentials cannot validate. The
                 # snapshot's access state itself — memberships, disabled
                 # flags — is published unchanged; docs/operations.md tells the
-                # operator to re-apply it.
+                # operator to re-apply it. The snapshot also holds every
+                # invitation link that was live at backup time: owner
+                # revocation, member removal and admin disable all expire
+                # links after the backup, and none of that history survives
+                # into the live data. Expire every still-live invitation row
+                # too, so no restored link admits anyone; the operator
+                # re-invites instead.
                 con.execute(
                     "UPDATE clipshelf_user SET session_version = "
                     "session_version + 1")
                 if "django_session" in tables:
                     con.execute("DELETE FROM django_session")
+                # The staged copy is raw SQLite, so stamp expiry exactly as
+                # this backend stores DateTimeField values: every liveness
+                # check compares expires_at strings.
+                now_sql = connections["default"].ops.adapt_datetimefield_value(
+                    timezone.now())
+                for table in ("clipshelf_invitation",
+                              "clipshelf_collectioninvitation"):
+                    if table in tables:
+                        con.execute(
+                            f"UPDATE {table} SET expires_at = ? "
+                            "WHERE expires_at > ?", [now_sql, now_sql])
                 con.commit()
             finally:
                 con.close()
@@ -185,10 +212,12 @@ class Command(BaseCommand):
             f"restored backup from {manifest.get('created_at', '?')} "
             f"(instance_id={instance_id}, counts={manifest.get('counts', {})})"))
         self.stdout.write(self.style.WARNING(
-            "snapshot sessions were expired and every session_version was "
-            "bumped; the snapshot's memberships and account states came back "
-            "as they were — re-apply revocations made after the backup "
-            "(removed members, disabled accounts) before serving"))
+            "snapshot sessions and live invitation links were expired and "
+            "every session_version was bumped; the snapshot's memberships, "
+            "account states and passwords came back as they were — re-apply "
+            "revocations made after the backup (removed members, disabled "
+            "accounts), re-invite, and reset passwords changed after the "
+            "backup before serving"))
         self.stdout.write(
             "set these environment/config values before serving if not already: "
             + (", ".join(secrets_needed) if secrets_needed else "(none recorded)"))

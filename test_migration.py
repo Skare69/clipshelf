@@ -1117,6 +1117,83 @@ class BackupRestoreTests(MigrationMixin, TransactionTestCase):
                 "/api/entries", headers={"x-session-token": token}).status_code,
             401, "the restored snapshot must not revive the X-Session-Token")
 
+    def test_restore_expires_live_invitations_on_real_schema(self):
+        """CLIP-332: the snapshot holds every invitation link that was live at
+        backup time, and restore cannot know which links were revoked after
+        it. The reconcile step must expire every still-live invitation row,
+        so a collection link an owner revoked after the backup cannot admit
+        its addressee again and a revoked signup link cannot admit a signup."""
+        owner = models.User.objects.create_user(
+            username="inv-owner", email="owner@example.com")
+        invitee = models.User.objects.create_user(
+            username="inv-invitee", email="invitee@example.com")
+        admin = models.User.objects.create_user(
+            username="inv-admin", email="admin@example.com")
+        collection = models.Collection.objects.create(
+            name="team", kind=models.Collection.Kind.SHARED, owner=owner)
+        signup_token = secrets.token_urlsafe(32)
+        signup_invite = models.Invitation.objects.create(
+            email="newmember@example.com",
+            token_hash=invitation_token_hash(signup_token),
+            created_by=admin,
+            expires_at=timezone.now() + timedelta(days=7))
+        member_token = secrets.token_urlsafe(32)
+        member_invite = models.CollectionInvitation.objects.create(
+            collection=collection,
+            email="invitee@example.com",
+            token_hash=invitation_token_hash(member_token),
+            created_by=owner,
+            expires_at=timezone.now() + timedelta(days=7))
+
+        data_dir = self.tmp / "backup-data"
+        data_dir.mkdir()
+        target = self.tmp / "invitation-backup"
+        fresh = self.tmp / "fresh-data"
+        fresh_db = fresh / "db.sqlite3"
+        with override_settings(DATA_DIR=str(data_dir)):
+            call_command("backup", "--output", str(target), stdout=io.StringIO())
+        # The owner revoke and the admin disable that expire these links run
+        # only against the live data after the backup: the snapshot keeps
+        # both rows live.
+        now = timezone.now()
+        models.CollectionInvitation.objects.filter(
+            pk=member_invite.pk).update(expires_at=now)
+        models.Invitation.objects.filter(
+            pk=signup_invite.pk).update(expires_at=now)
+        with override_settings(DATA_DIR=str(fresh),
+                               DATABASES={"default": {
+                                   "ENGINE": "django.db.backends.sqlite3",
+                                   "NAME": str(fresh_db)}}):
+            call_command("restore", "--input", str(target), stdout=io.StringIO())
+        # Production stops the app, restore swaps the database file, and the
+        # app serves the restored copy through fresh connections. Do the same
+        # here: override_settings(DATABASES=...) does not close the wrapper's
+        # open connection (Django marks DATABASES a complex override), so stop
+        # it explicitly and publish the restored file into the live path.
+        connections.close_all()
+        live_db = Path(connections["default"].settings_dict["NAME"])
+        for suffix in ("-wal", "-shm"):
+            Path(str(live_db) + suffix).unlink(missing_ok=True)
+        shutil.copyfile(fresh_db, live_db)
+        member_invite.refresh_from_db()
+        signup_invite.refresh_from_db()
+        self.assertLessEqual(member_invite.expires_at, timezone.now())
+        self.assertLessEqual(signup_invite.expires_at, timezone.now())
+        # The redeemed link refuses and materializes no membership.
+        invitee_client = Client()
+        invitee_client.force_login(invitee)
+        response = invitee_client.get(
+            f"/collections/invitations/{member_token}")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(
+            models.Membership.objects.filter(
+                collection=collection, user=invitee).exists(),
+            "the restored snapshot must not revive the revoked link")
+        # The revoked signup link does not restart the signup flow.
+        response = Client().get(f"/invite/{signup_token}")
+        self.assertRedirects(
+            response, reverse("account_login"), fetch_redirect_response=False)
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_backup_directory_and_snapshot_are_private_under_default_umask(self):
         """Under umask 0022 the backup directory is 0700 and db.sqlite3 0600:
