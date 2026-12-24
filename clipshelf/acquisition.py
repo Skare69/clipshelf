@@ -64,28 +64,43 @@ PROFILE_TITLE_MAX = 300          # characters kept per listed post title
 
 
 class ImportBudgetExhausted(AcquisitionError):
-    """ImportBudget.spend failed; import_export turns it into per-item errors."""
+    """ImportBudget.spend or charge_bytes failed; import_export turns it into
+    per-item errors."""
 
 
 IMPORT_TIME_BUDGET = 30 * 60      # inline network work per import, seconds
 IMPORT_FETCH_BUDGET = 2000        # network fetches per import
+# Cumulative media bytes one import may stage (slides, videos, page bodies,
+# extractor output); CLIPSHELF_IMPORT_BUDGET_BYTES overrides the default.
+IMPORT_BUDGET_BYTES = int(os.environ.get("CLIPSHELF_IMPORT_BUDGET_BYTES") or (2 << 30))
 
 
 class ImportBudget:
-    """Total fetch and wall-clock allowance for one import_items call, so one
-    upload with many slow media URLs cannot hold a worker slot for days.
-    import_export fails the remaining media items honestly once it is spent."""
+    """Total fetch, wall-clock, and byte allowance for one import_items call,
+    so one upload with many slow or large media URLs cannot fill shared
+    storage or hold a worker slot for days. import_export fails the remaining
+    media items honestly once a bound is spent."""
 
-    def __init__(self, fetches=None, seconds=None):
+    def __init__(self, fetches=None, seconds=None, bytes=None):
         self.left = IMPORT_FETCH_BUDGET if fetches is None else fetches
         self.deadline = time.monotonic() + (
             IMPORT_TIME_BUDGET if seconds is None else seconds)
+        self.left_bytes = IMPORT_BUDGET_BYTES if bytes is None else bytes
 
     def spend(self):
-        """Charge one network fetch; raise once either bound is spent."""
+        """Charge one network fetch; raise once any bound is spent."""
+        if self.left_bytes <= 0:
+            raise ImportBudgetExhausted("import media byte budget exhausted")
         if self.left <= 0 or time.monotonic() >= self.deadline:
             raise ImportBudgetExhausted("import fetch budget exhausted")
         self.left -= 1
+
+    def charge_bytes(self, count):
+        """Charge media bytes as they arrive; raise before the allowance is
+        crossed, so the crossing file is discarded whole, never written."""
+        if count > self.left_bytes:
+            raise ImportBudgetExhausted("import media byte budget exhausted")
+        self.left_bytes -= count
 
 
 def new_source(original_url):
@@ -196,9 +211,11 @@ def _direct_media_cap(ctype):
     return MEDIA_MAX_BYTES if ctype.startswith(("image/", "video/")) else PAGE_MAX_BYTES
 
 
-def _acquire_page(url, directory, source):
+def _acquire_page(url, directory, source, budget=None):
     resp = network.fetch_public(url, max_bytes=_direct_media_cap,
                                 timeout=max(network.DEFAULT_TIMEOUT, 120))
+    if budget is not None:
+        budget.charge_bytes(len(resp["body"]))
     ctype = resp["content_type"]
     if ctype.startswith("image/"):
         store_bytes(source, directory, _filename_from_url(resp["url"]), resp["body"],
@@ -386,12 +403,13 @@ def _run_extractor(argv):
         return 124, f"extractor exceeded {EXTRACTOR_TIMEOUT}s time bound"
 
 
-def _collect_files(outdir, source, directory):
+def _collect_files(outdir, source, directory, budget=None):
     """Classify extractor output into contract assets + captions text/info.
 
     Extractor --max-filesize/filesize-max flags only hold for an announced
     Content-Length, so MEDIA_MAX_BYTES is re-checked locally per file and per
-    attempt before anything is read or adopted."""
+    attempt before anything is read or adopted. The import byte budget charges
+    each adopted file before it is read; a spent budget fails the item."""
     captions_text, info = "", {}
     adopted = 0
     for root, _dirs, files in os.walk(outdir):
@@ -414,6 +432,8 @@ def _collect_files(outdir, source, directory):
             if adopted + size > MEDIA_MAX_BYTES:
                 _warn(source, f"per-attempt media bound reached; {name} skipped")
                 continue
+            if budget is not None:
+                budget.charge_bytes(size)
             if ext in CAPTION_EXTS:
                 with open(src, "rb") as fh:
                     captions_text = _caption_text(fh.read())
@@ -479,7 +499,7 @@ def _media_summary(source):
     return media
 
 
-def _acquire_tiktok(url, directory, source):
+def _acquire_tiktok(url, directory, source, budget=None):
     source["metadata"]["captions"] = "none"
     canonical = _resolve_shortlink(url, source)
     source["url"] = norm(canonical) or canonical
@@ -494,7 +514,7 @@ def _acquire_tiktok(url, directory, source):
                 outdir = tempfile.mkdtemp(dir=workdir, prefix=f"{tool}-")
                 code, err = _run_extractor(_extractor_argv(tool, proxy, outdir, canonical))
                 stderr_log += "\n" + err
-                captions, info = _collect_files(outdir, source, directory)
+                captions, info = _collect_files(outdir, source, directory, budget)
                 if info:
                     source["title"] = source["title"] or str(info.get("title") or "")[:500]
                     source["desc"] = (source["desc"]
@@ -516,6 +536,8 @@ def _acquire_tiktok(url, directory, source):
     if media == "none" and oem["thumbnail_url"]:
         try:  # cache the signed thumbnail bytes; never store the expiring URL
             thumb = network.fetch_public(oem["thumbnail_url"], max_bytes=16 << 20)
+            if budget is not None:
+                budget.charge_bytes(len(thumb["body"]))
             store_bytes(source, directory, "cover.img", thumb["body"], "image",
                         thumb["content_type"] or "image/jpeg")
             cover_only = True
@@ -620,8 +642,10 @@ def list_profile_posts(url, timeout=EXTRACTOR_TIMEOUT):
 
 # --------------------------------------------------------------- entry
 
-def acquire(url, directory):
-    """Public acquisition of one URL into directory; returns the source dict."""
+def acquire(url, directory, budget=None):
+    """Public acquisition of one URL into directory; returns the source dict.
+    budget, when given (the import path), charges every fetched and adopted
+    byte against the import's allowance; captures pass none."""
     if not isinstance(url, str) or not norm(url):
         raise AcquisitionError(f"invalid URL: {str(url)[:200]!r}")
     directory = os.path.abspath(directory)
@@ -629,9 +653,9 @@ def acquire(url, directory):
     source = new_source(url)
     try:
         if is_tiktok(url):
-            _acquire_tiktok(url, directory, source)
+            _acquire_tiktok(url, directory, source, budget)
         else:
-            _acquire_page(url, directory, source)
+            _acquire_page(url, directory, source, budget)
     except AcquisitionError as exc:
         _warn(source, str(exc))
         source["acquisition"] = "error"
@@ -660,30 +684,37 @@ def _decode_b64(value, cap):
 
 def _media_bytes(value, cap, budget=None):
     """Media bytes from {b64}|{url}|{path}|plain-URL string, bounded; None if
-    the source cannot be fetched (honest per-item warning), raise on invalid."""
+    the source cannot be fetched (honest per-item warning), raise on invalid.
+    Charges the bytes against the import budget before the caller stores any
+    of them, so the file that crosses the allowance is discarded whole."""
     if isinstance(value, str):
         value = {"url": value}
     if not isinstance(value, dict) or not value:
         raise AcquisitionError("malformed media entry")
     if "b64" in value:
-        return _decode_b64(value["b64"], cap)
-    if "path" in value:
+        data = _decode_b64(value["b64"], cap)
+    elif "path" in value:
         path = value["path"]
         if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isfile(path):
             raise AcquisitionError(f"staged media file missing: {str(path)[:200]!r}")
         if os.path.getsize(path) > cap:
             raise AcquisitionError(f"staged media exceeds {cap} byte bound")
         with open(path, "rb") as fh:
-            return fh.read()
-    url = value.get("url")
-    if isinstance(url, str) and norm(url):
-        if budget is not None:
-            budget.spend()
-        try:
-            return network.fetch_public(url, max_bytes=cap, timeout=120)["body"]
-        except network.NetworkError:
-            return None
-    raise AcquisitionError("media entry has no b64/url/path")
+            data = fh.read()
+    else:
+        url = value.get("url")
+        if isinstance(url, str) and norm(url):
+            if budget is not None:
+                budget.spend()
+            try:
+                data = network.fetch_public(url, max_bytes=cap, timeout=120)["body"]
+            except network.NetworkError:
+                return None
+        else:
+            raise AcquisitionError("media entry has no b64/url/path")
+    if budget is not None:
+        budget.charge_bytes(len(data))
+    return data
 
 
 def _import_images(item, directory, source, budget=None):
@@ -803,7 +834,8 @@ def import_export(items, directory, budget=None):
                 source["desc"] = str(item.get("desc") or "")[:4000]
             elif server_ingest:
                 budget.spend()  # server-tier ingest fetches the page inline
-                source = acquire(item["url"], _item_dir(directory, index))  # server tier ingests directly
+                source = acquire(item["url"], _item_dir(directory, index),
+                                 budget)  # server tier ingests directly
                 source["title"] = source["title"] or str(item.get("title") or "")[:500]
                 source["desc"] = source["desc"] or str(item.get("desc") or "")[:4000]
             elif item.get("error"):

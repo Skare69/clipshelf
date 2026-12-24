@@ -417,7 +417,7 @@ class WorkerSourceTests(FollowMixin, TestCase):
         tags_by_url = {follow_url: ["misc", "recipes"],
                        plain_url: ["misc", "recipes"]}
 
-        def fake_acquire(url, directory):
+        def fake_acquire(url, directory, budget=None):
             page = Path(directory) / "page.html"
             page.write_text(f"<html>{url}</html>", encoding="utf-8")
             return {"url": url, "original_url": url, "title": "t", "desc": "d",
@@ -823,7 +823,7 @@ class SuggestTagsApiTests(FollowMixin, TestCase):
             self.alice, uuid.uuid4(), "https://example.com/page", None)
         job = Job.objects.get(capture=capture)
 
-        def fake_acquire(url, directory):
+        def fake_acquire(url, directory, budget=None):
             page = Path(directory) / "page.html"
             page.write_text(f"<html>{url}</html>", encoding="utf-8")
             return {"url": url, "original_url": url, "title": "t", "desc": "d",

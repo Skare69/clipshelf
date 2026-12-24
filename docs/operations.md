@@ -31,7 +31,15 @@ retained spool JSON. At admission the server deletes the member's oldest
 finished spools (done or error) until the new upload fits; a request that
 still does not fit answers 429 with the quota named. Job staging directories
 and import media directories follow only the 30-day retention; the quota
-does not cover them. Run `python clipshelf.py clean --execute` on a schedule
+does not cover them. `CLIPSHELF_IMPORT_BUDGET_BYTES` (default 2 GiB) bounds
+what one import writes there: the import's budget charges every media byte
+it fetches, decodes, or adopts — browser-export slides and videos, the page
+an interpreted item fetches inline, and extractor output. When the allowance
+is spent, the import stops storing media; the remaining media items fail
+with an `import media byte budget exhausted` warning, and the import keeps
+the media it staged before. This bound caps one import, not what all users
+retain: no per-user bound on published asset bytes exists. Run
+`python clipshelf.py clean --execute` on a schedule
 to remove expired work. Use the candidate total that `clean` prints (the sum
 over `DATA_DIR/staging`) as the monitoring line for staging size.
 

@@ -770,6 +770,81 @@ def test_import_media_bounds(tmp):
     print("import bounds ok")
 
 
+def test_import_media_byte_budget(tmp):
+    # The cumulative per-import byte allowance stops storage: files near the
+    # per-file cap store until the allowance is spent, then the remaining
+    # items fail honestly with the budget warning, and the file that crosses
+    # the allowance is discarded whole — nothing partial is written.
+    cap, allowance = 4 << 20, 10 << 20
+    payload = png_bytes() + b"\0" * (cap - len(png_bytes()))
+    real_fetch, real_cap, real_allowance = (
+        net.fetch_public, acq.IMPORT_MEDIA_MAX_BYTES, acq.IMPORT_BUDGET_BYTES)
+    fetched = []
+
+    def fake_fetch(url, **kwargs):
+        fetched.append(url)
+        return {"url": url, "body": payload, "content_type": "image/png"}
+
+    acq.IMPORT_MEDIA_MAX_BYTES = cap
+    acq.IMPORT_BUDGET_BYTES = allowance
+    net.fetch_public = fake_fetch
+    try:
+        items = [{"url": f"https://www.tiktok.com/@u/photo/{i}",
+                  "images": [{"url": f"https://cdn.example/s{i}.png"}]}
+                 for i in range(5)]
+        out = acq.import_export(items, tmp)
+        stored = [(asset["path"], os.path.getsize(asset["path"]))
+                  for source in out for asset in source["assets"]]
+        assert [size for _path, size in stored] == [cap, cap], stored
+        assert sum(size for _path, size in stored) <= allowance
+        assert [source["acquisition"] for source in out] == [
+            "complete", "complete", "error", "error", "error"], out
+        for source in out[2:]:
+            assert any("import media byte budget exhausted" in warning
+                       for warning in source["warnings"]), source["warnings"]
+        for index in (2, 3, 4):
+            crossed = os.path.join(tmp, f"item-{index:04d}")
+            assert not os.path.exists(crossed) or os.listdir(crossed) == []
+        assert len(fetched) == 5, fetched
+
+        # the video candidate loop re-raises the byte budget error instead of
+        # pulling more mirrors: one fetch, then the per-item failure
+        fetched.clear()
+
+        def big_fetch(url, **kwargs):
+            fetched.append(url)
+            return {"url": url, "body": b"\0" * (allowance + (1 << 20)),
+                    "content_type": "video/mp4"}
+
+        net.fetch_public = big_fetch
+        source = acq.import_export(
+            [{"url": "https://www.tiktok.com/@u/video/budget",
+              "video": {"urls": [f"https://cdn.example/v{i}.mp4"
+                                 for i in range(3)]}}], tmp)[0]
+        assert source["acquisition"] == "error", source["warnings"]
+        assert any("import media byte budget exhausted" in warning
+                   for warning in source["warnings"]), source["warnings"]
+        assert len(fetched) == 1, fetched
+
+        # an interpreted item's inline page fetch charges the same allowance
+        # (non-tiktok URL: the page path, not the extractor path)
+        acq.IMPORT_BUDGET_BYTES = 1 << 20
+        fetched.clear()
+        source = acq.import_export(
+            [{"url": "https://www.example.com/page/budget",
+              "interpreted": "x"}], tmp)[0]
+        assert source["acquisition"] == "error", source["warnings"]
+        assert any("import media byte budget exhausted" in warning
+                   for warning in source["warnings"]), source["warnings"]
+        assert len(fetched) == 1, fetched
+        assert source["assets"] == []
+    finally:
+        net.fetch_public = real_fetch
+        acq.IMPORT_MEDIA_MAX_BYTES = real_cap
+        acq.IMPORT_BUDGET_BYTES = real_allowance
+    print("import byte budget ok")
+
+
 def test_import_staging_probe_linear(tmp):
     # Many items with the same image names share one staging root: the
     # per-item subdirectory must keep the probe count at one per staged file
@@ -4920,6 +4995,7 @@ def test():
     print("network pins ok")
     with tempfile.TemporaryDirectory(prefix="cs-src-") as tmp:
         test_import_media_bounds(tmp)
+        test_import_media_byte_budget(tmp)
         test_acquisition_regressions(tmp)
         test_import_staging_probe_linear(tmp)
         test_tiktok_host_dispatch(tmp)

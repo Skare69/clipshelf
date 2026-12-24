@@ -41,6 +41,13 @@ error) until the new upload fits. A request that still does not fit answers
 covers only the spooled upload JSON, not job staging directories or import
 media directories.
 
+`CLIPSHELF_IMPORT_BUDGET_BYTES` bounds the media bytes one import may stage
+there (see [operations.md](operations.md)). The default is `2147483648`
+(2 GiB); `deploy/clipshelf.env.example` lists the variable. The import's
+budget charges every media byte it fetches, decodes, or adopts; the file
+that would cross the allowance is discarded whole, and the remaining media
+items of that import fail with a warning instead of storing more bytes.
+
 ## Rate limits
 
 Six POST endpoints use per-user rate limits. Five limit requests that can

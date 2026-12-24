@@ -2519,7 +2519,7 @@ class ImportTests(ApiTestCase):
         record.save(update_fields=["manifest"])
         self.assertEqual(self._post_import(alice, content).status_code, 201)
         # The re-queued import runs like a fresh one: claim, commit, done.
-        def fake_acquire(url, directory):
+        def fake_acquire(url, directory, budget=None):
             with open(os.path.join(directory, "page.html"), "w", encoding="utf-8") as fh:
                 fh.write(f"<html>{url}</html>")
             return {"url": url, "original_url": url, "title": "t", "desc": "d",
@@ -2950,7 +2950,7 @@ class ImportTests(ApiTestCase):
         # longer fails the whole upload: the item is skipped, the manifest
         # names the URL, and the refused URL never reaches acquisition or an
         # Entry row.
-        def fake_acquire(url, directory):
+        def fake_acquire(url, directory, budget=None):
             return {"url": url, "original_url": url, "title": "t", "desc": "d",
                     "text": "x", "status": "complete"}
         with mock.patch.object(
@@ -2989,7 +2989,7 @@ class ImportTests(ApiTestCase):
             {"url": refused},
         ]).encode()
 
-        def fake_acquire(url, directory):
+        def fake_acquire(url, directory, budget=None):
             return {"url": url, "original_url": url, "title": "t", "desc": "d",
                     "text": "x", "status": "complete"}
         with (

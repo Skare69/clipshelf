@@ -67,7 +67,7 @@ def library_dict():
     }
 
 
-def fake_acquire(url, directory):
+def fake_acquire(url, directory, budget=None):
     """The fetch is the only network seam an import reaches: media specs and
     page caches are handled by the real acquisition.import_export itself."""
     source = acquisition.new_source(url)
@@ -1390,8 +1390,8 @@ class ImportWriteLockTests(MigrationMixin, TransactionTestCase):
         # (interpreted or cached legacy items) and the cached page itself add
         # assets that the references do not show; the engine counts the
         # acquired assets again before it publishes or commits anything.
-        def acquire_page(url, directory):
-            source = fake_acquire(url, directory)
+        def acquire_page(url, directory, budget=None):
+            source = fake_acquire(url, directory, budget)
             acquisition.store_bytes(source, directory, "page.html",
                                     b"<html>fetched</html>", "page", "text/html")
             return source
@@ -1488,7 +1488,7 @@ class DeferredFetchTests(MigrationMixin, TestCase):
                               "https://example.com/cached")
         fetched = []
 
-        def fake_acquire(url, directory):
+        def fake_acquire(url, directory, budget=None):
             fetched.append(url)
             source = acquisition.new_source(url)
             source["acquisition"] = "partial"

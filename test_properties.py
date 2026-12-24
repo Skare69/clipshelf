@@ -435,6 +435,50 @@ def prop_element_budget(rng):
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
 
+# --------------------------------------- 4b. acquisition.ImportBudget bytes
+
+def prop_import_byte_budget(rng):
+    """The import byte ledger is exact: an accepted charge decrements the
+    remaining allowance by exactly the charged count, a refused charge never
+    moves the ledger, and the stored total never passes the allowance — so
+    the file that crosses it is discarded whole, never partially written."""
+    bad = []
+    for _ in range(RUNS):
+        allowance = rng.choice([0, 1, 7, 1 << 20])
+        budget = acquisition.ImportBudget(bytes=allowance)
+        stored = 0
+        for _charge in range(rng.randint(1, 12)):
+            count = rng.choice([0, 1, allowance, allowance + 1,
+                                rng.randint(0, allowance + 2)])
+            try:
+                budget.charge_bytes(count)
+            except acquisition.ImportBudgetExhausted:
+                if count <= allowance - stored:
+                    bad.append(("refused a fitting charge", allowance, stored, count))
+                if budget.left_bytes != allowance - stored:
+                    bad.append(("ledger moved on refusal", allowance, stored,
+                                count, budget.left_bytes))
+            else:
+                if count > allowance - stored:
+                    bad.append(("accepted an over-budget charge", allowance,
+                                stored, count))
+                stored += count
+                if budget.left_bytes != allowance - stored:
+                    bad.append(("ledger drift", allowance, stored, count,
+                                budget.left_bytes))
+                if stored > allowance:
+                    bad.append(("allowance crossed", allowance, stored, count))
+        if budget.left_bytes < 0:
+            bad.append(("negative ledger", allowance, budget.left_bytes))
+        if budget.left_bytes == 0:
+            try:
+                budget.spend()
+            except acquisition.ImportBudgetExhausted as exc:
+                if "byte" not in str(exc):
+                    bad.append(("spend named the wrong bound", str(exc)))
+            else:
+                bad.append(("spend passed an empty byte ledger",))
+    assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
 
 # ------------------------------------------------- 5. network._assert_public_ip
@@ -1367,6 +1411,7 @@ PROPERTIES = [
     ("upload_parse", prop_upload_parse),
     ("admission_worker_agreement", prop_admission_worker_agreement),
     ("element_budget", prop_element_budget),
+    ("import_byte_budget", prop_import_byte_budget),
     ("public_ip", prop_public_ip),
     ("validated", prop_validated),
     ("prompts_bound", prop_prompts_bound),

@@ -39,7 +39,7 @@ FINDINGS = {"source": "", "summary": "good findings", "repos": [], "prompts": []
             "links": [], "categories": [], "installs": [], "warnings": []}
 
 
-def fake_acquire(url, directory, status="complete"):
+def fake_acquire(url, directory, budget=None, status="complete"):
     path = Path(directory) / "page.html"
     path.write_text(f"<html>{url}</html>", encoding="utf-8")
     return {"url": url, "original_url": url, "title": "t", "desc": "d", "text": "x",
@@ -822,9 +822,9 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
             job.requeue()
         acquired = []
 
-        def reacquire(url, directory):
+        def reacquire(url, directory, budget=None):
             acquired.append(url)
-            return fake_acquire(url, directory)
+            return fake_acquire(url, directory, budget)
 
         with override_settings(DATA_DIR=str(self.tmp)), \
                 mock.patch("clipshelf.acquisition.acquire", side_effect=reacquire), \
@@ -845,7 +845,7 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
         job = self.make_job()
 
         def temporary_failure(url, directory):
-            source = fake_acquire(url, directory, "error")
+            source = fake_acquire(url, directory, status="error")
             source["warnings"] = ["temporary upstream failure"]
             return source
 
@@ -875,7 +875,7 @@ class WorkerPipelineTests(WorkerMixin, TransactionTestCase):
     def test_deterministic_acquisition_block_stays_terminal(self):
         job = self.make_job()
         self.run_worker(acquire=lambda url, directory: fake_acquire(
-            url, directory, "blocked"))
+            url, directory, status="blocked"))
         self.refresh(job)
         self.assertEqual((job.state, job.acquisition, job.attempts),
                          ("blocked", "blocked", 0))
@@ -955,9 +955,9 @@ class ImportQueueTests(WorkerMixin, TransactionTestCase):
         worker._claim_imports(1)
         upstream = []
 
-        def blocked_acquire(url, directory):
+        def blocked_acquire(url, directory, budget=None):
             upstream.append(url)
-            return fake_acquire(url, directory, status="blocked")
+            return fake_acquire(url, directory, budget, status="blocked")
 
         self.run_worker(acquire=blocked_acquire)
         record.refresh_from_db()
@@ -1397,7 +1397,7 @@ class PublicationIdentityTests(WorkerMixin, TransactionTestCase):
         resolved = "https://example.com/full-article"
 
         def redirecting(url, directory, status="complete"):
-            source = fake_acquire(resolved, directory, status)
+            source = fake_acquire(resolved, directory, status=status)
             source["original_url"] = url  # the captured identity, preserved
             return source
 
@@ -1420,7 +1420,7 @@ class PublicationIdentityTests(WorkerMixin, TransactionTestCase):
         job = self.make_job(url=original)
 
         def redirecting(url, directory, status="complete"):
-            source = fake_acquire(resolved, directory, status)
+            source = fake_acquire(resolved, directory, status=status)
             source["original_url"] = url
             return source
 
@@ -2105,7 +2105,7 @@ class CoordinatorRefillTests(WorkerMixin, TransactionTestCase):
         self.assertEqual(claims["n"], 3)
 
 
-def fake_video_acquire(url, directory, captions="none", media="video"):
+def fake_video_acquire(url, directory, budget=None, captions="none", media="video"):
     """A TikTok-shaped video source: no text, captions as given, and the
     no-captions warning acquisition adds for a caption-less video."""
     path = Path(directory) / "video.mp4"
@@ -2177,7 +2177,7 @@ class LocalTranscriptionTests(WorkerMixin, TransactionTestCase):
         self.assertNotIn(transcription.MARKER, self.refresh(job).source["metadata"])
         self.assertEqual(job.source["metadata"]["captions"], "none")  # rest untouched
 
-        def no_reacquire(url, directory):
+        def no_reacquire(url, directory, budget=None):
             raise AssertionError("a requeue with complete acquisition must not refetch")
 
         with mock.patch("clipshelf.transcription.transcribe", return_value="spoken words"):
