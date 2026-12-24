@@ -204,7 +204,11 @@ function adminLlm(llm, err, scr, scrErr) {
   };
   const load = el("button", { class: "btn", type: "button", text: "Load models" });
   const conc = el("input", { type: "number", id: "llmConc", min: 1, max: 8, value: llm.concurrency ?? 2 });
-  const outTok = el("input", { type: "number", id: "llmOutTok", min: 500, max: 8000, step: 100, value: llm.output_tokens ?? 4000 });
+  const outTok = el("input", { type: "number", id: "llmOutTok", min: 500, max: 8000, value: llm.output_tokens ?? 4000 });
+  /* No step attribute: the browser's default step 1 lets any integer in the
+     range pass native validation (step 100 refused 4096 and friends with only
+     a tooltip). The typed value must reach the server unclamped. */
+  const outTokErr = el("p", { class: "err", hidden: true });
   const key = el("input", { type: "password", id: "llmKey", placeholder: llm.has_api_key ? "Saved — leave blank to keep" : "No key set (optional for local endpoints)", autocomplete: "new-password" });
   const clear = el("input", { type: "checkbox", id: "llmClearKey" });
   const withKey = b => { if (clear.checked) b.api_key = ""; else if (key.value) b.api_key = key.value; return b; };
@@ -221,6 +225,7 @@ function adminLlm(llm, err, scr, scrErr) {
     if (modelCtl.tagName === "SELECT") textModel();
   });
   base.addEventListener("input", () => { if (modelCtl.tagName === "SELECT") textModel(); });
+  outTok.addEventListener("input", () => { outTokErr.hidden = true; });
   const note = el("p", { class: "hint", hidden: true });
   const check = el("button", { class: "btn", type: "button", text: "Check connection" });
   const setCheck = s => {
@@ -239,8 +244,8 @@ function adminLlm(llm, err, scr, scrErr) {
       el("div", { class: "row" }, modelCtl, load),
       el("p", { class: "help", text: "Load models asks the endpoint which models it has and turns this into a list to pick from." })),
     el("div", { class: "field" }, el("label", { for: "llmConc", text: "Concurrent requests" }), conc),
-    el("div", { class: "field" }, el("label", { for: "llmOutTok", text: "Max output tokens" }), outTok,
-      el("p", { class: "help", text: "Reasoning models think before they answer and need more tokens. Raise this when captures fail at the output limit." })),
+    el("div", { class: "field" }, el("label", { for: "llmOutTok", text: "Max output tokens" }), outTok, outTokErr,
+      el("p", { class: "help", text: "Reasoning models think before they answer and need more tokens. Raise this when captures fail at the output limit. Allowed range: 500 to 8000." })),
     el("div", { class: "field" }, el("label", { for: "llmKey", text: "API key" }), key,
       el("p", { class: "help", text: "Write-only: never returned by the server. Leave blank to keep a key for this endpoint; changing the URL clears it." })),
     el("div", { class: "field" },
@@ -265,9 +270,11 @@ function adminLlm(llm, err, scr, scrErr) {
     } catch (e) { if (e.status !== 401 && !e.cancelled) showNote(note, false, e.message); }
     finally { load.disabled = false; load.textContent = "Load models"; }
   });
+  const typedOutTok = () => inputNumber(outTok, 4000);
+  const outTokValue = () => Math.min(8000, Math.max(500, typedOutTok()));
   const body = () => ({ base_url: base.value.trim(), model: modelValue(),
     concurrency: Math.min(8, Math.max(1, inputNumber(conc, 1))),
-    output_tokens: Math.min(8000, Math.max(500, inputNumber(outTok, 4000))) });
+    output_tokens: outTokValue() });
   form.addEventListener("submit", async ev => {
     ev.preventDefault();
     const b = withKey(body());
@@ -276,8 +283,15 @@ function adminLlm(llm, err, scr, scrErr) {
     catch (e) { if (e.status !== 401 && !e.cancelled) banner("err", e.message, { sticky: true }); }
   });
   check.addEventListener("click", async () => {
+    /* The probe clamps a typed value into the allowed range; surface that
+       instead of hiding it (a clamped probe does not tell what Save will store). */
+    const typed = typedOutTok();
+    const clamped = outTokValue();
+    outTokErr.hidden = clamped === typed;
+    outTokErr.textContent = clamped === typed ? ""
+      : `Check used ${clamped} — the allowed range is 500 to 8000.`;
     const b = withKey({ base_url: base.value.trim(), model: modelValue(),
-      output_tokens: Math.min(8000, Math.max(500, inputNumber(outTok, 4000))) });
+      output_tokens: clamped });
     const before = [base.value.trim(), modelValue(), key.value, conc.value, outTok.value, clear.checked].join("\n");
     note.hidden = true;
     setCheck("busy");
@@ -331,4 +345,4 @@ function adminLlm(llm, err, scr, scrErr) {
 
 onEnter("admin", renderAdmin);
 
-export { adminInvitations, inputNumber };
+export { adminInvitations, adminLlm, inputNumber };

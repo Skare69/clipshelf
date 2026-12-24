@@ -451,3 +451,69 @@ assert.ok(colGap >= minArea - minW,
   `column-gap ${colGap}px must be >= ${minArea - minW}px, or a tap near a short chip's edge selects its neighbour`);
 console.log(`ok: wrapped tag chips' hit areas stay clear of neighbours ` +
   `(row-gap ${rowGap}px >= 2x ${overhang}px overhang, column-gap ${colGap}px >= ${minArea - minW}px)`);
+
+/* ---------- 8. admin "Max output tokens" takes any integer in 500..8000 ---------- */
+/* Regression (CLIP-330): step: 100 made native form validation refuse common
+   model limits such as 4096 with only a browser tooltip, "Check connection"
+   clamped a typed value outside 500..8000 silently, and the help text hid the
+   allowed range. Drives the real adminLlm form code path. */
+const { adminLlm } = await import("./clipshelf/static/clipshelf/admin.js");
+const panel = adminLlm(
+  { base_url: "https://llm.test/v1", model: "m1", concurrency: 2,
+    output_tokens: 4000, has_api_key: false, verified_at: null },
+  null, null, null);
+const pNodes = collect(panel);
+const outTok = pNodes.find((n) => n.tagName === "INPUT" && n.attributes.id === "llmOutTok");
+assert.ok(outTok, "the Max output tokens input still renders");
+assert.equal(outTok.getAttribute("step"), null,
+  "no step attribute: the browser's default step 1 must let 4096 pass native validation");
+assert.equal(outTok.getAttribute("min"), "500", "the range floor stays native");
+assert.equal(outTok.getAttribute("max"), "8000", "the range ceiling stays native");
+const outTokField = outTok.parentElement;
+const errP = outTokField.children.find((n) => n.tagName === "P" && n.className === "err");
+const helpP = outTokField.children.find((n) => n.tagName === "P" && n.className === "help");
+assert.ok(errP && helpP, "the token field keeps its error line under the input");
+assert.ok(helpP.textContent.includes("500 to 8000"),
+  "the help text must name the allowed range at the field");
+
+const checkBtn = pNodes.find((n) => n.tagName === "BUTTON" && n.textContent === "Check connection");
+assert.ok(checkBtn, "the Check connection button still renders");
+const click = async (n) => { for (const fn of n.listeners.click || []) await fn({}); };
+let checkPayload = null;
+globalThis.fetch = async (path, opts) => {
+  if (path === "/api/admin/llm/check") {
+    checkPayload = JSON.parse(opts.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ check: { ok: true } }) };
+  }
+  return { ok: true, status: 200, text: async () => "null" };
+};
+outTok.valueAsNumber = 8192;
+await click(checkBtn);
+assert.equal(checkPayload.output_tokens, 8000, "the probe still clamps into the allowed range");
+assert.equal(errP.hidden, false, "Check must surface the clamp as a field error, not silently");
+assert.match(errP.textContent, /\b8000\b/, "the error names the value the probe used");
+assert.match(errP.textContent, /500 to 8000/, "the error names the allowed range");
+outTok.valueAsNumber = 4096;
+await click(checkBtn);
+assert.equal(checkPayload.output_tokens, 4096, "an in-range value reaches the probe unclamped");
+assert.equal(errP.hidden, true, "an in-range value clears the field error");
+
+/* Save sends the typed value: with no step attribute a real browser lets 4096
+   through native validation, so the submit handler runs and body() clamps nothing. */
+const form = pNodes.find((n) => n.tagName === "FORM");
+assert.ok(form, "the settings form still renders");
+let savePayload = null;
+globalThis.fetch = async (path, opts) => {
+  if (path === "/api/admin/llm") {
+    savePayload = JSON.parse(opts.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ llm: { output_tokens: 4096 } }) };
+  }
+  return { ok: true, status: 200, text: async () => "null" };
+};
+const savedMe = S.me;
+S.me = null; // the save handler re-renders the admin panel; keep the test on the payload
+outTok.valueAsNumber = 4096;
+for (const fn of form.listeners.submit || []) await fn({ preventDefault() {} });
+assert.equal(savePayload.output_tokens, 4096, "Save must send the typed 4096");
+S.me = savedMe;
+console.log("ok: admin output-token field takes any integer in 500..8000 (CLIP-330)");
