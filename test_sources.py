@@ -3776,14 +3776,18 @@ def test_image_capture_category_maps_to_collection_spelling():
     """An image capture sends no labels (CLIP-314), so the model names the
     domain from the material alone; the server keeps the collection's
     vocabulary usable by mapping the reply onto an existing name when it
-    nearly spells one (CLIP-329). The vocabulary never rides the request,
-    a case variant and a near variant keep the collection's spelling, a
+    spells one up to formatting: case, spacing, punctuation, and one
+    trailing plural s per word (CLIP-329). The vocabulary never rides the
+    request. A different word never maps, however much of the string it
+    shares: 'Image generation' stays new next to 'Video generation',
+    'Cooking tips' next to 'Coding tips', 'Wealth' next to 'Health'. A
     mapped name does not consume the one-new-category slot, and a genuine
     different name like Cooking stays that one new category. A text
     capture sees the labels and keeps today's behavior: its near variant
     stays new."""
     config = {"base_url": "http://h/v1", "model": "m"}
-    labels = ["Recipes", "Coding", "Travel"]
+    labels = ["Recipes", "Coding", "Travel", "Video generation",
+              "Coding tips", "Health"]
     source = {"url": "https://example.com/p", "title": "t", "desc": "",
               "text": "a cooking carousel: preheat, bake, serve",
               "links": [], "assets": [{"kind": "video", "path": "v.mp4"}],
@@ -3825,9 +3829,24 @@ def test_image_capture_category_maps_to_collection_spelling():
     assert blob["allowed_categories"] == [], blob["allowed_categories"]
     assert out["categories"] == ["Recipes"], out["categories"]
 
-    # the near variant maps onto the collection spelling (CLIP-329)
+    # formatting variants map onto the collection spelling (CLIP-329):
+    # case, punctuation, spacing, and one plural s per word
     out, _ = interpret_with(["Recipe"])
     assert out["categories"] == ["Recipes"], out["categories"]
+    out, _ = interpret_with(["RECIPES."])
+    assert out["categories"] == ["Recipes"], out["categories"]
+    out, _ = interpret_with(["video  generation"])
+    assert out["categories"] == ["Video generation"], out["categories"]
+    out, _ = interpret_with(["Coding tip"])
+    assert out["categories"] == ["Coding tips"], out["categories"]
+
+    # a different word never maps, however much of the string it shares
+    out, _ = interpret_with(["Image generation"])
+    assert out["categories"] == ["Image generation"], out["categories"]
+    out, _ = interpret_with(["Cooking tips"])
+    assert out["categories"] == ["Cooking tips"], out["categories"]
+    out, _ = interpret_with(["Wealth"])
+    assert out["categories"] == ["Wealth"], out["categories"]
 
     # a mapped name does not consume the one-new-category slot
     out, _ = interpret_with(["Recipe", "Meal Prep"])

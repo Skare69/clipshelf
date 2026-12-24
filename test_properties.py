@@ -572,10 +572,52 @@ def prop_validated(rng):
         for url in out["repos"] + out["links"]:
             if lib.has_controls(url):
                 bad.append(("control bytes kept", repr(url)[:60]))
-    # CLIP-329: with map_near the reply may map onto the vocabulary, but the
-    # output stays inside vocabulary + at most one new visible label: a new
-    # name is replayed into later captures' model input, so it must be a
-    # short visible label, and two new names must never join at once.
+    # CLIP-329: with map_near the reply may map onto the vocabulary, but
+    # only up to formatting: a mapped label is a stored label whose folded
+    # word list equals the reply's folded word list. A different word never
+    # maps, however much of the string the names share (a whole-string
+    # similarity ratio merged 'Image generation' into 'Video generation').
+    def ref_words(text):
+        # the spec's formatting fold, spelled against the rule and not the
+        # code's helpers: casefold, word characters only, one trailing
+        # plural s per word of at least 3 letters
+        return [w[:-1] if len(w) > 2 and w.endswith("s") else w
+                for w in re.findall(r"\w+", text.casefold())]
+
+    def check_variant(vocab, entries, tag):
+        out = interpretation._validated(
+            shape(entries), "https://example.com/s", vocab, [],
+            map_near=True)
+        # _clean_list strips each entry, so kept labels compare against
+        # the stripped forms
+        stripped = [e.strip() for e in entries]
+        fresh = [c for c in out["categories"] if c not in vocab]
+        if len(fresh) > 1:
+            bad.append((tag + ": two new labels", repr(fresh)[:60]))
+        for label in out["categories"]:
+            if not visible_label(label):
+                bad.append((tag + ": invisible label", repr(label)[:60]))
+            if label in stripped:
+                continue
+            if label not in vocab:
+                bad.append((tag + ": invented a string", repr(label)[:60]))
+            elif not any(ref_words(e) == ref_words(label) for e in stripped):
+                bad.append((tag + ": merged a different name",
+                            repr((label, stripped))[:80]))
+        # sensitivity: an entry that spelling-variants a vocabulary label
+        # must come back under that label's formatting fold
+        for entry in stripped:
+            if entry in vocab:
+                continue
+            if any(ref_words(v) == ref_words(entry) for v in vocab) and \
+                    not any(ref_words(c) == ref_words(entry)
+                            for c in out["categories"]):
+                bad.append((tag + ": variant did not map", repr(entry)[:60]))
+    # fixed false-merge shapes: distinct names that share most characters
+    # merged under the whole-string ratio; each stays its own new category
+    check_variant(["Video generation"], ["Image generation"], "fixed")
+    check_variant(["Coding tips"], ["Cooking tips"], "fixed")
+    check_variant(["Health"], ["Wealth"], "fixed")
     vocab_pool = ["Recipes", "Coding", "Travel", "Video generation", "a",
                   "DIY Crafts"]
     for _ in range(RUNS):
@@ -584,32 +626,16 @@ def prop_validated(rng):
         for _ in range(rng.randint(0, 4)):
             if rng.random() < 0.4 and vocab:
                 base_label = rng.choice(vocab)
-                entries.append(rng.choice([
-                    base_label, base_label.upper(), base_label.lower(),
-                    base_label + "s", base_label + ".", base_label + "  x",
-                ]))
+                forms = [base_label, base_label.upper(), base_label.lower(),
+                         base_label + "."]
+                # +"s" is a formatting variant only for a 3+ letter word
+                if len(base_label.split()[-1]) > 2:
+                    forms.append(base_label + "s")
+                entries.append(rng.choice(forms))
             else:
                 entries.append("".join(rng.choice("abc XYZ.-")
                                        for _ in range(rng.randint(0, 12))))
-        dropped = []
-        try:
-            out = interpretation._validated(
-                shape(entries), "https://example.com/s", vocab, dropped,
-                map_near=True)
-        except ValueError:
-            continue
-        # _clean_list strips each entry, so the kept new labels compare
-        # against the stripped forms
-        stripped = [e.strip() for e in entries]
-        fresh = [c for c in out["categories"] if c not in vocab]
-        if len(fresh) > 1:
-            bad.append(("map_near kept two new labels", repr(fresh)[:60]))
-        for label in out["categories"]:
-            if label not in vocab and label not in stripped:
-                bad.append(("map_near invented a string", repr(label)[:60]))
-            if not visible_label(label):
-                bad.append(("map_near kept invisible label",
-                            repr(label)[:60]))
+        check_variant(vocab, entries, "fuzz")
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
 

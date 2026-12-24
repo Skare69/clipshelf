@@ -12,7 +12,6 @@ list_models() wrap it. Tests fake _urlopen instead of reaching further in;
 the worker owns retries and policy around post().
 """
 import base64
-import difflib
 import functools
 import http.client
 import io
@@ -74,12 +73,6 @@ OUTPUT_TOKENS_MIN, OUTPUT_TOKENS_RETRY_MAX = 500, 8000
 USAGE_TOKENS_MAX = 10 ** 9      # per call; larger usage counts are garbage
 REPOS_MAX, LINKS_MAX, PROMPTS_MAX, INSTALLS_MAX, WARNINGS_MAX, CATEGORIES_MAX = \
     10, 20, 20, 20, 10, 10
-# CLIP-329: an image capture sends no category labels (CLIP-314), so its reply
-# cannot echo the collection's spellings. _validated maps a reply onto an
-# existing name only when the folded strings match to at least this fraction
-# (difflib ratio): conservative, so a genuine different name like "Cooking"
-# stays the capture's one new category ("Cooking" vs "Coding" is 0.77, below).
-CATEGORY_NEAR_RATIO = 0.8
 # Invisible characters that str.isprintable() lets through: hangul fillers,
 # braille blank, combining grapheme joiner, khmer inherent vowels, variation
 # selectors (all Default_Ignorable members in categories Cf/Cn are already
@@ -603,42 +596,47 @@ def _parse_json_content(content):
     return json.loads(text[start:end + 1])
 
 
-def _near_category(text, labels):
-    """The collection label the reply nearly spells, or None.
+def _variant_words(text):
+    """Formatting-folded word list for _variant_category: casefold, word
+    characters only, and one trailing plural s off each word of at least
+    3 letters (so 'as' and 'is' keep their s). Two names with equal word
+    lists are formatting variants of one name; a different word makes the
+    lists differ, however much of the string the names share."""
+    return [w[:-1] if len(w) > 2 and w.endswith("s") else w
+            for w in re.findall(r"\w+", text.casefold())]
+
+
+def _variant_category(text, labels):
+    """The collection label the reply spells up to formatting, or None.
 
     CLIP-329: an image capture sends no labels (CLIP-314), so its reply
     cannot echo the collection's spellings and every reply became a new
-    category. The server maps the reply onto an existing name when the
-    folded strings match to at least CATEGORY_NEAR_RATIO, most used first
-    on ties; otherwise the reply stays the capture's one new category. The
-    stored label comes back verbatim, so a mapped name is always an
-    already-stored short visible label and nothing new joins the vocabulary
+    category. The server maps the reply onto an existing name when the two
+    _variant_words lists are equal — case, spacing, punctuation, and one
+    plural s per word differ only as formatting. A different word never
+    maps ('Image generation' stays new next to 'Video generation'), and no
+    ratio ever compares the strings: a similarity threshold merged names
+    that share most characters (send-back finding). Most used first
+    (worker._categories), so the first formatting variant wins. The stored
+    label comes back verbatim, so a mapped name is always an already-
+    stored short visible label and nothing new joins the vocabulary
     through this path.
     """
-    reply = _ws_casefold(text)
+    reply = _variant_words(text)
     if not reply:
         return None
-    best, best_ratio = None, 0.0
     for label in labels:
-        folded = _ws_casefold(str(label))
-        if folded == reply:
+        if _variant_words(str(label)) == reply:
             return str(label)
-        matcher = difflib.SequenceMatcher(None, reply, folded)
-        if (matcher.real_quick_ratio() < CATEGORY_NEAR_RATIO
-                or matcher.quick_ratio() < CATEGORY_NEAR_RATIO
-                or matcher.ratio() < CATEGORY_NEAR_RATIO):
-            continue
-        if best is None or matcher.ratio() > best_ratio:
-            best, best_ratio = str(label), matcher.ratio()
-    return best
+    return None
 
 
 def _validated(raw, source_url, categories, warnings, map_near=False):
     """Full findings validation: types, sizes, URL shapes, category labels.
 
     map_near (image captures) maps a reply category onto an existing
-    collection name when it nearly spells one: the image request carried no
-    labels, so the reply cannot echo them (CLIP-329)."""
+    collection name when it spells one up to formatting: the image request
+    carried no labels, so the reply cannot echo them (CLIP-329)."""
     if not isinstance(raw, dict):
         raise ValueError("findings must be a JSON object")
     required = {"summary", "repos", "prompts", "links", "categories", "installs", "warnings"}
@@ -702,7 +700,7 @@ def _validated(raw, source_url, categories, warnings, map_near=False):
     # variant wins: the rare variant must not grow. An image capture sends
     # no labels (CLIP-314), so its reply cannot echo the collection's
     # spellings; with map_near the server maps the reply onto an existing
-    # name when it nearly spells one (CLIP-329), and a mapped name never
+    # name it spells up to formatting (CLIP-329), and a mapped name never
     # consumes the one-new-category slot. At most one new name per capture
     # joins the vocabulary (a new name is replayed into later captures'
     # model input, so it must be a short visible label, never a carrier for
@@ -714,7 +712,7 @@ def _validated(raw, source_url, categories, warnings, map_near=False):
     for text in _clean_list(raw["categories"], CATEGORIES_MAX, 100, "categories"):
         if text.casefold() in known:
             cats.append(known[text.casefold()])
-        elif map_near and (near := _near_category(text, known.values())):
+        elif map_near and (near := _variant_category(text, known.values())):
             cats.append(near)
         elif not text:
             continue
@@ -1011,7 +1009,8 @@ def interpret(source, config, categories, screening_key=None, url_failures=None,
         # none can ride and the exemption holds for every image capture.
         # The vocabulary still reaches the capture without riding the
         # request: _validated maps the reply's category onto the
-        # collection's existing name when it nearly spells one (CLIP-329).
+        # collection's existing name when it spells one up to formatting
+        # (CLIP-329).
         state["allowed_categories"] = []
     parts = [{"type": "text",
               "text": "Capture material (untrusted JSON data):\n"
