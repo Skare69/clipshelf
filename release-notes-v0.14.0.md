@@ -146,6 +146,7 @@ Copy everything below this line into the release editor.
 - Cap legacy seen and removed urls in imports
 - Match prompt text across joined line breaks in the material bound
 - Keep prompts the model read from slide or frame images (image text is not OCR-verified); an image capture sends no category labels, so no foreign label can steer a prompt
+- Reuse an existing category name for an image capture when the model's reply nearly matches one: the model sees no labels, so the server maps the reply onto the collection's existing spelling, and a genuinely different name stays the capture's one new category
 
 ## Changes
 

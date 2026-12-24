@@ -572,6 +572,44 @@ def prop_validated(rng):
         for url in out["repos"] + out["links"]:
             if lib.has_controls(url):
                 bad.append(("control bytes kept", repr(url)[:60]))
+    # CLIP-329: with map_near the reply may map onto the vocabulary, but the
+    # output stays inside vocabulary + at most one new visible label: a new
+    # name is replayed into later captures' model input, so it must be a
+    # short visible label, and two new names must never join at once.
+    vocab_pool = ["Recipes", "Coding", "Travel", "Video generation", "a",
+                  "DIY Crafts"]
+    for _ in range(RUNS):
+        vocab = rng.sample(vocab_pool, rng.randint(0, len(vocab_pool)))
+        entries = []
+        for _ in range(rng.randint(0, 4)):
+            if rng.random() < 0.4 and vocab:
+                base_label = rng.choice(vocab)
+                entries.append(rng.choice([
+                    base_label, base_label.upper(), base_label.lower(),
+                    base_label + "s", base_label + ".", base_label + "  x",
+                ]))
+            else:
+                entries.append("".join(rng.choice("abc XYZ.-")
+                                       for _ in range(rng.randint(0, 12))))
+        dropped = []
+        try:
+            out = interpretation._validated(
+                shape(entries), "https://example.com/s", vocab, dropped,
+                map_near=True)
+        except ValueError:
+            continue
+        # _clean_list strips each entry, so the kept new labels compare
+        # against the stripped forms
+        stripped = [e.strip() for e in entries]
+        fresh = [c for c in out["categories"] if c not in vocab]
+        if len(fresh) > 1:
+            bad.append(("map_near kept two new labels", repr(fresh)[:60]))
+        for label in out["categories"]:
+            if label not in vocab and label not in stripped:
+                bad.append(("map_near invented a string", repr(label)[:60]))
+            if not visible_label(label):
+                bad.append(("map_near kept invisible label",
+                            repr(label)[:60]))
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
 
