@@ -24,8 +24,9 @@ Share a link from your phone and your own server fetches what is actually in the
 ## What you can do
 
 - Share a link from the Android share sheet, even offline. The app queues it and delivers it later.
-- Paste a URL into the web **Add** dialog from any browser.
-- Import a TikTok export or a legacy `library.json` from the web **Add** dialog. The importer lists refused URLs as text. Upload the same file again to see the warning.
+- Paste a URL into the web **New capture** dialog from any browser.
+- Import a TikTok export or a legacy `library.json` from the web **New capture** dialog. The import dialog lists refused URLs when the import finishes.
+- Export a WhatsApp Web chat as a `library.json` file with the browser bookmarklet, and import it. The export covers only new messages, a delta against earlier export files, or the whole chat.
 - Follow a TikTok creator profile with a topic tag. The worker checks each followed profile on a schedule and captures its new posts by itself. Press **Suggest tags** to get topic tags from the configured model for the profile, and click one to use it.
 - Keep the whole post: page text, TikTok video with its ASR captions, photo carousels slide by slide with their audio, and the original source for viewing.
 - Get the spoken words of a TikTok video that has no captions. The worker transcribes its audio locally with Whisper (model `small`, inside the image). The audio does not leave your server. Press **Process again** in the web inbox, or **Retry** in the Android app.
@@ -55,18 +56,11 @@ The container migrates itself on start. Open the web UI and complete the setup w
 
 To run it locally for development, see [docs/development.md](docs/development.md#run-it-locally).
 
-Android unit tests use
-`$XDG_CACHE_HOME/clipshelf/robolectric-all/<joined versions>` when
-`XDG_CACHE_HOME` names an existing writable directory. The path joins both
-artifact versions with `_`. All other cases use `android/app/build/robolectric-all`.
-A complete cache avoids a new Maven fetch for the pinned jars. Worker and server
-cache volumes require separate initial seeds.
-
 ## Quick start
 
 1. Open the URL and complete the setup wizard. The wizard creates the first administrator.
 2. Install the APK from a [release](https://github.com/Skare69/clipshelf/releases), or sign in from a browser.
-3. Share a link from the phone, or paste a URL into the web **Add** dialog. Each capture returns a receipt, and a retry with the same request id never duplicates it.
+3. Share a link from the phone, or paste a URL into the web **New capture** dialog. Each capture returns a receipt, and a retry with the same request id never duplicates it.
 4. The worker fetches the post. The model writes the summary and the category, and the entry appears in the Library.
 5. Optional: paste the screening key in **Admin → Screening** and press **Test**. Without a key, nothing changes.
 

@@ -72,6 +72,13 @@ APK, runs `check_licenses.py android` on it, then
 `./gradlew :app:testDebugUnitTest` and `./gradlew :app:lintDebug`. A lint
 warning fails the build.
 
+Android unit tests use
+`$XDG_CACHE_HOME/clipshelf/robolectric-all/<joined versions>` when
+`XDG_CACHE_HOME` names an existing writable directory. The path joins both
+artifact versions with `_`. All other cases use `android/app/build/robolectric-all`.
+A complete cache avoids a new Maven fetch for the pinned jars. Worker and server
+cache volumes require separate initial seeds.
+
 ## Mutation testing
 
 `python mutate.py` checks that the tests actually pin the domain logic: it
