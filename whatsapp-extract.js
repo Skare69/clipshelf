@@ -230,7 +230,10 @@ function show(now, stats = {}, { error = false, actions = [], onClose } = {}) {
   const [head, status, fields, buttons] = box.children;
   const [, close] = head.children;
   close.onclick = () => { box.remove(); if (onClose) onClose(); else aborted = true; };
-  status.textContent = now.charAt(0).toUpperCase() + now.slice(1);
+  const label = now.charAt(0).toUpperCase() + now.slice(1);
+  // role="status" announces every change: leave equal text alone, so the
+  // repeated show() calls of one phase do not re-announce it
+  if (status.textContent !== label) status.textContent = label;
   status.style.color = error ? "light-dark(#C0172B, #FF7A7A)" : "";
   const rows = Object.entries(stats);
   fields.replaceChildren(...rows.flatMap(([k, v]) => [
@@ -369,9 +372,15 @@ async function whatsappExtract() {
     links: Object.keys(out.links).length, prompts: Object.keys(out.prompts).length,
     "file size": `${(bytes / 1e6).toFixed(1)} MB`, skipped: skipped.length, failed: failed.length,
   });
+  const phase = `exporting ${fresh.length} message${fresh.length === 1 ? "" : "s"}`;
   for (const [i, m] of fresh.entries()) {
     if (aborted) break; // the card's × stops the run mid-loop
-    show(`message ${i + 1} of ${fresh.length}${m.type === "image" ? ", downloading the image" : ""}`, stats());
+    // the live region holds the milestone ("Exporting N messages") once;
+    // the per-message counter sits in the stats, outside role="status"
+    show(phase, {
+      message: `${i + 1} of ${fresh.length}${m.type === "image" ? ", downloading the image" : ""}`,
+      ...stats(),
+    });
     let rows;
     if (m.type !== "chat" && m.type !== "image") {
       skipped.push(`${m.type} ${iso(m.t)}`); // reported once, then marked done
@@ -451,7 +460,14 @@ const run = async () => {
       }]] : [])] });
   } catch (e) {
     console.error("whatsapp-extract:", e);
-    show(`${e?.message ?? e}`, {}, { error: true, actions: [["Retry", run, true]] });
+    // a TypeError usually means a renamed module (see the header): no retry
+    // can fix that, only the current whatsapp-extract.js can
+    if (e?.name === "TypeError") {
+      show("WhatsApp changed its page code. Get the current whatsapp-extract.js.",
+        {}, { error: true });
+    } else {
+      show(`${e?.message ?? e}`, {}, { error: true, actions: [["Retry", run, true]] });
+    }
   } finally {
     delete window[RUN_KEY];
   }

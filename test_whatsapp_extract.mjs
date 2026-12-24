@@ -55,7 +55,7 @@ function deferred() {
   return gate;
 }
 
-function tab({ fresh, gateLoad, gateImage } = {}) {
+function tab({ fresh, gateLoad, gateImage, moduleError } = {}) {
   const body = new Stub("body");
   const find = predicate => all(body).find(predicate);
   const storage = new Map([[seenKey, '["earlier-message"]']]);
@@ -72,6 +72,7 @@ function tab({ fresh, gateLoad, gateImage } = {}) {
       async loadEarlierMsgs({ chat: activeChat }) {
         assert.equal(activeChat, chat);
         loads++;
+        if (moduleError) throw moduleError;
         if (msgs.length) return [];
         if (gateLoad) await gateLoad.promise;
         const batch = fresh ?? [
@@ -125,6 +126,11 @@ function tab({ fresh, gateLoad, gateImage } = {}) {
     ledger: () => JSON.parse(storage.get(seenKey)),
     loads: () => loads,
     status: () => find(node => node.getAttribute("role") === "status")?.textContent ?? null,
+    stat: (label) => {
+      const dl = find(node => node.tagName === "dl");
+      const i = dl?.children.findIndex(n => n.tagName === "dt" && n.textContent === label) ?? -1;
+      return i < 0 ? null : dl.children[i + 1].textContent;
+    },
     async bookmark() { bookmarklet.runInContext(context); await setImmediate(); },
     async click(label) { button(label).click(); await setImmediate(); },
   };
@@ -237,7 +243,10 @@ test("Close during the message loop stops the export: no card, no file, no ledge
   await run.bookmark();
   assert.equal(run.status(), exportPrompt);
   await run.click("Export 3 new");
-  assert.equal(run.status(), "Message 1 of 3, downloading the image");
+  assert.equal(run.status(), "Exporting 3 messages",
+    "the live region holds the milestone, not the per-message counter");
+  assert.equal(run.stat("message"), "1 of 3, downloading the image",
+    "the counter sits outside the live region");
   await run.click("Close");
   assert.equal(run.status(), null, "the card does not come back while the download pends");
   assert.deepEqual(run.downloads, []);
@@ -248,4 +257,20 @@ test("Close during the message loop stops the export: no card, no file, no ledge
   assert.deepEqual(run.downloads, [], "no file is produced");
   assert.deepEqual(run.writes, []);
   assert.deepEqual(run.ledger(), ["earlier-message"]);
+});
+
+test("A TypeError names the renamed-module cause and offers no retry", async () => {
+  const run = tab({
+    moduleError: new TypeError("WAWebChatLoadMessages.loadEarlierMsgs is not a function"),
+  });
+  await run.bookmark();
+  assert.equal(run.status(),
+    "WhatsApp changed its page code. Get the current whatsapp-extract.js.",
+    "the card names the cause and the fix, not the raw exception text");
+  assert.throws(() => run.button("Retry"), /shows Retry/, "a retry cannot fix a renamed module");
+  assert.deepEqual(run.writes, [], "the failed run touches no ledger");
+  assert.deepEqual(run.downloads, []);
+  assert.deepEqual(run.ledger(), ["earlier-message"]);
+  await run.click("Close");
+  assert.equal(run.status(), null, "the card stays closed");
 });
