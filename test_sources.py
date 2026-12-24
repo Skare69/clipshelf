@@ -3776,18 +3776,20 @@ def test_image_capture_category_maps_to_collection_spelling():
     """An image capture sends no labels (CLIP-314), so the model names the
     domain from the material alone; the server keeps the collection's
     vocabulary usable by mapping the reply onto an existing name when it
-    spells one up to formatting: case, spacing, punctuation, and one
-    trailing plural s per word (CLIP-329). The vocabulary never rides the
-    request. A different word never maps, however much of the string it
-    shares: 'Image generation' stays new next to 'Video generation',
-    'Cooking tips' next to 'Coding tips', 'Wealth' next to 'Health'. A
-    mapped name does not consume the one-new-category slot, and a genuine
-    different name like Cooking stays that one new category. A text
-    capture sees the labels and keeps today's behavior: its near variant
-    stays new."""
+    spells one up to formatting: case, spacing, sentence punctuation (. , ;
+    : ! ? quotes, brackets, dashes), and one trailing plural s per word
+    (CLIP-329). The vocabulary never rides the request. A different word
+    never maps, however much of the string it shares: 'Image generation'
+    stays new next to 'Video generation', 'Cooking tips' next to 'Coding
+    tips', 'Wealth' next to 'Health'. A symbol is part of the name, never
+    formatting: 'C++ programming' and 'C# programming' stay new next to
+    'C programming'. A mapped name does not consume the one-new-category
+    slot, and a genuine different name like Cooking stays that one new
+    category. A text capture sees the labels and keeps today's behavior:
+    its near variant stays new."""
     config = {"base_url": "http://h/v1", "model": "m"}
     labels = ["Recipes", "Coding", "Travel", "Video generation",
-              "Coding tips", "Health"]
+              "Coding tips", "Health", "C programming"]
     source = {"url": "https://example.com/p", "title": "t", "desc": "",
               "text": "a cooking carousel: preheat, bake, serve",
               "links": [], "assets": [{"kind": "video", "path": "v.mp4"}],
@@ -3847,6 +3849,16 @@ def test_image_capture_category_maps_to_collection_spelling():
     assert out["categories"] == ["Cooking tips"], out["categories"]
     out, _ = interpret_with(["Wealth"])
     assert out["categories"] == ["Wealth"], out["categories"]
+
+    # a symbol is part of the name, never formatting: dropping it merged
+    # 'C++ programming' and 'C# programming' into 'C programming'
+    out, _ = interpret_with(["C++ programming"])
+    assert out["categories"] == ["C++ programming"], out["categories"]
+    out, _ = interpret_with(["C# programming"])
+    assert out["categories"] == ["C# programming"], out["categories"]
+    # formatting around the plain name still maps
+    out, _ = interpret_with(["c  PROGRAMMING."])
+    assert out["categories"] == ["C programming"], out["categories"]
 
     # a mapped name does not consume the one-new-category slot
     out, _ = interpret_with(["Recipe", "Meal Prep"])

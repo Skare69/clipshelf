@@ -596,14 +596,25 @@ def _parse_json_content(content):
     return json.loads(text[start:end + 1])
 
 
+# The characters a category name may differ in without changing the name:
+# whitespace, sentence punctuation, quotes, brackets, dashes, ellipsis.
+# Every other character stays inside its word, so a symbol or a combining
+# mark is never folded away: 'C++' and 'C#' stay apart from 'C' (a \w+ fold
+# dropped the symbols and merged them).
+_NAME_SEPARATORS = re.compile(
+    r"[\s.,;:!?\"'()\[\]{}\-\u2018\u2019\u201c\u201d\u00ab\u00bb"
+    r"\u2013\u2014\u2026]+")
+
+
 def _variant_words(text):
-    """Formatting-folded word list for _variant_category: casefold, word
-    characters only, and one trailing plural s off each word of at least
-    3 letters (so 'as' and 'is' keep their s). Two names with equal word
-    lists are formatting variants of one name; a different word makes the
-    lists differ, however much of the string the names share."""
+    """Formatting-folded word list for _variant_category: casefold, split
+    on whitespace and _NAME_SEPARATORS only, and one trailing plural s off
+    each word of at least 3 characters (so 'as' and 'is' keep their s).
+    Two names with equal word lists are formatting variants of one name; a
+    different word, or a symbol inside a word, makes the lists differ,
+    however much of the string the names share."""
     return [w[:-1] if len(w) > 2 and w.endswith("s") else w
-            for w in re.findall(r"\w+", text.casefold())]
+            for w in _NAME_SEPARATORS.split(text.casefold()) if w]
 
 
 def _variant_category(text, labels):
@@ -612,15 +623,17 @@ def _variant_category(text, labels):
     CLIP-329: an image capture sends no labels (CLIP-314), so its reply
     cannot echo the collection's spellings and every reply became a new
     category. The server maps the reply onto an existing name when the two
-    _variant_words lists are equal — case, spacing, punctuation, and one
-    plural s per word differ only as formatting. A different word never
-    maps ('Image generation' stays new next to 'Video generation'), and no
-    ratio ever compares the strings: a similarity threshold merged names
-    that share most characters (send-back finding). Most used first
-    (worker._categories), so the first formatting variant wins. The stored
-    label comes back verbatim, so a mapped name is always an already-
-    stored short visible label and nothing new joins the vocabulary
-    through this path.
+    _variant_words lists are equal: case, spacing, sentence punctuation,
+    and one plural s per word differ only as formatting. A different word
+    never maps ('Image generation' stays new next to 'Video generation')
+    and neither does a different symbol ('C++ programming' stays new next
+    to 'C programming'). No ratio ever compares the strings: a similarity
+    threshold merged names that share most characters, and a fold that
+    dropped symbols merged 'C++' into 'C'. Most used first
+    (worker._categories), so the first formatting variant wins.
+    The stored label comes back verbatim, so a mapped name is always an
+    already-stored short visible label and nothing new joins the
+    vocabulary through this path.
     """
     reply = _variant_words(text)
     if not reply:

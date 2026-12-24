@@ -576,13 +576,30 @@ def prop_validated(rng):
     # only up to formatting: a mapped label is a stored label whose folded
     # word list equals the reply's folded word list. A different word never
     # maps, however much of the string the names share (a whole-string
-    # similarity ratio merged 'Image generation' into 'Video generation').
+    # similarity ratio merged 'Image generation' into 'Video generation'),
+    # and a symbol is part of its word (a \w+ fold dropped it and merged
+    # 'C++ programming' into 'C programming').
+    format_chars = set(".,;:!?\"'()[]{}-\u2018\u2019\u201c\u201d\u00ab\u00bb"
+                       "\u2013\u2014\u2026")
+
     def ref_words(text):
-        # the spec's formatting fold, spelled against the rule and not the
-        # code's helpers: casefold, word characters only, one trailing
-        # plural s per word of at least 3 letters
+        # the spec's formatting fold, spelled as a character scan against
+        # the rule and not the code's regex: casefold; whitespace and the
+        # format characters separate words; every other character (symbols
+        # such as + # &, combining marks, digits, letters) stays inside its
+        # word; one trailing plural s per word of at least 3 characters
+        words, word = [], ""
+        for ch in text.casefold():
+            if ch.isspace() or ch in format_chars:
+                if word:
+                    words.append(word)
+                word = ""
+            else:
+                word += ch
+        if word:
+            words.append(word)
         return [w[:-1] if len(w) > 2 and w.endswith("s") else w
-                for w in re.findall(r"\w+", text.casefold())]
+                for w in words]
 
     def check_variant(vocab, entries, tag):
         out = interpretation._validated(
@@ -614,10 +631,15 @@ def prop_validated(rng):
                             for c in out["categories"]):
                 bad.append((tag + ": variant did not map", repr(entry)[:60]))
     # fixed false-merge shapes: distinct names that share most characters
-    # merged under the whole-string ratio; each stays its own new category
+    # merged under the whole-string ratio, and names that differ only by a
+    # symbol merged under the word-character fold; each stays its own new
+    # category
     check_variant(["Video generation"], ["Image generation"], "fixed")
     check_variant(["Coding tips"], ["Cooking tips"], "fixed")
     check_variant(["Health"], ["Wealth"], "fixed")
+    check_variant(["C programming"], ["C++ programming"], "fixed")
+    check_variant(["C programming"], ["C# programming"], "fixed")
+    check_variant(["C"], ["C++"], "fixed")
     vocab_pool = ["Recipes", "Coding", "Travel", "Video generation", "a",
                   "DIY Crafts"]
     for _ in range(RUNS):
@@ -627,14 +649,17 @@ def prop_validated(rng):
             if rng.random() < 0.4 and vocab:
                 base_label = rng.choice(vocab)
                 forms = [base_label, base_label.upper(), base_label.lower(),
-                         base_label + "."]
+                         base_label + ".", base_label.replace(" ", "-"),
+                         "\u201c" + base_label + "\u201d",
+                         base_label + "\u2026"]
                 # +"s" is a formatting variant only for a 3+ letter word
                 if len(base_label.split()[-1]) > 2:
                     forms.append(base_label + "s")
                 entries.append(rng.choice(forms))
             else:
-                entries.append("".join(rng.choice("abc XYZ.-")
-                                       for _ in range(rng.randint(0, 12))))
+                entries.append("".join(
+                    rng.choice("abc XYZ.-+#&'\u2014\u0301")
+                    for _ in range(rng.randint(0, 12))))
         check_variant(vocab, entries, "fuzz")
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
