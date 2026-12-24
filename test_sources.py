@@ -3929,6 +3929,7 @@ def test_image_capture_category_fold_table():
         ("Coding, tips", "Coding tips"),
         ("c  PROGRAMMING.", "C programming"),
         ("RECIPES.", "Recipes"),
+        ("Linux.", "Linux"),
     ]
     apart = [
         ("CSS", "CS"), ("CS", "CSS"), ("css", "Cs"),
