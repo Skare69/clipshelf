@@ -145,11 +145,40 @@ jobs:
           platforms: linux/amd64,linux/arm64
           outputs: type=image,name=${{ steps.env.outputs.image }},push-by-digest=true,name-canonical=true,push=true
       - name: The untagged push left no tag in the registry
+        env:
+          IMAGE: ${{ steps.env.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
         run: |
-          tags=$(curl -sf http://localhost:5000/v2/clipshelf-untagged-check/tags/list)
-          echo "$tags"
-          if [ "$(echo "$tags" | jq '(.tags // []) | length')" -ne 0 ]; then
-            echo "::error::the untagged push must leave no tag in the registry"
+          # The pushed manifests must exist in this registry, and no tag may
+          # address them. registry:2 (2.8.x) answers 404 NAME_UNKNOWN for
+          # tags/list when the repository only holds digest-addressed
+          # manifests: tagstore.All maps the missing tags path to
+          # ErrRepositoryUnknown (run 51635226614). There the 404 means
+          # "no tags", not "missing repository" — accept it alongside a 200
+          # with an empty or null tag list; fail on any tag or other answer.
+          if [ -z "$DIGEST" ]; then
+            echo "::error::the build step produced no digest"
+            exit 1
+          fi
+          if ! docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > /dev/null 2>&1; then
+            echo "::error::the pushed digest is not in the local registry"
+            exit 1
+          fi
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          status=$(curl -s -o "$tmp" -w '%{http_code}' \
+            "http://localhost:5000/v2/clipshelf-untagged-check/tags/list") \
+            || { echo "::error::the local registry is unreachable for tags/list"; exit 1; }
+          if [ "$status" = 200 ]; then
+            if [ "$(jq '(.tags // []) | length' "$tmp")" -ne 0 ]; then
+              echo "::error::the untagged push must leave no tag in the registry"
+              exit 1
+            fi
+          elif [ "$status" = 404 ]; then
+            :  # the registry lists no tags for this repository: untagged holds
+          else
+            echo "::error::unexpected registry answer for tags/list: HTTP $status"
+            cat "$tmp"
             exit 1
           fi
           echo "ok: the registry holds only the untagged manifests"

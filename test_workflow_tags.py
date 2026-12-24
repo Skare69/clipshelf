@@ -24,10 +24,12 @@ docker-untagged-push job mirrors the build step's form against a local
 registry service on every push. The parity asserts below compare the two
 places, so the mirror cannot drift from the real step.
 """
+import http.server
 import os
 import re
 import subprocess
 import tempfile
+import threading
 
 WORKFLOW = os.path.join(os.path.dirname(__file__), ".github/workflows/docker-publish.yml")
 # ${{ github.repository }} with mixed case, to also prove the lowercasing.
@@ -38,8 +40,8 @@ IMAGE = "ghcr.io/skare69/clipshelf"
 TAG_RE = re.compile(r"(v?\d+\.\d+\.\d+|\d+\.\d+|latest)")
 
 
-def step_script(name):
-    lines = open(WORKFLOW).read().splitlines()
+def step_script(name, path=WORKFLOW):
+    lines = open(path).read().splitlines()
     start = next(i for i, l in enumerate(lines) if name in l)
     run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
     body = []
@@ -194,3 +196,91 @@ ci_create = next(l.strip() for l in ci_text.splitlines()
 assert ci_create.count("-t ") == 1 and ci_create.count("@$DIGEST") == 1, \
     "the mirror must tag the pushed digest from exactly one source"
 print("ok: ci.yml mirrors the untagged push form and the single-source imagetools create")
+
+# CLIP-353 merge-push regression (CI run 51635226614): registry:2 (2.8.3)
+# answers 404 NAME_UNKNOWN for tags/list on a repository that only holds
+# digest-addressed manifests — tagstore.All maps the missing tags path to
+# ErrRepositoryUnknown and the handler reports NAME_UNKNOWN. After a
+# push-by-digest push that 404 means "no tags", not "missing repository".
+# The untagged check must prove the pushed digest exists, accept 200 with an
+# empty or null tag list and the tag-less 404, and fail on any tag, on a lost
+# digest, or on any other registry answer.
+
+
+class TagsServer:
+    """One canned tags/list answer per instance, on an ephemeral port."""
+
+    def __init__(self, status, body):
+        payload = body.encode()
+
+        class handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self.port
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        return False
+
+
+def run_ci_step(env_extra, status, body, inspect_exit=0):
+    script = step_script("The untagged push left no tag in the registry", CI_WORKFLOW)
+    with TagsServer(status, body) as port, tempfile.TemporaryDirectory() as stub_dir:
+        stub = os.path.join(stub_dir, "docker")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\nexit " + str(inspect_exit) + "\n")
+        os.chmod(stub, 0o755)
+        script = script.replace("http://localhost:5000", f"http://127.0.0.1:{port}")
+        env = dict(os.environ, PATH=stub_dir + os.pathsep + os.environ["PATH"], **env_extra)
+        # The runner executes step scripts with `bash -e` (visible in the CI
+        # log); the simulation must match or failures do not reproduce.
+        return subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True,
+                              text=True, timeout=60)
+
+
+CHECK_ENV = {"IMAGE": "localhost:5000/clipshelf-untagged-check",
+             "DIGEST": "sha256:" + "a" * 64}
+OK_LINE = "ok: the registry holds only the untagged manifests"
+
+# The tag-less listings a successful untagged push must accept: an empty or
+# null tag list (registry:3 shape) and the 404 NAME_UNKNOWN of registry 2.8.x.
+for status, body in (
+        (200, '{"name":"clipshelf-untagged-check","tags":[]}'),
+        (200, '{"name":"clipshelf-untagged-check","tags":null}'),
+        (404, '{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known to registry"}]}')):
+    proc = run_ci_step(CHECK_ENV, status, body)
+    assert proc.returncode == 0, (status, proc.returncode, proc.stdout, proc.stderr)
+    assert OK_LINE in proc.stdout, (status, proc.stdout)
+
+# A tag in the registry must fail the check.
+proc = run_ci_step(CHECK_ENV, 200, '{"name":"clipshelf-untagged-check","tags":["v1"]}')
+assert proc.returncode != 0, proc
+assert "::error::the untagged push must leave no tag in the registry" in proc.stdout, proc.stdout
+
+# A digest the registry does not hold must fail before the listing question.
+proc = run_ci_step(CHECK_ENV, 200, '{"name":"clipshelf-untagged-check","tags":[]}',
+                   inspect_exit=1)
+assert proc.returncode != 0, proc
+assert "::error::the pushed digest is not in the local registry" in proc.stdout, proc.stdout
+
+# Any other registry answer fails; it must never read as "untagged".
+proc = run_ci_step(CHECK_ENV, 500, "storage error")
+assert proc.returncode != 0, proc
+assert "::error::unexpected registry answer for tags/list: HTTP 500" in proc.stdout, proc.stdout
+
+print("ok: the untagged check proves the digest exists and accepts the tag-less listing")
