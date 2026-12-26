@@ -285,9 +285,17 @@ membership. Leaving a collection ends the key's access to it at once.
 Revoking a key works at once. A disabled account, a password reset and a
 restore of a backup end all keys of the account.
 
-The per-user rate budgets apply to key requests. Failed key attempts (a
+The per-user rate budgets apply to key requests. A valid key always works:
+the failure budget never blocks it, so another client's failed attempts at
+the same address cannot lock a working key out. Failed key attempts (a
 malformed header, an unknown, expired or revoked key, a disabled owner) are
-limited per address.
+limited per address to 30 per hour; a further failed attempt answers 429,
+so a client can read "try again later" instead of "key invalid".
+
+Failed logins are limited too: 10 per minute at one address. Both limits
+use the address the HTTP server reports for the connection, so all clients
+behind one reverse proxy share the proxy's budget unless the server names
+each client's own address, for example waitress's trusted_proxy setting.
 
 Send the key only over HTTPS or a trusted network.
 

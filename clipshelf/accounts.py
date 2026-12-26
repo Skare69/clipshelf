@@ -551,41 +551,34 @@ def parse_bearer_header(value: str | None) -> str | None:
     return match.group(2)
 
 
-def _api_key_budget_free(request) -> bool:
-    """True when one more failed key attempt fits the per-address budget.
+def _spend_api_key_fail_budget(request) -> None:
+    """Record one failed key attempt; callers raise PermissionDenied after.
 
-    The dry run reserves nothing: a valid key request never spends the
-    budget, so the check can never block a first attempt.
+    Raises ApiError(429) when the per-address budget (API_KEY_FAIL_RATE)
+    is spent: the client must read the refusal as "try again later", not
+    as "key invalid", or it replaces a working key.
     """
-    return (
+    if (
         ratelimit.consume(
             request,
             app="clipshelf",
             action="api_key_fail",
             config={"api_key_fail": API_KEY_FAIL_RATE},
             limit_get=True,
-            dry_run=True,
         )
-        is not None
-    )
-
-
-def _spend_api_key_fail_budget(request) -> None:
-    """Record one failed key attempt; callers raise PermissionDenied after."""
-    ratelimit.consume(
-        request,
-        app="clipshelf",
-        action="api_key_fail",
-        config={"api_key_fail": API_KEY_FAIL_RATE},
-        limit_get=True,
-    )
+        is None
+    ):
+        raise ApiError(429, detail="too many failed key attempts; try again soon")
 
 
 def _api_key_user(request):
     """Resolve the Bearer credential to a valid ApiKey row, or fail closed.
 
-    Every failure cause answers the same PermissionDenied after spending
-    the budget, so no response reveals which check failed.
+    The lookup runs before the budget, so a valid key answers whatever
+    other clients at this address spent. An invalid credential spends one
+    unit of the budget and raises PermissionDenied; over budget the spend
+    itself answers ApiError(429). Every 401 failure cause answers the same
+    PermissionDenied, so no response reveals which check failed.
     """
     raw = parse_bearer_header(request.headers.get("Authorization"))
     if raw is None:
@@ -633,10 +626,14 @@ def api_auth(request):
 
     Requests carrying an Authorization header authenticate exclusively as
     an API key (Bearer scheme, clipshelf.models.ApiKey): no cookie and no
-    session token is read, and any failure — malformed header, unknown or
-    revoked key, past expiry, inactive or unverified owner — raises
-    PermissionDenied after spending the per-address fail budget
-    (API_KEY_FAIL_RATE). On success request.api_key holds the ApiKey row,
+    session token is read. A valid key authenticates regardless of the
+    per-address fail budget (API_KEY_FAIL_RATE): its secret carries 256
+    random bits, so the budget guards load, not guessing, and one client's
+    failed attempts never invalidate another client's key at the same
+    address. An invalid credential — malformed header, unknown or revoked
+    key, past expiry, inactive or unverified owner — spends the budget and
+    raises PermissionDenied, or ApiError(429) once the budget is gone. On
+    success request.api_key holds the ApiKey row,
     token_session is None, and api_guard still enforces the route
     allowlist (API_KEY_ALLOWLIST) before the view runs.
 
@@ -650,10 +647,9 @@ def api_auth(request):
     if request.headers.get("authorization") is not None:
         # Key-only path: an Authorization header never falls back to the
         # cookie or session-token paths, so a bad key cannot ride ambient
-        # browser authority. Over budget refuses before spending, so the
-        # budget can never block a first attempt.
-        if not _api_key_budget_free(request):
-            raise PermissionDenied
+        # browser authority. The budget never gates the lookup:
+        # _api_key_user checks the key first, spends the budget only for
+        # an invalid credential, and answers 429 over an exhausted budget.
         request.api_key = _api_key_user(request)
         return request.api_key.user, None
     strategy = headless_settings.TOKEN_STRATEGY
@@ -832,6 +828,10 @@ def api_guard(request, run):
     """
     try:
         user, token_session = api_auth(request)
+    except ApiError as exc:
+        # The key fail budget refuses with 429 (retry later); every other
+        # unauthenticated cause stays 401.
+        response = exc.response
     except PermissionDenied:
         response = json_error(401, detail="unauthenticated")
     else:

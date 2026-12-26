@@ -344,6 +344,33 @@ class ApiKeyAccessTests(ApiTestCase):
         )
         self.keyed = Client()
 
+    def test_fail_budget_spent_by_bad_keys_spares_a_valid_key(self):
+        # The lookup runs before the budget, and the key secret carries 256
+        # random bits, so the budget guards load, not guessing: one client's
+        # garbage must not invalidate another client's key at the same
+        # address. (The old order gated the lookup on a dry run, so this
+        # valid key came back 401.)
+        spent = Client(REMOTE_ADDR="203.0.113.9")
+        for _ in range(30):
+            bad = spent.get("/api/entries", **self._auth("garbage"))
+            self.assertEqual(bad.status_code, 401)
+        valid = spent.get("/api/entries", **self._auth(self.secret))
+        self.assertEqual(valid.status_code, 200)
+
+    def test_further_bad_key_answers_429_over_the_budget(self):
+        spent = Client(REMOTE_ADDR="203.0.113.10")
+        for _ in range(30):
+            self.assertEqual(
+                spent.get("/api/entries", **self._auth("garbage")).status_code,
+                401,
+            )
+        over = spent.get("/api/entries", **self._auth("garbage"))
+        self.assertEqual(over.status_code, 429)
+        self.assertEqual(
+            over.json(),
+            {"detail": "too many failed key attempts; try again soon"},
+        )
+
     def test_read_key_lists_and_searches_only_its_scope(self):
         collections = self.keyed.get(
             "/api/collections", **self._auth(self.secret)

@@ -1115,11 +1115,18 @@ def prop_bearer_header(rng):
         elif parsed != expected:
             bad.append(("token mismatch", repr(value)[:40], repr(parsed)))
     # The HTTP half: RUNS//2 round-trips, fixed counterexamples first.
-    for value in rejected[:RUNS // 2]:
+    # One fresh client address per round-trip: the per-address key fail
+    # budget answers 429 once an address spends it, and this property
+    # pins the parse boundary (401), not the budget.
+    for index, value in enumerate(rejected[:RUNS // 2]):
         if value == secret:
             continue  # the live credential alone may answer 200
         try:
-            response = client.get("/api/entries", HTTP_AUTHORIZATION=value)
+            response = client.get(
+                "/api/entries",
+                HTTP_AUTHORIZATION=value,
+                REMOTE_ADDR=f"203.0.113.{index % 250 + 1}",
+            )
         except Exception as exc:
             # DEBUG mode re-raises view crashes; a crash is never a 401.
             bad.append(("view raised", repr(value)[:40], type(exc).__name__))

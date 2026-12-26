@@ -183,6 +183,49 @@ class BrowserLoginCsrfTests(TestCase):
         self.assertEqual(response.status_code, 200)
 
 
+@override_settings(ROOT_URLCONF="clipshelf.test_accounts", TEMPLATES=TEMPLATES)
+class LoginFailBudgetScopeTests(TestCase):
+    """allauth refuses an address's 11th login attempt within a minute
+    (login_failed '10/m/ip' on its default budget). The address is the one
+    the HTTP server reports (REMOTE_ADDR): behind a reverse proxy every
+    member would share the proxy's budget unless waitress's trusted_proxy
+    setting reports each client's own address. The two clients stand in
+    for two per-client addresses."""
+
+    def setUp(self):
+        # The login_failed budget counts in the process-local cache.
+        cache.clear()
+        make_user("pinned@clipshelf.test")
+        make_user("other@clipshelf.test")
+
+    def _login(self, client, email, *, password=PASSWORD):
+        return client.post(
+            "/_allauth/app/v1/auth/login",
+            data=json.dumps({"email": email, "password": password}),
+            content_type="application/json",
+        )
+
+    def test_failed_logins_at_one_address_do_not_block_another(self):
+        locked = Client(REMOTE_ADDR="203.0.113.20")
+        for _ in range(10):
+            self.assertEqual(
+                self._login(
+                    locked, "pinned@clipshelf.test", password="wrong"
+                ).status_code,
+                400,
+            )
+        # Even the correct password from the spent address is refused: the
+        # budget belongs to the address, not to the account.
+        spent = self._login(locked, "pinned@clipshelf.test")
+        self.assertEqual(spent.status_code, 400)
+        self.assertIn(b"too_many_login_attempts", spent.content)
+        # The same correct login from another address works.
+        allowed = self._login(
+            Client(REMOTE_ADDR="203.0.113.21"), "other@clipshelf.test"
+        )
+        self.assertEqual(allowed.status_code, 200)
+
+
 class InvitationFlowTests(AccountTestCase):
     def test_invite_then_signup_consumes_invitation_and_requires_verification(self):
         token, invitation = make_invitation("invitee@clipshelf.test", self.admin)
