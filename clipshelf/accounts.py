@@ -597,10 +597,11 @@ def _api_key_user(request):
     other clients at this address spent. An invalid credential spends one
     unit of the budget and raises PermissionDenied; over budget the spend
     itself answers ApiError(429). Failure causes: a malformed header, an
-    unknown, revoked, expired or stale key (one whose stored owner digest
-    no longer matches the owner's current session auth hash), an inactive
-    or unverified owner. Every 401 failure cause answers the same
-    PermissionDenied, so no response reveals which check failed.
+    unknown, revoked, expired or stale key (one created against an older
+    session_version: a real password change, recovery, disable or restore
+    has moved the owner's counter), an inactive or unverified owner. Every
+    401 failure cause answers the same PermissionDenied, so no response
+    reveals which check failed.
     """
     raw = parse_bearer_header(request.headers.get("Authorization"))
     if raw is None:
@@ -618,12 +619,13 @@ def _api_key_user(request):
             user=key.user, email__iexact=key.user.email, verified=True
         ).exists()
         unexpired = key.expires_on is None or key.expires_on >= timezone.localdate()
-        # The key carries the owner's session auth hash of its creation
-        # moment (covers the password and session_version). A digest that no
-        # longer matches — a password change, reset, recovery, or a disable
-        # bump while the create was in flight — ends the key even when no
-        # deleting signal ran. A missing digest refuses too: fail closed.
-        bound = key.bound_auth_hash == key.user.get_session_auth_hash()
+        # The key carries the owner's session_version of its creation
+        # moment. A moved counter — a real password change, recovery,
+        # disable or restore — ends the key even when no deleting signal
+        # ran; Django's transparent hash upgrades and a SECRET_KEY rotation
+        # move nothing, so they cannot end a key. A missing counter refuses
+        # too: fail closed.
+        bound = key.bound_session_version == key.user.session_version
         if live_owner and unexpired and bound:
             return key
     _spend_api_key_fail_budget(request)
@@ -664,8 +666,8 @@ def api_auth(request):
     guards load, not guessing, and one client's failed attempts never
     invalidate another client's key at the same address. An invalid
     credential — malformed credential, unknown or revoked key, past
-    expiry, inactive or unverified owner, an owner whose session auth
-    hash changed since the key was created — spends the budget and raises
+    expiry, inactive or unverified owner, an owner whose session_version
+    moved since the key was created — spends the budget and raises
     PermissionDenied, or ApiError(429) once the budget is gone. On success
     request.api_key holds the ApiKey row,
     token_session is None, and api_guard still enforces the route
@@ -740,7 +742,9 @@ def create_admin(email, password=None, *, verified=False):
             address.save()
         if password is not None:
             user.set_password(password)
-            user.save(update_fields=["password"])
+            # set_password bumps session_version on a real change; carry the
+            # bump or the account's keys would survive the new credential.
+            user.save(update_fields=["password", "session_version"])
         if verified:
             address.verified = True
             address.save()

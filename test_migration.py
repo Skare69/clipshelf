@@ -1923,11 +1923,11 @@ class RevivedInvitationBackfillTests(TransactionTestCase):
         executor.migrate(executor.loader.graph.leaf_nodes())
 
 
-class BoundAuthHashBackfillTests(TransactionTestCase):
-    """The 0013 backfill: a key written before bound_auth_hash existed
-    (no stored digest) binds to its owner's session auth hash as of the
+class BoundSessionVersionBackfillTests(TransactionTestCase):
+    """The 0013 backfill: a key written before bound_session_version existed
+    (no stored counter) binds to its owner's session_version as of the
     deploy, so no working key dies at upgrade. The binding still bites:
-    the first later password change ends the key."""
+    the first real credential change ends the key."""
 
     def test_0013_binds_legacy_keys_and_the_binding_bites(self):
         executor = MigrationExecutor(connection)
@@ -1950,15 +1950,16 @@ class BoundAuthHashBackfillTests(TransactionTestCase):
             all_collections=True)
 
         executor = MigrationExecutor(connection)
-        executor.migrate([("clipshelf", "0013_apikey_bound_auth_hash")])
+        executor.migrate(
+            [("clipshelf", "0013_apikey_bound_session_version")])
 
         bound = models.ApiKey.objects.get(pk=legacy.pk)
-        self.assertEqual(bound.bound_auth_hash, user.get_session_auth_hash())
+        self.assertEqual(bound.bound_session_version, user.session_version)
         # The backfilled key keeps working unchanged...
         keyed = Client()
         self.assertEqual(
             keyed.get("/api/entries", **self._auth(secret)).status_code, 200)
-        # ...and the binding bites on the first later password change.
+        # ...and the binding bites on the first real credential change.
         user.set_password("changed-pass-456")
         user.save()
         response = keyed.get("/api/entries", **self._auth(secret))

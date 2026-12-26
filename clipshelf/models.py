@@ -11,6 +11,7 @@ import uuid
 from datetime import timedelta
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, is_password_usable
 from django.contrib.auth.models import AbstractUser
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
@@ -59,6 +60,26 @@ class User(AbstractUser):
     def save(self, *args, **kwargs):
         self.email = (self.email or "").strip().lower()
         super().save(*args, **kwargs)
+
+    def set_password(self, raw_password):
+        # Django's transparent hash upgrade in check_password routes through
+        # here too, with the SAME raw password that just verified — its
+        # documented rule: "Password hash upgrades shouldn't be considered
+        # password changes". Verify against the stored hash first, so only
+        # a real credential change moves the revocation counter.
+        same_credential = bool(
+            raw_password
+            and is_password_usable(self.password)
+            and check_password(raw_password, self.password)
+        )
+        super().set_password(raw_password)
+        if self.pk is not None and not same_credential:
+            # A real credential change on an existing account rides
+            # session_version: browser sessions, mobile token sessions and
+            # API keys all fold that counter, so they end together. The
+            # transparent upgrade never bumps, and its
+            # save(update_fields=["password"]) could not carry a bump anyway.
+            self.session_version += 1
 
     def _session_hash_value(self):
         # Salt covers password AND version: either change invalidates sessions.
@@ -763,11 +784,11 @@ class ApiKey(models.Model):
 
     Only the SHA-256 hash is stored, like invitation tokens: a stolen
     database copy cannot hand out usable secrets, and revocation is a plain
-    row delete. Each key also stores the owner's session auth hash of its
+    row delete. Each key also carries the owner's session_version of its
     creation moment (below); the gate in clipshelf.accounts refuses a key
-    whose stored digest no longer matches the owner's current hash, so a
-    password change, reset, recovery or disable ends it even when no
-    deleting signal ran. The prefix (the secret's first characters) lets secret
+    whose stored counter no longer matches the owner's current one, so a
+    real credential change, recovery, disable or restore ends it even when
+    no deleting signal ran. The prefix (the secret's first characters) lets secret
     scanners and the owner recognize a listed or leaked key without anyone
     ever holding the secret itself. Authorization is deny by default: the
     allowlist in clipshelf.accounts decides every route a key may reach.
@@ -781,11 +802,12 @@ class ApiKey(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="api_keys")
     name = models.CharField(max_length=100)
     key_hash = models.CharField(max_length=64, unique=True)
-    # The owner's session auth hash at creation (folds the password and
-    # session_version). The auth gate refuses a key whose stored digest
-    # differs from the owner's current hash; an empty digest (a row that
+    # The owner's session_version at creation. That counter moves only on a
+    # real credential change (User.set_password), an admin recovery, a
+    # disable or a restore — never on Django's transparent password-hash
+    # upgrades or a SECRET_KEY rotation. A missing counter (a row that
     # predates 0013's backfill) refuses too — fail closed.
-    bound_auth_hash = models.CharField(max_length=64, blank=True, default="")
+    bound_session_version = models.IntegerField(null=True, blank=True)
     prefix = models.CharField(max_length=16)
     access = models.CharField(max_length=16, choices=Access.choices, default=Access.READ)
     all_collections = models.BooleanField(default=True)

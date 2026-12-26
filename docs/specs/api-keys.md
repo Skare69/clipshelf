@@ -9,11 +9,11 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
 
 - Model `clipshelf.models.ApiKey` (migration `0012_apikey`): `user`,
   `name` (1-100 chars), `key_hash` (unique SHA-256 hex of the raw secret),
-  `bound_auth_hash` (migration `0013_apikey_bound_auth_hash`: the owner's
-  session auth hash of the key's creation moment — password and
-  session_version folded; the migration backfilled pre-0013 keys with
-  their owner's hash as of the deploy, so no working key died at
-  upgrade), `prefix` (the first 14 characters, for recognition), `access`
+  `bound_session_version` (migration `0013_apikey_bound_session_version`:
+  the owner's session_version of the key's creation moment; the migration
+  backfilled pre-0013 keys with their owner's counter as of the deploy,
+  so no working key died at upgrade), `prefix` (the first 14 characters,
+  for recognition), `access`
   (`read` default / `read_add`), `all_collections` (bool, default True),
   `collections` (M2M, used when `all_collections` is False), `created_at`,
   `last_used_at` (null until first use), `expires_on` (optional date). The
@@ -36,11 +36,15 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   CSRF gates) enters the key path. A key request uses no cookie and no
   session token, and never falls back to either. Invalid, expired,
   revoked, stale or unknown key: 401 `unauthenticated`. Stale means the
-  stored `bound_auth_hash` no longer matches the owner's current session
-  auth hash: a password change, reset or recovery after creation, or an
-  account disable bump that landed between authentication and the create
-  insert, leaves the digest behind and the key refuses from its first
-  use on. A missing digest refuses too — fail closed. A permitted key on
+  stored `bound_session_version` no longer matches the owner's current
+  `session_version`. That counter moves on a real credential change (the
+  `set_password` path: the app's forms, the reset flow,
+  `clipshelf.py changepassword`), an admin recovery, a disable or a
+  restore — and a bump that lands between authentication and the create
+  insert leaves the stored value behind, so the key refuses from its
+  first use on. Django's transparent password hash upgrades and a
+  `SECRET_KEY` rotation with fallbacks move nothing and cannot end a key.
+  A missing counter (null) refuses too — fail closed. A permitted key on
   a route outside the allowlist (or below its access level): 403
   `forbidden`. Neither answer reveals whether a collection or an entry
   exists. Collection B and an unknown id both answer 404. An
@@ -79,7 +83,7 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   The binding is the safety net, not the deletes: when a password change
   saves but its notification mail fails (the signal never fires), when a
   direct change (`clipshelf.py changepassword`) skips the signals, or
-  when a create races an account disable, the stale digest still answers
+  when a create races an account disable, the moved counter still answers
   401. The deletes stay for cleanup.
 - Logging: the raw secret never reaches access logs, errors, job records or
   the browser console. A test captures all log records around a successful
@@ -117,8 +121,15 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   enabled again returns 201, and the returned key gets 401.
 - A direct password change (`set_password`, the `changepassword` command
   path) ends the key with no signal and no delete.
+- A key created through `POST /api/keys` authenticates at once.
+- A transparent password-hash upgrade (`check_password` on an outdated
+  hash) moves no counter and keeps the key working; so does the create
+  request's own reauthentication upgrade.
+- A `SECRET_KEY` rotation with `SECRET_KEY_FALLBACKS` keeps keys working.
+- Setting an existing account's password through `create_admin` ends its
+  keys (the save carries the counter bump).
 - The 0013 backfill: a legacy null-binding key keeps working after the
-  migration and dies on the first later password change.
+  migration and dies on the first later real credential change.
 - The stored row holds no secret; a log capture of a full request and of a
   failed request holds no secret.
 - Existing browser and Android sign-in behave as before (the Android app
@@ -140,11 +151,13 @@ fail budget (a module constant, documented in the user docs).
 ## Detailed Implementation Plan
 
 - `clipshelf/models.py`: `ApiKey` + `new_secret` / `hash_secret`;
-  `bound_auth_hash` (the creation-moment owner session auth hash).
+  `bound_session_version` (the creation-moment owner session_version);
+  `User.set_password` bumps `session_version` on a real credential
+  change, never on Django's transparent hash upgrades.
 - `clipshelf/migrations/0012_apikey.py`: schema.
-- `clipshelf/migrations/0013_apikey_bound_auth_hash.py`: the binding
-  column plus the per-owner backfill (each existing key binds to its
-  owner's current hash).
+- `clipshelf/migrations/0013_apikey_bound_session_version.py`: the
+  binding column plus the per-owner backfill (each existing key binds to
+  its owner's current counter).
 - `clipshelf/accounts.py`: `parse_bearer_header`, `_is_bearer_auth`,
   `_api_key_auth`,
   `API_KEY_ALLOWLIST`, `_api_key_route_allowed`, `require_reauth` (moved

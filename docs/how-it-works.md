@@ -290,7 +290,8 @@ membership. Leaving a collection ends the key's access to it at once.
 Revoking a key works at once. A password change (in the app or from the
 command line), a password reset, an admin recovery, a disabled account and
 a restore of a backup all end the keys of that account. Re-enabling a
-disabled account brings no key back.
+disabled account brings no key back. A changed password hash format or a
+rotated server secret ends no key: only real credential changes do.
 
 The per-user rate budgets apply to key requests. A valid key always works:
 the failure budget never blocks it, so another client's failed attempts at

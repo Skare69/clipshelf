@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.contrib.auth import HASH_SESSION_KEY, get_user_model
+from django.contrib.auth.hashers import make_password
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -177,7 +178,7 @@ class ApiTestCase(TestCase):
             name="agent",
             key_hash=ApiKey.hash_secret(secret),
             prefix=secret[:14],
-            bound_auth_hash=user.get_session_auth_hash(),
+            bound_session_version=user.session_version,
             access=access,
             all_collections=all_collections,
             expires_on=expires_on,
@@ -968,6 +969,88 @@ class ApiKeyLifecycleTests(ApiTestCase):
         self.alice.set_password("cli-pass-789")
         self.alice.save()
         self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 1)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
+
+    def test_api_created_key_authenticates(self):
+        # The binding write on POST /api/keys is load-bearing: a key created
+        # through the API must authenticate at once.
+        created = self._login(self.alice).post(
+            "/api/keys",
+            data=json.dumps({"name": "agent", "reauth_password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 201)
+        secret = created.json()["secret"]
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+
+    def test_password_hash_upgrade_is_not_a_revocation(self):
+        # Django rewrites an outdated password hash at the next successful
+        # check ("Password hash upgrades shouldn't be considered password
+        # changes"). A transparent upgrade moves neither the session
+        # counter nor the key binding: no hasher change may end agents.
+        old_encoded = make_password(PASSWORD, hasher="pbkdf2_sha256")
+        User.objects.filter(pk=self.alice.pk).update(password=old_encoded)
+        _key, secret = self._api_key(User.objects.get(pk=self.alice.pk))
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+        fresh = User.objects.get(pk=self.alice.pk)
+        self.assertTrue(fresh.check_password(PASSWORD))
+        self.assertNotEqual(fresh.password, old_encoded)  # the upgrade ran
+        self.assertEqual(fresh.session_version, 1)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+
+    def test_reauth_hash_upgrade_leaves_the_new_key_working(self):
+        # The create request's own reauthentication can upgrade the stored
+        # hash; the returned key must not be born dead.
+        old_encoded = make_password(PASSWORD, hasher="pbkdf2_sha256")
+        User.objects.filter(pk=self.alice.pk).update(password=old_encoded)
+        # Login must fold the stored (outdated) hash: a fresh instance, not
+        # the setUp one whose password the update above left behind.
+        browser = Client()
+        browser.force_login(User.objects.get(pk=self.alice.pk))
+        created = browser.post(
+            "/api/keys",
+            data=json.dumps({"name": "agent", "reauth_password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 201)
+        # The reauthentication upgraded the stored hash in place.
+        self.assertNotEqual(User.objects.get(pk=self.alice.pk).password, old_encoded)
+        secret = created.json()["secret"]
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+
+    def test_secret_key_rotation_keeps_keys_working(self):
+        # deploy/clipshelf.env.example rotates SECRET_KEY with
+        # SECRET_KEY_FALLBACKS so users stay signed in; agents stay signed
+        # in too: the key binding folds no SECRET_KEY material.
+        _key, secret = self._api_key(self.alice)
+        with override_settings(
+            SECRET_KEY="rotated-" + "x" * 48,
+            SECRET_KEY_FALLBACKS=[settings.SECRET_KEY],
+        ):
+            self.assertEqual(
+                Client().get("/api/entries", **self._auth(secret)).status_code,
+                200,
+            )
+
+    def test_admin_password_set_ends_keys(self):
+        # accounts.create_admin can promote an existing account and set a
+        # new password; that save must carry the session_version bump, or
+        # the account's keys would survive the credential change.
+        _key, secret = self._api_key(self.alice)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+        user, created = accounts.create_admin(
+            "alice@example.com", password="new-pass-456", verified=True
+        )
+        self.assertFalse(created)
+        self.assertEqual(user.pk, self.alice.pk)
+        self.assertEqual(User.objects.get(pk=self.alice.pk).session_version, 2)
         after = Client().get("/api/entries", **self._auth(secret))
         self.assertEqual(after.status_code, 401)
         self.assertEqual(after.json(), {"detail": "unauthenticated"})

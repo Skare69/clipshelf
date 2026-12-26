@@ -364,7 +364,7 @@ class RestoreApiKeyWipeTests(TransactionTestCase):
                 user=user, name="agent",
                 key_hash=models.ApiKey.hash_secret(secret),
                 prefix=secret[:14],
-                bound_auth_hash=user.get_session_auth_hash(),
+                bound_session_version=user.session_version,
                 access=models.ApiKey.Access.READ,
                 all_collections=False)
             key.collections.add(collection)
