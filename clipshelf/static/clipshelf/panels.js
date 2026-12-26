@@ -126,7 +126,11 @@ async function loadEntries(reset) {
     $("#nLib").textContent = S.total || "";
     rebuildTagSel();
     renderLibrary();
-  } catch (e) { if (e.status !== 401) renderError(e); }
+  } catch (e) {
+    // A late failure of an older load, or one left over from another view,
+    // must not overwrite the current view: the success path's guard again.
+    if (e.status !== 401 && seq === S.seq && S.view === "library") renderError(e);
+  }
 }
 function rebuildTagSel() {
   if (!tagSel) return;
@@ -364,7 +368,7 @@ async function loadCaptures() {
     // A reload can hand back active work after the poller stopped itself
     // (retry, another device queueing): polling must cover it again.
     if (S.captures.some(captureActive)) pollCaptures();
-  } catch (e) { if (e.status !== 401) renderError(e); }
+  } catch (e) { if (e.status !== 401 && S.view === "inbox") renderError(e); }  // only a live inbox view
 }
 function pollCaptures() {
   clearInterval(S.capTimer);
@@ -857,6 +861,7 @@ function apiKeysPanel() {
   const p = el("section", { class: "panel" }, el("h2", { text: "API keys" }),
     el("p", { class: "hint", text: "Keys let agents and scripts read (or, with the higher level, add captures to) the collections you pick, without your password. A key never manages anything and works only over HTTPS or a trusted network." }));
   const onceBox = el("div", {});   // the one-time secret display lives here until the next render drops it
+  let onceKeyId = null;            // the key whose secret onceBox still shows
   const listBody = el("div", {});
   const listBox = el("div", {}, onceBox, listBody);
   const revoke = async k => {
@@ -866,7 +871,9 @@ function apiKeysPanel() {
     if (!vals) return;
     try {
       await api("/api/keys/" + k.id, { method: "DELETE" });
-      onceBox.replaceChildren();
+      // Only the shown key's revocation drops the secret; revoking another
+      // key must not erase a secret the user has not copied yet.
+      if (onceKeyId === k.id) { onceKeyId = null; onceBox.replaceChildren(); }
       load();
       toast("Key revoked.");
     } catch (e) { if (e.status !== 401 && !e.cancelled) banner("err", e.message, { sticky: true }); }
@@ -937,10 +944,16 @@ function apiKeysPanel() {
       for (const x of colBoxes) x.box.checked = false;
       syncCols(); expIn.value = "";
       // The secret shows one time, in this DOM text only: no storage, no console, no log.
-      onceBox.replaceChildren(
+      // The heading takes focus so the user lands on the secret: the box sits
+      // above the form, out of sight after pressing Create, and the focus
+      // announcement reaches screen readers without a live region.
+      onceKeyId = j.key.id;
+      const onceHead = el("h3", { tabindex: "-1", text: "Key created: copy it now" });
+      onceBox.replaceChildren(onceHead,
         el("pre", { class: "code", text: j.secret }),
         el("div", { class: "row" }, copyBtn(() => j.secret, "Copy key")),
         el("p", { class: "hint", text: "Shown once — copy it now. It cannot be shown again." }));
+      onceHead.focus();
       load();
     } catch (e) { if (e.status !== 401 && !e.cancelled) banner("err", e.message, { sticky: true }); }
     submit.disabled = false;

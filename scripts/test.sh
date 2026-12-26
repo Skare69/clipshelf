@@ -57,3 +57,6 @@ node test_cat_rail.mjs
 node test_inbox_retry_poll.mjs
 # Follow form: "Suggest tags" chips fill the Topic tag; inline errors, no banner.
 node test_follow_tags.mjs
+# API keys panel: the one-time secret survives another key's revocation, the
+# created heading takes focus, and stale list failures never replace a view.
+node test_api_key_secret.mjs
