@@ -7,6 +7,7 @@ test discovery, like test_worker.py.
 import http.client
 import os
 import threading
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "clipshelf.project.settings")
@@ -84,6 +85,27 @@ class ServeProxyKwargsTest(SimpleTestCase):
         ):
             cli._serve("127.0.0.1", 8000)
         self.assertNotIn("trusted_proxy", serve.call_args.kwargs)
+
+
+class TrustedProxyDocsTest(SimpleTestCase):
+    """The documented compose deployment never shows the app a loopback peer:
+    a proxy on the host reaches the published port through Docker, so the app
+    sees the compose network gateway. The docs must not send operators back to
+    127.0.0.1 there — that guidance re-creates the 301 loop."""
+
+    @staticmethod
+    def _doc(path):
+        return (Path(__file__).resolve().parent / path).read_text()
+
+    def test_install_md_names_a_reachable_compose_peer(self):
+        text = self._doc("docs/install.md")
+        self.assertNotIn("127.0.0.1 when a proxy on the host", text)
+        self.assertIn("gateway", text)
+
+    def test_env_example_names_a_reachable_compose_peer(self):
+        text = self._doc("deploy/clipshelf.env.example")
+        self.assertNotIn("127.0.0.1 for a proxy on the host", text)
+        self.assertIn("gateway", text)
 
 
 class ServeForwardedSchemeTest(TransactionTestCase):

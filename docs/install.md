@@ -55,12 +55,16 @@ the scheme or hostname (Tailscale Serve, Caddy, a NAS ingress), set
 checks the browser's Origin header and refuses the form until it matches.
 When the proxy terminates TLS (the origin starts with `https://`), also set
 `CLIPSHELF_TRUSTED_PROXY` to the proxy's address as the app sees the connecting
-peer: `127.0.0.1` when a proxy on the host forwards to the published loopback
-port, otherwise the proxy container's address on the compose network. The app
-then honors `X-Forwarded-Proto` from that one peer, so requests through the
-proxy keep their https scheme. With an https origin and no trusted proxy,
-`clipshelf.py serve` refuses to start instead of answering every page with a
-redirect to itself.
+peer. Docker never shows the container a loopback peer: a proxy on the host
+(and every connection to the published port) arrives from the compose network
+gateway, for example `172.18.0.1`. Read it with
+`docker network inspect clipshelf_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
+A proxy container on the same compose network connects from its own network
+address. `127.0.0.1` applies only when the app runs outside a container and
+the proxy forwards to host loopback. The app then honors `X-Forwarded-Proto`
+from that one peer, so requests through the proxy keep their https scheme.
+With an https origin and no trusted proxy, `clipshelf.py serve` refuses to
+start instead of answering every page with a redirect to itself.
 `docker compose --profile ops run --rm verify` optionally re-checks the SQLite
 WAL/synchronous settings. The
 image runs as an unprivileged UID/GID you choose, mounts one local dataset, and
