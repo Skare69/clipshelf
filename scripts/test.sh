@@ -43,6 +43,8 @@ $PY test_compose_env.py
 # harness's own target-confinement/sampling asserts.
 node test_dom_events.mjs
 node test_web_assets.mjs
+# Plain-HTTP copy fallback: the helper textarea lives inside the open modal dialog; focus returns.
+node test_copy_text_modal.mjs
 node tiktok-extract.js
 node whatsapp-extract.js
 node test_whatsapp_extract.mjs

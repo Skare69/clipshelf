@@ -63,9 +63,15 @@ async function copyText(t) {
   try { await navigator.clipboard.writeText(t); return true; }
   catch {
     const ta = el("textarea", { class: "vh", "aria-hidden": "true" }); ta.value = t;
-    document.body.append(ta); ta.select();
+    // Plain HTTP has no navigator.clipboard. Inside a modal dialog everything outside
+    // is inert, so the helper must live in the open dialog (same host as the banner);
+    // ta.select() takes focus, so hand it back to the opener.
+    const opener = document.activeElement;
+    (document.querySelector("dialog:modal") || document.body).append(ta);
+    ta.select();
     let ok = false; try { ok = document.execCommand("copy"); } catch {}
-    ta.remove(); return ok;
+    ta.remove(); opener?.focus?.();
+    return ok;
   }
 }
 const copyBtn = (getText, label, cls = "btn small") => {
