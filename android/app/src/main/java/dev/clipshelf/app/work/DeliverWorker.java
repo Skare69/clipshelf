@@ -34,6 +34,9 @@ import dev.clipshelf.app.outbox.OutboxStore;
  *     settings-verified host change under the same instance/account moves
  *     queued transport; row.endpoint is capture-time provenance only, and a
  *     different server/account never acquires queued rows.
+ *  7. A healthy drain re-stores the server's current default destination on
+ *     the profile, so shares saved after a web-side change target it. Queued
+ *     rows keep the destination stored at share time.
  */
 public class DeliverWorker extends Worker {
 
@@ -79,6 +82,7 @@ public class DeliverWorker extends Worker {
             return Result.success();
         }
         db.resetAuthPaused(me.instanceId, me.userId); // session healthy: resume paused rows
+        Creds.syncDefaultCollection(ctx, me, profile);
 
         int drained = drain(db::listQueuedFor, me.instanceId, me.userId,
                 row -> deliverOne(ctx, db, session, row));

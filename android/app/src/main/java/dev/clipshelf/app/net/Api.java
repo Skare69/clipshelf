@@ -76,6 +76,19 @@ public final class Api {
                 }
             }
         }
+
+        /** Name of the default collection in this payload, "" when absent or unlisted. */
+        public String defaultCollectionName() {
+            if (defaultCollectionId == null) {
+                return "";
+            }
+            for (Collection c : collections) {
+                if (defaultCollectionId.equals(c.id)) {
+                    return c.name;
+                }
+            }
+            return "";
+        }
     }
 
     public static final class Member {

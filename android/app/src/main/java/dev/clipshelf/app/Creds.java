@@ -13,6 +13,9 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
+import dev.clipshelf.app.net.Api;
+import dev.clipshelf.app.outbox.OutboxPolicy;
+
 /**
  * Profile = endpoint + server instance + account identity (+ default
  * destination). The allauth session token is the only secret kept on the
@@ -107,6 +110,19 @@ public final class Creds {
 
     public static void updateDefaultCollection(Context ctx, String id, String name) {
         prefs(ctx).edit().putString(K_DEFAULT_COL, id).putString(K_DEFAULT_COL_NAME, name).apply();
+    }
+
+    /**
+     * Re-stores the default destination from a fresh /api/me payload, but only
+     * when the payload still belongs to this profile's server instance and
+     * account. Queued outbox rows keep the destination stored at share time.
+     */
+    public static void syncDefaultCollection(Context ctx, Api.Me me, Profile profile) {
+        if (!OutboxPolicy.identityMatches(me.instanceId, me.userId,
+                profile.instanceId, profile.userId)) {
+            return;
+        }
+        updateDefaultCollection(ctx, me.defaultCollectionId, me.defaultCollectionName());
     }
 
     /** Sign out: clears profile + token. Outbox rows are deliberately preserved. */

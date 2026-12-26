@@ -189,6 +189,9 @@ public class LibraryActivity extends AppCompatActivity {
             }
             collections = me.collections;
             defaultCollectionId = me.defaultCollectionId;
+            // A default changed on the web must reach the stored profile, or
+            // the next share targets the stale collection.
+            Creds.syncDefaultCollection(this, me, session.profile);
             // First load opens the default collection; later loads keep the
             // choice — unless the stored id is not in the fresh list, which
             // happens when the session switched to another server or account

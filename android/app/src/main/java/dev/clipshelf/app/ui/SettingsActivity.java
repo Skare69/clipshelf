@@ -84,14 +84,8 @@ public class SettingsActivity extends AppCompatActivity {
                             Toast.makeText(this, Ui.message(this, error), Toast.LENGTH_LONG).show();
                             return;
                         }
-                        String name = "";
-                        for (Api.Collection c : me.collections) {
-                            if (c.id.equals(me.defaultCollectionId)) {
-                                name = c.name;
-                                break;
-                            }
-                        }
-                        Creds.updateDefaultCollection(this, me.defaultCollectionId, name);
+                        Creds.updateDefaultCollection(this, me.defaultCollectionId,
+                                me.defaultCollectionName());
                         Toast.makeText(this, R.string.collection_default_set, Toast.LENGTH_SHORT).show();
                     });
         });
@@ -100,6 +94,9 @@ public class SettingsActivity extends AppCompatActivity {
                 Toast.makeText(this, Ui.message(this, error), Toast.LENGTH_LONG).show();
                 return;
             }
+            // A default changed on the web must reach the stored profile, or
+            // the next share targets the stale collection.
+            Creds.syncDefaultCollection(this, me, session.profile);
             collections = me.collections;
             List<String> names = new ArrayList<>();
             int selected = 0;

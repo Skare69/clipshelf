@@ -75,17 +75,8 @@ public class SetupActivity extends AppCompatActivity {
             Async.go(() -> {
                 String token = Api.login(endpoint, mail, pass);
                 Api.Me me = Api.me(endpoint, token);
-                String collectionName = "";
-                if (me.defaultCollectionId != null) {
-                    for (Api.Collection c : me.collections) {
-                        if (me.defaultCollectionId.equals(c.id)) {
-                            collectionName = c.name;
-                            break;
-                        }
-                    }
-                }
                 Creds.Profile profile = new Creds.Profile(endpoint, me.instanceId, me.userId,
-                        me.email, me.defaultCollectionId, collectionName);
+                        me.email, me.defaultCollectionId, me.defaultCollectionName());
                 // Gate share-readiness: the durable periodic drain must be
                 // confirmed registered BEFORE the profile exists, so a saved
                 // profile never lacks it. A failure here fails setup with

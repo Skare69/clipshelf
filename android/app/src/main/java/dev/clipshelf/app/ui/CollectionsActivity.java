@@ -75,6 +75,9 @@ public class CollectionsActivity extends AppCompatActivity {
             status.setVisibility(View.GONE);
             collections = me.collections;
             defaultCollectionId = me.defaultCollectionId;
+            // A default changed on the web must reach the stored profile, or
+            // the next share targets the stale collection.
+            Creds.syncDefaultCollection(this, me, session.profile);
             adapter.notifyDataSetChanged();
         });
     }
@@ -110,14 +113,8 @@ public class CollectionsActivity extends AppCompatActivity {
                         Toast.makeText(this, Ui.message(this, error), Toast.LENGTH_LONG).show();
                         return;
                     }
-                    String name = "";
-                    for (Api.Collection col : me.collections) {
-                        if (col.id.equals(me.defaultCollectionId)) {
-                            name = col.name;
-                            break;
-                        }
-                    }
-                    Creds.updateDefaultCollection(this, me.defaultCollectionId, name);
+                    Creds.updateDefaultCollection(this, me.defaultCollectionId,
+                            me.defaultCollectionName());
                     defaultCollectionId = me.defaultCollectionId;
                     adapter.notifyDataSetChanged();
                     Toast.makeText(this, R.string.collection_default_set, Toast.LENGTH_SHORT).show();
