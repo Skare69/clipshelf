@@ -21,14 +21,20 @@ DOCUMENTED = re.compile(r"(?:^|\s)([A-Z][A-Z0-9_]+)=")
 PASSED = re.compile(r"\$\{([A-Z][A-Z0-9_]+)")
 
 
-def names(path, pattern):
+def names(path, pattern, comments):
     with open(path, encoding="utf-8") as fh:
-        return set(pattern.findall(fh.read()))
+        lines = fh.read().splitlines()
+    if not comments:
+        # Comment lines are prose, not deployment inputs: a commented-out
+        # ${NAME} never reaches the containers, so it must not count as a
+        # pass-through.
+        lines = [ln for ln in lines if not ln.lstrip().startswith("#")]
+    return set(pattern.findall("\n".join(lines)))
 
 
 documented = names(os.path.join(HERE, "deploy", "clipshelf.env.example"),
-                   DOCUMENTED)
-passed = names(os.path.join(HERE, "compose.yaml"), PASSED)
+                   DOCUMENTED, comments=True)
+passed = names(os.path.join(HERE, "compose.yaml"), PASSED, comments=False)
 
 missing = sorted(documented - passed)
 assert not missing, (
