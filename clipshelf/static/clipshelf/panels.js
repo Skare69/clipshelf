@@ -852,6 +852,103 @@ function membersPanel(c) {
 }
 
 /* ---------- settings ---------- */
+const KEY_ACCESS_TEXT = { read: "Read", read_add: "Read and add" };
+function apiKeysPanel() {
+  const p = el("section", { class: "panel" }, el("h2", { text: "API keys" }),
+    el("p", { class: "hint", text: "Keys let agents and scripts read (or, with the higher level, add captures to) the collections you pick, without your password. A key never manages anything and works only over HTTPS or a trusted network." }));
+  const onceBox = el("div", {});   // the one-time secret display lives here until the next render drops it
+  const listBody = el("div", {});
+  const listBox = el("div", {}, onceBox, listBody);
+  const revoke = async k => {
+    const vals = await confirmDialog({ head: "Revoke this key?",
+      text: "Agents using it lose access at once. This cannot be undone.",
+      ok: "Revoke" });
+    if (!vals) return;
+    try {
+      await api("/api/keys/" + k.id, { method: "DELETE" });
+      onceBox.replaceChildren();
+      load();
+      toast("Key revoked.");
+    } catch (e) { if (e.status !== 401 && !e.cancelled) banner("err", e.message, { sticky: true }); }
+  };
+  const keyRow = k => el("div", { class: "row" },
+    el("b", { text: k.name }),
+    el("code", { text: k.prefix }),
+    el("span", { class: "badge", text: KEY_ACCESS_TEXT[k.access] }),
+    el("span", { class: "grow" }),
+    el("button", { class: "btn small danger", type: "button", text: "Revoke",
+      "aria-label": `Revoke ${k.name}`, onclick: () => revoke(k) }),
+    el("span", { class: "hint", style: "flex-basis:100%;margin-top:2px",
+      text: (k.all_collections ? "All collections" : (k.collections || []).map(c => c.name).join(", "))
+        + " · Created " + fmtDate(k.created_at)
+        + " · Last used " + (k.last_used_at ? fmtWhen(k.last_used_at) : "Never")
+        + (k.expires_on ? " · Expires " + fmtDate(k.expires_on + "T00:00") : "") }));
+  const load = async () => {
+    listBody.replaceChildren(el("p", { class: "hint", text: "Loading the keys…" }));
+    let j;
+    try { j = await api("/api/keys"); }
+    catch (e) { if (e.status !== 401) listBody.replaceChildren(el("p", { class: "err", role: "alert", text: e.message })); return; }
+    const keys = j.keys || [];
+    listBody.replaceChildren(keys.length ? el("div", {}, ...keys.map(keyRow))
+      : el("p", { class: "hint", text: "No API keys yet. Create one below." }));
+  };
+  const nameIn = el("input", { type: "text", id: "keyName", maxlength: 100, required: true, autocomplete: "off" });
+  const accSel = el("select", { id: "keyAccess" },
+    el("option", { value: "read", text: "Read" }),
+    el("option", { value: "read_add", text: "Read and add" }));
+  const allBox = el("input", { type: "checkbox", id: "keyAll", checked: true });
+  const colBoxes = (S.me?.collections || []).map(c =>
+    ({ box: el("input", { type: "checkbox", id: "keyCol-" + c.id, value: c.id }), c }));
+  const colList = el("div", { role: "group", "aria-label": "Collections the key covers", hidden: true },
+    ...colBoxes.map(({ box, c }) => el("label", { class: "check", for: "keyCol-" + c.id }, box, c.name)));
+  const expIn = el("input", { type: "date", id: "keyExp" });
+  const keyErrOut = el("div", {});
+  const submit = el("button", { class: "btn primary", type: "submit", text: "Create key" });
+  const syncCols = () => { colList.hidden = allBox.checked; };
+  allBox.addEventListener("change", syncCols);
+  const form = el("form", {},
+    el("fieldset", {}, el("legend", { text: "Create a key" }),
+      el("div", { class: "field" }, el("label", { for: "keyName", text: "Key name" }), nameIn),
+      el("div", { class: "field" }, el("label", { for: "keyAccess", text: "Access" }), accSel),
+      el("label", { class: "check", for: "keyAll" }, allBox, "All my collections"),
+      colList,
+      keyErrOut,
+      el("div", { class: "field" }, el("label", { for: "keyExp", text: "Expires on (optional)" }), expIn),
+      submit));
+  form.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    keyErrOut.replaceChildren();
+    const n = nameIn.value.trim();
+    if (!n) return;
+    const all = allBox.checked;
+    const ids = colBoxes.filter(x => x.box.checked).map(x => x.c.id);
+    if (!all && !ids.length) {
+      keyErrOut.replaceChildren(el("p", { class: "err", role: "alert",
+        text: "Pick at least one collection for the key to cover." }));
+      colBoxes[0]?.box.focus();
+      return;
+    }
+    submit.disabled = true;
+    const body = { name: n, access: accSel.value, all_collections: all, expires_on: expIn.value || null };
+    if (!all) body.collection_ids = ids;
+    try {
+      const j = await sensitive("/api/keys", body);
+      nameIn.value = ""; accSel.value = "read"; allBox.checked = true;
+      for (const x of colBoxes) x.box.checked = false;
+      syncCols(); expIn.value = "";
+      // The secret shows one time, in this DOM text only: no storage, no console, no log.
+      onceBox.replaceChildren(
+        el("pre", { class: "code", text: j.secret }),
+        el("div", { class: "row" }, copyBtn(() => j.secret, "Copy key")),
+        el("p", { class: "hint", text: "Shown once — copy it now. It cannot be shown again." }));
+      load();
+    } catch (e) { if (e.status !== 401 && !e.cancelled) banner("err", e.message, { sticky: true }); }
+    submit.disabled = false;
+  });
+  p.append(listBox, form);
+  load();
+  return p;
+}
 function followedSourcesPanel() {
   const p = el("section", { class: "panel" }, el("h2", { text: "Followed sources" }));
   const body = el("div", {});

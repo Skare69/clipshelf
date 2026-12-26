@@ -47,6 +47,7 @@ const suggests = [];
 let reply = () => { throw new Error("no suggest reply set"); };
 globalThis.fetch = async (path, opts = {}) => {
   if (path === "/api/follows") return json({ follows: [] });
+  if (path === "/api/keys") return json({ keys: [] });
   if (path === "/api/follows/suggest-tags") { suggests.push(opts); return reply(); }
   throw new Error("unexpected request: " + path);
 };

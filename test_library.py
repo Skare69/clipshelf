@@ -318,6 +318,519 @@ class AuthenticationBoundaryTests(ApiTestCase):
         self.assertEqual(response.status_code, 401)
 
 
+class ApiKeyAccessTests(ApiTestCase):
+    """A Bearer key sees only its scoped slice of the owner's library, and
+    every route off accounts.API_KEY_ALLOWLIST refuses it (403 forbidden) —
+    even with an admin owner, because app administration never implies key
+    reach. Out-of-scope and unknown resources answer the same 404."""
+
+    def setUp(self):
+        super().setUp()
+        # The capture budget counts in the process-local cache.
+        cache.clear()
+        self.shared = Collection.objects.create(
+            name="Shared", kind="shared", owner=self.alice
+        )
+        self.entry, self.job = self._contribute(self.alice, self.alice_personal)
+        self.out_entry, self.out_job = self._contribute(
+            self.alice, self.shared, url="https://example.com/elsewhere"
+        )
+        self.asset = Asset.objects.get(job=self.job)
+        self.out_asset = Asset.objects.get(job=self.out_job)
+        self.key, self.secret = self._api_key(
+            self.alice, collections=[self.alice_personal]
+        )
+        self.keyed = Client()
+
+    def test_read_key_lists_and_searches_only_its_scope(self):
+        collections = self.keyed.get(
+            "/api/collections", **self._auth(self.secret)
+        ).json()["collections"]
+        self.assertEqual(
+            {c["id"] for c in collections}, {str(self.alice_personal.id)}
+        )
+        listing = self.keyed.get("/api/entries", **self._auth(self.secret)).json()
+        self.assertEqual(
+            {e["id"] for e in listing["entries"]}, {str(self.entry.id)}
+        )
+        self.assertEqual(listing["count"], 1)
+        # Search runs inside the scope: the out-of-scope entry never matches.
+        hit = self.keyed.get(
+            "/api/entries", {"q": "widget"}, **self._auth(self.secret)
+        )
+        self.assertEqual(
+            [e["id"] for e in hit.json()["entries"]], [str(self.entry.id)]
+        )
+        miss = self.keyed.get(
+            "/api/entries", {"q": "elsewhere"}, **self._auth(self.secret)
+        )
+        self.assertEqual(miss.json()["entries"], [])
+        scoped = self.keyed.get(
+            "/api/entries", {"collection_id": str(self.alice_personal.id)},
+            **self._auth(self.secret),
+        )
+        self.assertEqual(scoped.status_code, 200)
+        self.assertEqual(scoped.json()["count"], 1)
+        # An out-of-scope collection_id answers exactly like an unknown one.
+        outside = self.keyed.get(
+            "/api/entries", {"collection_id": str(self.shared.id)},
+            **self._auth(self.secret),
+        )
+        self.assertEqual(outside.status_code, 404)
+        self.assertEqual(outside.json(), {"detail": "no such resource"})
+
+    def test_entry_and_asset_reads_are_scope_neutral_on_404(self):
+        in_scope = self.keyed.get(
+            f"/api/entries/{self.entry.id}", **self._auth(self.secret)
+        )
+        self.assertEqual(in_scope.status_code, 200)
+        outside = self.keyed.get(
+            f"/api/entries/{self.out_entry.id}", **self._auth(self.secret)
+        )
+        unknown = self.keyed.get(
+            f"/api/entries/{uuid.uuid4()}", **self._auth(self.secret)
+        )
+        self.assertEqual(outside.status_code, 404)
+        self.assertEqual(unknown.status_code, 404)
+        # Neutrality rule: one detail whether or not the resource exists.
+        self.assertEqual(outside.json(), unknown.json())
+        self.assertEqual(outside.json(), {"detail": "no such resource"})
+        asset = self.keyed.get(
+            f"/api/assets/{self.asset.id}", **self._auth(self.secret)
+        )
+        self.assertEqual(asset.status_code, 200)
+        self.assertEqual(
+            b"".join(asset.streaming_content),
+            b"<html><body>retained page</body></html>",
+        )
+        out_asset = self.keyed.get(
+            f"/api/assets/{self.out_asset.id}", **self._auth(self.secret)
+        )
+        unknown_asset = self.keyed.get(
+            f"/api/assets/{uuid.uuid4()}", **self._auth(self.secret)
+        )
+        self.assertEqual(out_asset.status_code, 404)
+        self.assertEqual(unknown_asset.status_code, 404)
+        self.assertEqual(out_asset.json(), unknown_asset.json())
+
+    def test_read_key_cannot_capture_but_read_add_captures_in_scope(self):
+        body = self._capture_body(self.alice, self.alice_personal)
+        refused = self.keyed.post(
+            "/api/captures",
+            data=json.dumps(body),
+            content_type="application/json",
+            **self._auth(self.secret),
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(refused.json(), {"detail": "forbidden"})
+        self.assertEqual(Capture.objects.count(), 2)
+
+        _key_a, secret_a = self._api_key(
+            self.alice, access="read_add", collections=[self.alice_personal]
+        )
+        accepted = self.keyed.post(
+            "/api/captures",
+            data=json.dumps(body),
+            content_type="application/json",
+            **self._auth(secret_a),
+        )
+        self.assertEqual(accepted.status_code, 201)
+        self.assertEqual(
+            accepted.json()["receipt"]["collection_id"],
+            str(self.alice_personal.id),
+        )
+        out_body = self._capture_body(self.alice, self.shared)
+        out_of_scope = self.keyed.post(
+            "/api/captures",
+            data=json.dumps(out_body),
+            content_type="application/json",
+            **self._auth(secret_a),
+        )
+        # A key capture never falls back to another collection: the answer is
+        # the same 404 an unknown destination gets, never a fallback notice.
+        self.assertEqual(out_of_scope.status_code, 404)
+        self.assertEqual(out_of_scope.json(), {"detail": "no such resource"})
+        _key_b, secret_b = self._api_key(
+            self.alice, access="read_add", collections=[self.shared]
+        )
+        inbox_body = self._capture_body(self.alice, collection=None)
+        no_fallback = self.keyed.post(
+            "/api/captures",
+            data=json.dumps(inbox_body),
+            content_type="application/json",
+            **self._auth(secret_b),
+        )
+        # The owner's default (Personal) collection is outside this key's
+        # scope: the inbox destination must 404, never fall back into it.
+        self.assertEqual(no_fallback.status_code, 404)
+        self.assertEqual(no_fallback.json(), {"detail": "no such resource"})
+
+    def test_key_refuses_every_route_off_the_allowlist(self):
+        entry_id = str(self.entry.id)
+        refusal_paths = [
+            ("delete", f"/api/entries/{entry_id}", None),
+            (
+                "post",
+                f"/api/collections/{self.alice_personal.id}/members",
+                json.dumps({"email": "new@example.com"}),
+            ),
+            ("post", "/api/settings", json.dumps({})),
+            ("post", "/api/keys", json.dumps({"name": "second key"})),
+            ("get", "/api/me", None),
+            ("get", "/api/feed", None),
+        ]
+        for method, path, body in refusal_paths:
+            kwargs = self._auth(self.secret)
+            if body is not None:
+                kwargs.update(data=body, content_type="application/json")
+            response = getattr(self.keyed, method)(path, **kwargs)
+            self.assertEqual(response.status_code, 403, path)
+            self.assertEqual(response.json(), {"detail": "forbidden"}, path)
+
+    def test_admin_owners_key_still_cannot_reach_admin_routes(self):
+        admin, _ = accounts.create_admin(
+            "root@example.com", password=PASSWORD, verified=True
+        )
+        _admin_key, admin_secret = self._api_key(admin)
+        admin_keyed = Client()
+        response = admin_keyed.get(
+            "/api/admin/users", **self._auth(admin_secret)
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {"detail": "forbidden"})
+
+
+class ApiKeyDenyWalkTests(ApiTestCase):
+    """Deny by default, proven exhaustively: every URL pattern is walked
+    with a valid read key. Allowlisted reads answer like the owner's own
+    session; /api routes off the allowlist answer 403 forbidden; every
+    non-API route (browser, static, allauth) ignores the header entirely."""
+
+    @staticmethod
+    def _redact_csrf(content):
+        # The masked CSRF token that form pages embed changes on every
+        # render, so redact it before comparing two fresh clients' bytes.
+        return re.sub(
+            rb'name="csrfmiddlewaretoken" value="[^"]*"',
+            b'name="csrfmiddlewaretoken" value="redacted"',
+            content,
+        )
+
+    @staticmethod
+    def _pattern_routes():
+        routes = []
+
+        def walk(patterns, prefix):
+            for pattern in patterns:
+                if isinstance(pattern, URLResolver):
+                    walk(pattern.url_patterns, prefix + str(pattern.pattern))
+                elif isinstance(pattern, URLPattern):
+                    routes.append(prefix + str(pattern.pattern))
+                else:
+                    raise AssertionError(f"unknown url pattern kind: {pattern!r}")
+
+        walk(get_resolver("clipshelf.urls").url_patterns, "")
+        return routes
+
+    @staticmethod
+    def _sample_path(route):
+        """One concrete path per route: uuid -> fresh uuid, int -> 1,
+        named regex groups -> x; the static regex serves the app css."""
+        if route.startswith("^static/"):
+            return "/static/clipshelf/app.css"
+        route = route.replace("^", "").rstrip("$")
+        route = re.sub(r"\(\?P<[^>]+>.*?\)", "x", route)
+
+        def substitute(match):
+            kind = match.group(1)
+            if kind == "uuid":
+                return str(uuid.uuid4())
+            if kind == "int":
+                return "1"
+            return "x"
+
+        path = re.sub(r"<([a-zA-Z]+):[^>]+>", substitute, route)
+        if "(" in path or ")" in path:
+            raise AssertionError(f"unhandled regex route: {route!r}")
+        # URL routes carry no leading slash; requests and resolve() need one.
+        return f"/{path}"
+
+    def test_every_route_is_allowlisted_or_key_indifferent(self):
+        _key, secret = self._api_key(self.alice)  # read, all_collections
+        auth = self._auth(secret)
+        routes = self._pattern_routes()
+        self.assertTrue(routes, "the urlconf must yield patterns to walk")
+        asserted = []
+        for route in routes:
+            path = self._sample_path(route)
+            methods = ["GET"]
+            if path.startswith("/api/"):
+                methods.append("POST")
+            for method in methods:
+                self._assert_route(method, path, auth)
+                asserted.append((route, method))
+        # Totality: no pattern and no sampled method was skipped.
+        expected = 0
+        for route in routes:
+            expected += 2 if self._sample_path(route).startswith("/api/") else 1
+        self.assertEqual(len(asserted), expected)
+
+    def _assert_route(self, method, path, auth):
+        try:
+            match = resolve(path)
+            view_name = match.func.__name__
+        except Http404:
+            match = view_name = None  # unresolvable is deny, like the guard resolves it
+        needed = accounts.API_KEY_ALLOWLIST.get(view_name, {}).get(method)
+        allowed = needed is not None and (
+            accounts._API_KEY_ACCESS_RANK[ApiKey.Access.READ]
+            >= accounts._API_KEY_ACCESS_RANK[needed]
+        )
+        client = Client()
+        if allowed and method == "GET":
+            response = client.get(path, **auth)
+            # The guard let it through; the view may still 404 an unknown id.
+            self.assertIn(response.status_code, (200, 404), f"{method} {path}")
+            if response.status_code == 404:
+                self.assertEqual(
+                    response.json(),
+                    {"detail": "no such resource"},
+                    f"{method} {path}",
+                )
+            return
+        if allowed:  # a POST success needs real body state; covered by tests above
+            return
+        if match is not None and not getattr(match.func, "csrf_exempt", False):
+            # Key-indifferent surface: no api_guard wrapper (the public
+            # instance probe), so the key must change nothing at all.
+            keyed_response = self._send(client, method, path, auth)
+            bare_response = self._send(Client(), method, path, {})
+            self.assertEqual(
+                keyed_response.status_code, bare_response.status_code, f"{method} {path}"
+            )
+            self.assertEqual(
+                self._redact_csrf(self._body(keyed_response)),
+                self._redact_csrf(self._body(bare_response)),
+                f"{method} {path}",
+            )
+            return
+        if path.startswith("/api/"):
+            response = self._send(client, method, path, auth)
+            self.assertEqual(response.status_code, 403, f"{method} {path}")
+            self.assertEqual(
+                response.json(), {"detail": "forbidden"}, f"{method} {path}"
+            )
+            return
+        # Non-API route: the key must change nothing at all. The masked CSRF
+        # token that form pages embed changes on every render, so redact it
+        # before the byte comparison; everything else must be identical.
+        bare = Client()
+        keyed_response = client.get(path, **auth)
+        bare_response = bare.get(path)
+        self.assertEqual(
+            keyed_response.status_code, bare_response.status_code, f"GET {path}"
+        )
+        self.assertEqual(
+            self._redact_csrf(self._body(keyed_response)),
+            self._redact_csrf(self._body(bare_response)),
+            f"GET {path}",
+        )
+
+    @staticmethod
+    def _body(response):
+        # FileResponse (the static route) streams; normal responses buffer.
+        if hasattr(response, "streaming_content"):
+            return b"".join(response.streaming_content)
+        return response.content
+
+    def _send(self, client, method, path, auth):
+        if method == "GET":
+            return client.get(path, **auth)
+        return client.post(path, data="{}", content_type="application/json", **auth)
+
+
+class ApiKeyLifecycleTests(ApiTestCase):
+    """Creation needs a recent password reauthentication; the raw secret is
+    shown once and never listed, logged or hashed twice. Revoke, expiry,
+    account disable, password change and lost membership each end the key."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+
+    def _create_key(self, client, **body):
+        payload = {"name": "agent", "reauth_password": PASSWORD}
+        payload.update(body)
+        return client.post(
+            "/api/keys", data=json.dumps(payload), content_type="application/json"
+        )
+
+    def test_create_lists_and_revoke(self):
+        client = self._login(self.alice)
+        refused = self._create_key(client, reauth_password=None)
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(refused.json(), {"detail": "reauthentication_required"})
+
+        created = self._create_key(
+            client,
+            access="read_add",
+            all_collections=False,
+            collection_ids=[str(self.alice_personal.id)],
+            expires_on=str(timezone.localdate() + timedelta(days=30)),
+        )
+        self.assertEqual(created.status_code, 201)
+        payload = created.json()
+        secret = payload["secret"]
+        self.assertTrue(secret.startswith("clips_"))
+        row = ApiKey.objects.get(id=payload["key"]["id"])
+        self.assertEqual(row.key_hash, ApiKey.hash_secret(secret))
+        self.assertEqual(row.prefix, secret[:14])
+        self.assertEqual(payload["key"]["prefix"], secret[:14])
+        self.assertEqual(payload["key"]["access"], "read_add")
+        self.assertFalse(payload["key"]["all_collections"])
+        self.assertEqual(
+            [c["id"] for c in payload["key"]["collections"]],
+            [str(self.alice_personal.id)],
+        )
+        self.assertEqual(payload["key"]["expires_on"],
+                         str(timezone.localdate() + timedelta(days=30)))
+
+        listing = client.get("/api/keys")
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(
+            [k["id"] for k in listing.json()["keys"]], [payload["key"]["id"]]
+        )
+        # The list never carries the secret or its hash anywhere.
+        self.assertNotIn(secret.encode(), listing.content)
+        self.assertNotIn(b"key_hash", listing.content)
+        self.assertNotIn("secret", listing.json()["keys"][0])
+
+        revoked = client.delete(f"/api/keys/{payload['key']['id']}")
+        self.assertEqual(revoked.status_code, 200)
+        self.assertEqual(revoked.json(), {"removed": True})
+        self.assertEqual(ApiKey.objects.count(), 0)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
+
+    def test_expired_key_is_unauthenticated_and_todays_expiry_still_works(self):
+        _key, expired_secret = self._api_key(
+            self.alice, expires_on=timezone.localdate() - timedelta(days=1)
+        )
+        response = Client().get("/api/entries", **self._auth(expired_secret))
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"detail": "unauthenticated"})
+        # The boundary is inclusive: a key expiring today still reads today.
+        _key, today_secret = self._api_key(
+            self.alice, expires_on=timezone.localdate()
+        )
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(today_secret)).status_code,
+            200,
+        )
+
+    def test_admin_disable_kills_keys_and_reenabling_does_not_revive_them(self):
+        admin, _ = accounts.create_admin(
+            "root@example.com", password=PASSWORD, verified=True
+        )
+        admin_client = self._login(admin)
+        _key, secret = self._api_key(self.alice)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200
+        )
+        disabled = admin_client.post(
+            f"/api/admin/users/{self.alice.pk}/status",
+            data=json.dumps({"active": False, "reauth_password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(disabled.status_code, 200)
+        self.assertFalse(User.objects.get(pk=self.alice.pk).is_active)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
+        reenabled = admin_client.post(
+            f"/api/admin/users/{self.alice.pk}/status",
+            data=json.dumps({"active": True, "reauth_password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(reenabled.status_code, 200)
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 0)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 401
+        )
+
+    def test_password_change_signal_revokes_keys(self):
+        _key, secret = self._api_key(self.alice)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200
+        )
+        password_changed.send(sender=User, request=None, user=self.alice)
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 0)
+        response = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"detail": "unauthenticated"})
+
+    def test_membership_removal_ends_scoped_access_at_once(self):
+        shared = Collection.objects.create(
+            name="Team finds", kind="shared", owner=self.bob
+        )
+        Membership.objects.create(collection=shared, user=self.alice)
+        entry, _job = self._contribute(self.alice, shared)
+        _key, secret = self._api_key(
+            self.alice, all_collections=False, collections=[shared]
+        )
+        keyed = Client()
+        before = keyed.get(
+            "/api/entries", {"collection_id": str(shared.id)},
+            **self._auth(secret),
+        )
+        self.assertEqual(before.status_code, 200)
+        self.assertEqual(
+            {e["id"] for e in before.json()["entries"]}, {str(entry.id)}
+        )
+        listed = keyed.get("/api/collections", **self._auth(secret)).json()
+        self.assertIn(str(shared.id), {c["id"] for c in listed["collections"]})
+
+        Membership.objects.filter(collection=shared, user=self.alice).delete()
+        after = keyed.get(
+            "/api/entries", {"collection_id": str(shared.id)},
+            **self._auth(secret),
+        )
+        self.assertEqual(after.status_code, 404)
+        self.assertEqual(after.json(), {"detail": "no such resource"})
+        listed = keyed.get("/api/collections", **self._auth(secret)).json()
+        self.assertEqual(listed["collections"], [])
+
+    def test_secret_never_reaches_the_logs_or_the_key_listing(self):
+        key, secret = self._api_key(self.alice)
+        keyed = Client()
+        with self._captured_logs() as records:
+            self.assertEqual(
+                keyed.get("/api/entries", **self._auth(secret)).status_code, 200
+            )
+            # A request that FAILS while carrying the real secret (revoked
+            # after the successful one) must not echo it into any record.
+            key.delete()
+            self.assertEqual(
+                keyed.get("/api/entries", **self._auth(secret)).status_code, 401
+            )
+        rendered = []
+        for record in records:
+            rendered.append(record.getMessage())
+            if record.exc_info:
+                rendered.append("".join(traceback.format_exception(*record.exc_info)))
+        for text in rendered:
+            self.assertNotIn(secret, text)
+
+        client = self._login(self.alice)
+        created = self._create_key(client)
+        self.assertEqual(created.status_code, 201)
+        fresh_secret = created.json()["secret"]
+        listing = client.get("/api/keys")
+        self.assertNotIn(fresh_secret.encode(), listing.content)
+        self.assertNotIn(b"key_hash", listing.content)
+
+
 class PrivacyTests(ApiTestCase):
     def setUp(self):
         super().setUp()
