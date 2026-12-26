@@ -14,6 +14,10 @@ from unittest import mock
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import ConnectionHandler
+from django.db import migrations as db_migrations
+from django.db.migrations.state import ProjectState
+from django.db.models import AutoField
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 
 from clipshelf import models, services
@@ -344,20 +348,24 @@ class RestoreApiKeyWipeTests(TransactionTestCase):
         self.fresh.mkdir()
         self.fresh_db = self.fresh / "restored.db"
 
-    def _backup_library_holding_one_key(self):
+    def _backup_library_holding_one_scoped_key(self):
+        # all_collections=False gives the key one M2M scope row; the wipe
+        # must cover that table too or the restored database fails the
+        # foreign-key check of the next schema migration (CLIP-357).
         live = self.tmp / "live"
         with override_settings(DATA_DIR=str(live)):
             services.get_settings()  # the manifest reads the instance id
             user = get_user_model().objects.create_user(
                 username="keyowner", email="keyowner@example.com",
                 password="restore-pass-1234")
-            services.personal_collection(user)
+            collection = services.personal_collection(user)
             secret = models.ApiKey.new_secret()
-            models.ApiKey.objects.create(
+            key = models.ApiKey.objects.create(
                 user=user, name="agent",
                 key_hash=models.ApiKey.hash_secret(secret),
                 prefix=secret[:14], access=models.ApiKey.Access.READ,
-                all_collections=True)
+                all_collections=False)
+            key.collections.add(collection)
             call_command("backup", "--output", str(self.backup),
                          stdout=io.StringIO())
 
@@ -369,18 +377,32 @@ class RestoreApiKeyWipeTests(TransactionTestCase):
         finally:
             con.close()
 
-    def test_restore_wipes_every_api_key_row(self):
-        self._backup_library_holding_one_key()
-        # The snapshot must hold the row for the wipe assertion to mean
-        # anything; the guard also proves the table exists in a real backup.
-        self.assertEqual(
-            self._table_count(self.backup / "db.sqlite3", "clipshelf_apikey"), 1
-        )
+    def _foreign_key_check(self, path):
+        con = sqlite3.connect(str(path))
+        try:
+            return con.execute("PRAGMA foreign_key_check").fetchall()
+        finally:
+            con.close()
+
+    def _restore_backup(self):
         with override_settings(
             DATA_DIR=str(self.fresh),
             DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
                                    "NAME": str(self.fresh_db)}}):
             call_command(restore_cmd.Command(), "--input", str(self.backup))
+
+    def test_restore_wipes_every_api_key_row(self):
+        self._backup_library_holding_one_scoped_key()
+        # The snapshot must hold the rows for the wipe assertions to mean
+        # anything; the guards also prove both tables exist in a real backup.
+        self.assertEqual(
+            self._table_count(self.backup / "db.sqlite3", "clipshelf_apikey"), 1
+        )
+        self.assertGreaterEqual(
+            self._table_count(
+                self.backup / "db.sqlite3", "clipshelf_apikey_collections"), 1
+        )
+        self._restore_backup()
         con = sqlite3.connect(str(self.fresh_db))
         try:
             tables = {row[0] for row in con.execute(
@@ -388,10 +410,61 @@ class RestoreApiKeyWipeTests(TransactionTestCase):
         finally:
             con.close()
         self.assertIn("clipshelf_apikey", tables)
+        self.assertIn("clipshelf_apikey_collections", tables)
         self.assertEqual(
             self._table_count(self.fresh_db, "clipshelf_apikey"), 0,
             "a restored key row would revive a pre-backup credential",
         )
+        self.assertEqual(
+            self._table_count(
+                self.fresh_db, "clipshelf_apikey_collections"), 0,
+            "an orphan scope row breaks the next schema migration",
+        )
+        self.assertEqual(
+            self._foreign_key_check(self.fresh_db), [],
+            "the published database must pass PRAGMA foreign_key_check",
+        )
+
+    def test_restore_refuses_a_backup_with_dangling_rows(self):
+        # A hand-edited or damaged backup can hold rows the reconciliation
+        # cannot clean; publishing one would stop web and worker at their
+        # next boot, so restore must refuse before anything is published.
+        self._backup_library_holding_one_scoped_key()
+        con = sqlite3.connect(str(self.backup / "db.sqlite3"))
+        try:
+            con.execute("PRAGMA foreign_keys = OFF")
+            con.execute("DELETE FROM clipshelf_user")
+            con.commit()
+        finally:
+            con.close()
+        with override_settings(
+            DATA_DIR=str(self.fresh),
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
+                                   "NAME": str(self.fresh_db)}}):
+            with self.assertRaisesMessage(CommandError, "foreign_key_check"):
+                call_command(restore_cmd.Command(), "--input", str(self.backup))
+        self.assertFalse(
+            self.fresh_db.exists(), "refusal must precede publication")
+
+    def test_schema_edit_on_restored_database_succeeds(self):
+        self._backup_library_holding_one_scoped_key()
+        self._restore_backup()
+        # Django runs connection.check_constraints() at the end of every
+        # SQLite schema edit, and cli.py migrates at every serve/worker
+        # start: one orphan scope row stops both at their next boot. The
+        # editor runs on a handler bound to the published file because the
+        # runner's default alias stays on its own test database.
+        handler = ConnectionHandler({
+            "default": {"ENGINE": "django.db.backends.sqlite3",
+                        "NAME": str(self.fresh_db)}})
+        self.addCleanup(handler.close_all)
+        state = ProjectState()
+        new_state = state.clone()
+        operation = db_migrations.CreateModel(
+            name="RestoreProbe", fields=[("id", AutoField(primary_key=True))])
+        operation.state_forwards("clipshelf", new_state)
+        with handler["default"].schema_editor(atomic=True) as editor:
+            operation.database_forwards("clipshelf", editor, state, new_state)
 
 
 class CleanExecuteCountTests(SimpleTestCase):

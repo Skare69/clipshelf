@@ -156,7 +156,14 @@ class Command(BaseCommand):
                 # The snapshot also holds every API key created before the
                 # backup, and a key removed after it would revive (no
                 # tombstone, no session_version fold). Drop every row and
-                # let users create new keys after a restore.
+                # let users create new keys after a restore. The scope rows
+                # go first: this raw sqlite3 connection runs with foreign
+                # keys off, so nothing cascades, and a leftover M2M row
+                # would fail the foreign-key check Django runs at the end
+                # of every SQLite schema edit — web and worker would die
+                # at their next boot.
+                if "clipshelf_apikey_collections" in tables:
+                    con.execute("DELETE FROM clipshelf_apikey_collections")
                 if "clipshelf_apikey" in tables:
                     con.execute("DELETE FROM clipshelf_apikey")
                 # The staged copy is raw SQLite, so stamp expiry exactly as
@@ -170,6 +177,19 @@ class Command(BaseCommand):
                         con.execute(
                             f"UPDATE {table} SET expires_at = ? "
                             "WHERE expires_at > ?", [now_sql, now_sql])
+                # Refuse to publish a staged copy that would fail the
+                # foreign-key check Django runs at the end of every SQLite
+                # schema edit: one dangling row stops web and worker at
+                # their next boot. Nothing is published on refusal.
+                violations = con.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    table, rowid, parent, _fk = violations[0]
+                    raise CommandError(
+                        "restore aborted: the backup database failed "
+                        "PRAGMA foreign_key_check "
+                        f"({len(violations)} violation(s); first: row "
+                        f"{rowid!r} in {table!r} references {parent!r}); "
+                        "nothing was published")
                 con.commit()
             finally:
                 con.close()
