@@ -39,11 +39,9 @@ from urllib.parse import urlsplit, urlunsplit
 
 from allauth.account import app_settings as account_settings
 from allauth.account.adapter import DefaultAccountAdapter, get_adapter
+from allauth.account.authentication import get_authentication_records
 from allauth.account.forms import SignupForm
-from allauth.account.internal.flows.login import (
-    AUTHENTICATION_METHODS_SESSION_KEY,
-    record_authentication,
-)
+from allauth.account.internal.flows.login import record_authentication
 from allauth.account.urls import urlpatterns as allauth_account_urlpatterns
 from allauth.account.models import EmailAddress
 from allauth.headless import app_settings as headless_settings
@@ -851,6 +849,15 @@ def api_guard(request, run):
                 ApiKey.objects.filter(pk=request.api_key.pk).update(
                     last_used_at=timezone.now()
                 )
+            original_session = request.session
+            if token_session is not None:
+                # A session-token client runs against the session its token
+                # names: allauth bookkeeping (reauthentication records) then
+                # reads and persists the token user's own state, and a
+                # browser cookie that happens to ride along can never vouch
+                # for the token user. Restored below, so SessionMiddleware
+                # never leaks the token session as a Set-Cookie.
+                request.session = token_session
             try:
                 response = run(user, token_session)
             except ApiError as exc:
@@ -869,18 +876,29 @@ def api_guard(request, run):
                 response = json_error(400, detail="malformed multipart body")
             except RequestDataTooBig:
                 response = json_error(413, detail="request body too large")
+            finally:
+                if token_session is not None:
+                    request.session = original_session
+                    if token_session.modified:
+                        token_session.save()
     response["Cache-Control"] = "no-store"
     return response
 
 
 def has_recent_reauthentication(request) -> bool:
-    """True when the current session has a framework authentication record
-    within allauth's REAUTHENTICATION_TIMEOUT."""
+    """True when request.user's own session carries a framework
+    authentication record within allauth's REAUTHENTICATION_TIMEOUT.
+
+    allauth binds the session's records to the user it authenticated there:
+    get_authentication_records answers [] unless they belong to
+    request.user, so a fresh login of another account (a cookie standing
+    next to an X-Session-Token header) can never vouch for this user.
+    """
     timeout = account_settings.REAUTHENTICATION_TIMEOUT
     now = time.time()
     return any(
         record.get("at", 0) >= now - timeout
-        for record in request.session.get(AUTHENTICATION_METHODS_SESSION_KEY, [])
+        for record in get_authentication_records(request, request.user)
     )
 
 

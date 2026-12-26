@@ -86,8 +86,12 @@ def api(view):
     @csrf_exempt
     @wraps(view)
     def wrapper(request, *args, **kwargs):
+        # The token-session swap (token clients run against the session
+        # their token names) lives in accounts.api_guard, shared with the
+        # admin endpoints; this callback needs no second copy.
         return accounts.api_guard(
-            request, lambda user, session: protected(request, *args, **kwargs)
+            request,
+            lambda user, token_session: protected(request, *args, **kwargs),
         )
 
     return wrapper

@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.contrib.auth import HASH_SESSION_KEY, get_user_model
 from django.core import mail
 from django.core.cache import cache
@@ -36,6 +37,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import get_resolver, resolve
 from django.urls.resolvers import URLPattern, URLResolver
 from django.utils import timezone
+from allauth.account import app_settings as account_settings
 from allauth.account.models import EmailAddress
 from allauth.account.signals import password_changed
 
@@ -829,6 +831,110 @@ class ApiKeyLifecycleTests(ApiTestCase):
         listing = client.get("/api/keys")
         self.assertNotIn(fresh_secret.encode(), listing.content)
         self.assertNotIn(b"key_hash", listing.content)
+
+
+class ApiKeyReauthBindingTests(ApiTestCase):
+    """The reauthentication window is bound to the session's own user:
+    another account's fresh login must never vouch for a token client, and
+    a token client's reauth records persist in the session its token names."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+
+    def _stale_token(self, user):
+        # Login with the clock two reauth windows in the past, so the token
+        # session carries an authentication record that is no longer recent
+        # under the default ACCOUNT_REAUTHENTICATION_TIMEOUT.
+        stale = time.time() - 2 * account_settings.REAUTHENTICATION_TIMEOUT
+        client = Client()
+        with mock.patch("time.time", return_value=stale):
+            response = client.post(
+                "/_allauth/app/v1/auth/login",
+                data=json.dumps({"email": user.email, "password": PASSWORD}),
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 200)
+        return response.json()["meta"]["session_token"]
+
+    def _fresh_cookie_login(self, user):
+        # A real password login: the browser session now carries a current
+        # authentication record for this user (force_login records nothing
+        # and could not reproduce the boundary).
+        client = Client()
+        client.get("/accounts/login/")
+        response = client.post(
+            "/accounts/login/",
+            data={
+                "login": user.email,
+                "password": PASSWORD,
+                "csrfmiddlewaretoken": client.cookies[settings.CSRF_COOKIE_NAME].value,
+            },
+            HTTP_ORIGIN="http://testserver",
+        )
+        self.assertEqual(response.status_code, 302)
+        return client
+
+    def test_other_users_fresh_login_never_reauthenticates_a_token(self):
+        # An old stolen token of alice plus a fresh login cookie of another
+        # account must not mint an api key for alice.
+        alice_token = self._stale_token(self.alice)
+        thief = self._fresh_cookie_login(self.bob)
+        refused = thief.post(
+            "/api/keys",
+            data=json.dumps({"name": "stolen"}),
+            content_type="application/json",
+            headers={"x-session-token": alice_token},
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(refused.json(), {"detail": "reauthentication_required"})
+        self.assertEqual(ApiKey.objects.count(), 0)
+        # A token request never mints a browser session cookie.
+        self.assertNotIn(settings.SESSION_COOKIE_NAME, refused.cookies)
+
+    def test_token_client_reauth_password_books_the_window(self):
+        alice_token = self._stale_token(self.alice)
+        headers = {"x-session-token": alice_token}
+        created = Client().post(
+            "/api/keys",
+            data=json.dumps({"name": "agent", "reauth_password": PASSWORD}),
+            content_type="application/json",
+            headers=headers,
+        )
+        self.assertEqual(created.status_code, 201)
+        self.assertNotIn(settings.SESSION_COOKIE_NAME, created.cookies)
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 1)
+        self.assertEqual(ApiKey.objects.filter(user=self.bob).count(), 0)
+        # The reauth record lives in the token session: the follow-up token
+        # request needs no password.
+        again = Client().post(
+            "/api/keys",
+            data=json.dumps({"name": "agent-2"}),
+            content_type="application/json",
+            headers=headers,
+        )
+        self.assertEqual(again.status_code, 201)
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 2)
+
+    def test_fresh_token_client_reauthenticates_from_its_own_login(self):
+        # Control for the user binding: alice's own current login inside the
+        # token session still satisfies the gate with no password.
+        client = Client()
+        response = client.post(
+            "/_allauth/app/v1/auth/login",
+            data=json.dumps({"email": self.alice.email, "password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        alice_token = response.json()["meta"]["session_token"]
+        created = client.post(
+            "/api/keys",
+            data=json.dumps({"name": "agent"}),
+            content_type="application/json",
+            headers={"x-session-token": alice_token},
+        )
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 1)
 
 
 class PrivacyTests(ApiTestCase):

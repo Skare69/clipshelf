@@ -48,8 +48,9 @@ _USER = get_user_model()
 
 def admin_endpoint(*methods):
     """Wrap an admin view on the shared /api wrapper core (accounts.api_guard:
-    auth before CSRF, JSON error mapping, no-store) plus the method gate, the
-    is_app_admin gate and token-session handling."""
+    auth before CSRF, JSON error mapping, no-store, and the token-session
+    swap that runs token clients against the session their token names) plus
+    the method gate and the is_app_admin gate."""
 
     def decorate(view):
         protected = api_csrf(view)
@@ -64,25 +65,10 @@ def admin_endpoint(*methods):
 
         @wraps(view)
         def wrapped(request, *args, **kwargs):
-            def run(user, token_session):
-                original = request.session
-                if token_session is not None:
-                    # api_auth authenticated this request; downstream checks
-                    # (reauth password) need the real user even when a session
-                    # token stood in for the cookie. Run against the session
-                    # the token names so allauth reauthentication records
-                    # persist for token clients; restored below so the
-                    # response never mints a browser session cookie.
-                    request.session = token_session
-                try:
-                    return gated(request, user, *args, **kwargs)
-                finally:
-                    if token_session is not None:
-                        request.session = original
-                        if token_session.modified:
-                            token_session.save()
-
-            return api_guard(request, run)
+            return api_guard(
+                request,
+                lambda user, token_session: gated(request, user, *args, **kwargs),
+            )
 
         # api_csrf set the flag on `protected` only, but the global
         # CsrfViewMiddleware (CLIPSHELF_CSRF=1) checks the URL callback:
