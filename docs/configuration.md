@@ -13,12 +13,18 @@ always check their CSRF token, and other cookie
 mutations stay protected by `SameSite=Lax` sessions
 regardless. Setting `CLIPSHELF_CSRF=1` turns CSRF verification on and then
 requires `CLIPSHELF_ORIGIN` or a concrete `CLIPSHELF_ALLOWED_HOSTS`. Setting
-Setting `CLIPSHELF_ORIGIN` to an `https://` URL additionally enables the HTTPS
+`CLIPSHELF_ORIGIN` to an `https://` URL additionally enables the HTTPS
 redirect, HSTS and secure cookies — set it only when a TLS ingress actually
-terminates in front of the app. Behind such an ingress, set it before you open
-the setup wizard. Without it, the wizard's CSRF check sees an `https://` Origin
-on a plain-HTTP request and answers 403. Wildcard hosts permit DNS rebinding;
-narrow them by setting `CLIPSHELF_ALLOWED_HOSTS`.
+terminates in front of the app. Name the ingress in `CLIPSHELF_TRUSTED_PROXY`
+(one IP address, matched exactly against the peer that connects to the app):
+the server then honors `X-Forwarded-Proto` from that peer, so proxied requests
+keep their https scheme while every direct plain-HTTP request still redirects
+to https. Anything other than one IP address stops the boot with an error that
+names the variable, and `clipshelf.py serve` refuses to start while an https
+origin has no trusted proxy. Behind such an ingress, set both variables before
+you open the setup wizard. Without the origin, the wizard's CSRF check sees an
+`https://` Origin on a plain-HTTP request and answers 403. Wildcard hosts
+permit DNS rebinding; narrow them by setting `CLIPSHELF_ALLOWED_HOSTS`.
 
 ## Import ceiling
 

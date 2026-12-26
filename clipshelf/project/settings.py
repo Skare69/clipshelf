@@ -7,6 +7,7 @@ CLIPSHELF_CSRF=1 and CLIPSHELF_ORIGIN; browser forms always check the CSRF
 token (accounts.py, setup.py). One web process + one worker
 coordinator; caches are process-local on purpose (see CACHES).
 """
+import ipaddress
 import math
 import os
 import re
@@ -322,6 +323,24 @@ if CLIPSHELF_ORIGIN.startswith("https://") and not DEBUG:
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+# The single IP address of the TLS-terminating proxy that connects to the
+# app; the built-in server honors X-Forwarded-Proto from that peer only
+# (exact match on the connecting peer, so with proxy chains this is the last
+# hop). Empty: no peer is trusted and every forwarded header stays cleared —
+# which makes an https:// CLIPSHELF_ORIGIN 301-loop behind a proxy, so
+# clipshelf.py serve refuses that combination instead of serving a broken
+# site.
+_trusted_proxy_env = os.environ.get("CLIPSHELF_TRUSTED_PROXY", "").strip()
+if _trusted_proxy_env:
+    try:
+        CLIPSHELF_TRUSTED_PROXY = str(ipaddress.ip_address(_trusted_proxy_env))
+    except ValueError:
+        raise ImproperlyConfigured(
+            "CLIPSHELF_TRUSTED_PROXY must be one IP address: the proxy peer "
+            f"that connects to the app; got {_trusted_proxy_env!r}."
+        )
+else:
+    CLIPSHELF_TRUSTED_PROXY = ""
 DEFAULT_FROM_EMAIL = os.environ.get("CLIPSHELF_EMAIL_FROM", "").strip() or (
     f"clipshelf@{urlsplit(CLIPSHELF_ORIGIN or 'http://localhost').hostname or 'localhost'}"
 )

@@ -25,6 +25,9 @@ x-app: &app
   user: "${CLIPSHELF_UID:?numeric uid owning the data dir}:${CLIPSHELF_GID:?numeric gid owning the data dir}"
   environment: &app-env
     CLIPSHELF_ORIGIN: ${CLIPSHELF_ORIGIN:-}
+    # The TLS proxy's address that may set X-Forwarded-Proto; see
+    # docs/install.md "Deploy on the NAS".
+    CLIPSHELF_TRUSTED_PROXY: ${CLIPSHELF_TRUSTED_PROXY:-}
     CLIPSHELF_ALLOWED_HOSTS: ${CLIPSHELF_ALLOWED_HOSTS:-}
     CLIPSHELF_SECRET_KEY: ${CLIPSHELF_SECRET_KEY:-}
     CLIPSHELF_SECRET_KEY_FALLBACKS: ${CLIPSHELF_SECRET_KEY_FALLBACKS:-}

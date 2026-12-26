@@ -54,12 +54,39 @@ def _migrate():
                 time.sleep(2)
 
 
+def _proxy_kwargs():
+    """Waitress kwargs: honor the request scheme from the trusted proxy only."""
+    from django.conf import settings
+
+    if not settings.CLIPSHELF_TRUSTED_PROXY:
+        return {}
+    return {
+        "trusted_proxy": settings.CLIPSHELF_TRUSTED_PROXY,
+        "trusted_proxy_headers": {"x-forwarded-proto"},
+    }
+
+
 def _serve(host, port):
     from django.conf import settings
 
     from clipshelf.management.locks import data_lock
     from clipshelf.project.wsgi import application
     from waitress import serve
+    if (
+        settings.CLIPSHELF_ORIGIN.startswith("https://")
+        and not settings.DEBUG
+        and not settings.CLIPSHELF_TRUSTED_PROXY
+    ):
+        # An https origin turns on the https redirect (settings.py); without a
+        # trusted proxy, waitress clears X-Forwarded-Proto, Django keeps seeing
+        # plain http, and every page answers a 301 to itself — a loop no page
+        # except /healthz can escape. Fail at boot and name the fix instead.
+        raise SystemExit(
+            "clipshelf serve: CLIPSHELF_ORIGIN is https:// but CLIPSHELF_TRUSTED_PROXY "
+            "is unset, so every page would redirect to itself forever. Set "
+            "CLIPSHELF_TRUSTED_PROXY to the proxy's IP address as the app sees it "
+            "(docs/install.md)."
+        )
     with data_lock():  # shared: a concurrent backup must not snapshot mid-serve
         print(f"clipshelf on http://{host}:{port} (Ctrl+C stops)")
         # channel_timeout covers the slowest admin request: the model capability
@@ -73,6 +100,7 @@ def _serve(host, port):
             port=port,
             channel_timeout=900,
             max_request_body_size=settings.CLIPSHELF_MAX_IMPORT_BYTES + 1024 * 1024,
+            **_proxy_kwargs(),
         )
 
 

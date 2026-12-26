@@ -53,6 +53,14 @@ wizard to create the first administrator. Behind a reverse proxy that changes
 the scheme or hostname (Tailscale Serve, Caddy, a NAS ingress), set
 `CLIPSHELF_ORIGIN` to the proxied URL before the first visit — the setup wizard
 checks the browser's Origin header and refuses the form until it matches.
+When the proxy terminates TLS (the origin starts with `https://`), also set
+`CLIPSHELF_TRUSTED_PROXY` to the proxy's address as the app sees the connecting
+peer: `127.0.0.1` when a proxy on the host forwards to the published loopback
+port, otherwise the proxy container's address on the compose network. The app
+then honors `X-Forwarded-Proto` from that one peer, so requests through the
+proxy keep their https scheme. With an https origin and no trusted proxy,
+`clipshelf.py serve` refuses to start instead of answering every page with a
+redirect to itself.
 `docker compose --profile ops run --rm verify` optionally re-checks the SQLite
 WAL/synchronous settings. The
 image runs as an unprivileged UID/GID you choose, mounts one local dataset, and
