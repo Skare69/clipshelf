@@ -9,7 +9,11 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
 
 - Model `clipshelf.models.ApiKey` (migration `0012_apikey`): `user`,
   `name` (1-100 chars), `key_hash` (unique SHA-256 hex of the raw secret),
-  `prefix` (the first 14 characters, for recognition), `access`
+  `bound_auth_hash` (migration `0013_apikey_bound_auth_hash`: the owner's
+  session auth hash of the key's creation moment — password and
+  session_version folded; the migration backfilled pre-0013 keys with
+  their owner's hash as of the deploy, so no working key died at
+  upgrade), `prefix` (the first 14 characters, for recognition), `access`
   (`read` default / `read_add`), `all_collections` (bool, default True),
   `collections` (M2M, used when `all_collections` is False), `created_at`,
   `last_used_at` (null until first use), `expires_on` (optional date). The
@@ -30,15 +34,20 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
 - Authentication: `Authorization: Bearer <key>` on any request. Only the
   `Bearer` scheme (case-insensitive, one shared helper for the auth and
   CSRF gates) enters the key path. A key request uses no cookie and no
-  session token, and never falls back to either. Invalid, expired, revoked
-  or unknown key: 401 `unauthenticated`. A permitted key on a route
-  outside the allowlist (or below its access level): 403 `forbidden`.
-  Neither answer reveals whether a collection or an entry exists.
-  Collection B and an unknown id both answer 404. An `Authorization`
-  header naming another scheme — a reverse proxy's forwarded `Basic`
-  credentials, for example — is not a key attempt: the header is ignored,
-  the cookie or session-token path decides, and the same-site checks
-  apply.
+  session token, and never falls back to either. Invalid, expired,
+  revoked, stale or unknown key: 401 `unauthenticated`. Stale means the
+  stored `bound_auth_hash` no longer matches the owner's current session
+  auth hash: a password change, reset or recovery after creation, or an
+  account disable bump that landed between authentication and the create
+  insert, leaves the digest behind and the key refuses from its first
+  use on. A missing digest refuses too — fail closed. A permitted key on
+  a route outside the allowlist (or below its access level): 403
+  `forbidden`. Neither answer reveals whether a collection or an entry
+  exists. Collection B and an unknown id both answer 404. An
+  `Authorization` header naming another scheme — a reverse proxy's
+  forwarded `Basic` credentials, for example — is not a key attempt: the
+  header is ignored, the cookie or session-token path decides, and the
+  same-site checks apply.
 - Allowlist (deny by default; `accounts.API_KEY_ALLOWLIST`, keyed by the
   resolved view-function name and method): `GET api_collections`,
   `api_entries`, `api_entry`, `api_asset` need `read`; `POST api_captures`
@@ -55,16 +64,23 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
 - Rate limits: the per-user budgets (capture POST, retry, import, follow,
   invite, tag suggestion) apply to key requests unchanged, because the
   budget keys on the owner. Failed key attempts (malformed header, unknown,
-  expired, revoked, disabled owner, unverified owner) spend a per-address
-  budget, `accounts.API_KEY_FAIL_RATE = "30/h"` (allauth per-IP rate, GETs
+  expired, revoked, stale binding, disabled owner, unverified owner) spend
+  a per-address budget, `accounts.API_KEY_FAIL_RATE = "30/h"` (allauth per-IP rate, GETs
   count), checked with a dry run first so a successful key request never
   spends it.
 - `last_used_at` updates on every allowlisted key request.
 - Lifecycle: account disable (admin `user_status`) deletes the account's
   keys; a password reset or change (allauth `password_reset` /
-  `password_changed` signals) deletes them; `restore` deletes every
-  `clipshelf_apikey` row in the staged copy, like `django_session`.
-  Re-enabling an account does not bring keys back.
+  `password_changed` signals) deletes them; admin recovery
+  (`POST /api/admin/users/<id>/recover`) bumps `session_version` and
+  deletes them, whether or not anyone completes the reset link;
+  `restore` deletes every `clipshelf_apikey` row in the staged copy,
+  like `django_session`. Re-enabling an account does not bring keys back.
+  The binding is the safety net, not the deletes: when a password change
+  saves but its notification mail fails (the signal never fires), when a
+  direct change (`clipshelf.py changepassword`) skips the signals, or
+  when a create races an account disable, the stale digest still answers
+  401. The deletes stay for cleanup.
 - Logging: the raw secret never reaches access logs, errors, job records or
   the browser console. A test captures all log records around a successful
   and a failed key request and asserts the secret is absent.
@@ -93,6 +109,16 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   an admin owner.
 - After revoke, expiry, account disable, password change, restore, and
   removal from the collection, the next request fails.
+- The real password-change form with a raising mail backend answers 500,
+  saves the password, runs no delete, and the old key still gets 401.
+- After `POST /api/admin/users/<id>/recover` the key row is gone and the
+  key gets 401, without completing the reset link.
+- A create request whose owner is disabled after authentication and
+  enabled again returns 201, and the returned key gets 401.
+- A direct password change (`set_password`, the `changepassword` command
+  path) ends the key with no signal and no delete.
+- The 0013 backfill: a legacy null-binding key keeps working after the
+  migration and dies on the first later password change.
 - The stored row holds no secret; a log capture of a full request and of a
   failed request holds no secret.
 - Existing browser and Android sign-in behave as before (the Android app
@@ -113,8 +139,12 @@ fail budget (a module constant, documented in the user docs).
 
 ## Detailed Implementation Plan
 
-- `clipshelf/models.py`: `ApiKey` + `new_secret` / `hash_secret`.
+- `clipshelf/models.py`: `ApiKey` + `new_secret` / `hash_secret`;
+  `bound_auth_hash` (the creation-moment owner session auth hash).
 - `clipshelf/migrations/0012_apikey.py`: schema.
+- `clipshelf/migrations/0013_apikey_bound_auth_hash.py`: the binding
+  column plus the per-owner backfill (each existing key binds to its
+  owner's current hash).
 - `clipshelf/accounts.py`: `parse_bearer_header`, `_is_bearer_auth`,
   `_api_key_auth`,
   `API_KEY_ALLOWLIST`, `_api_key_route_allowed`, `require_reauth` (moved

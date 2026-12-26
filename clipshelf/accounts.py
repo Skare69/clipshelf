@@ -596,7 +596,10 @@ def _api_key_user(request):
     The lookup runs before the budget, so a valid key answers whatever
     other clients at this address spent. An invalid credential spends one
     unit of the budget and raises PermissionDenied; over budget the spend
-    itself answers ApiError(429). Every 401 failure cause answers the same
+    itself answers ApiError(429). Failure causes: a malformed header, an
+    unknown, revoked, expired or stale key (one whose stored owner digest
+    no longer matches the owner's current session auth hash), an inactive
+    or unverified owner. Every 401 failure cause answers the same
     PermissionDenied, so no response reveals which check failed.
     """
     raw = parse_bearer_header(request.headers.get("Authorization"))
@@ -615,7 +618,13 @@ def _api_key_user(request):
             user=key.user, email__iexact=key.user.email, verified=True
         ).exists()
         unexpired = key.expires_on is None or key.expires_on >= timezone.localdate()
-        if live_owner and unexpired:
+        # The key carries the owner's session auth hash of its creation
+        # moment (covers the password and session_version). A digest that no
+        # longer matches — a password change, reset, recovery, or a disable
+        # bump while the create was in flight — ends the key even when no
+        # deleting signal ran. A missing digest refuses too: fail closed.
+        bound = key.bound_auth_hash == key.user.get_session_auth_hash()
+        if live_owner and unexpired and bound:
             return key
     _spend_api_key_fail_budget(request)
     raise PermissionDenied
@@ -655,7 +664,8 @@ def api_auth(request):
     guards load, not guessing, and one client's failed attempts never
     invalidate another client's key at the same address. An invalid
     credential — malformed credential, unknown or revoked key, past
-    expiry, inactive or unverified owner — spends the budget and raises
+    expiry, inactive or unverified owner, an owner whose session auth
+    hash changed since the key was created — spends the budget and raises
     PermissionDenied, or ApiError(429) once the budget is gone. On success
     request.api_key holds the ApiKey row,
     token_session is None, and api_guard still enforces the route

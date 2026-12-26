@@ -157,14 +157,19 @@ def user_status(request, user, user_id):
 @admin_endpoint("POST")
 def user_recover(request, user, user_id):
     """Issue a maintained allauth/Django reset link for the SAME account,
-    revoking its existing sessions. Enrolled MFA is never touched; the
-    administrator gains no collection membership or content access."""
+    revoking its existing sessions and API keys. Enrolled MFA is never
+    touched; the administrator gains no collection membership or content
+    access."""
     _require_reauth(request, json_body(request))
     target = _target_or_404(user_id)
     with transaction.atomic():
         _USER.objects.filter(pk=target.pk).update(
             session_version=F("session_version") + 1
         )
+        # Same revocation posture as the session_version bump and as
+        # user_status: the recovery ends the account's keys, whether or
+        # not anyone ever completes the reset link.
+        ApiKey.objects.filter(user=target).delete()
     temp_key = account_settings.PASSWORD_RESET_TOKEN_GENERATOR().make_token(target)
     key = f"{user_pk_to_url_str(target)}-{temp_key}"
     reset_url = get_adapter(request).get_reset_password_from_key_url(key)

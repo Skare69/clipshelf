@@ -32,6 +32,7 @@ from django.core.mail.backends.base import BaseEmailBackend
 from django.core.management import call_command
 from django.http import Http404
 from django.db import IntegrityError, connection, transaction
+from django.db.models import F
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import get_resolver, resolve
@@ -176,6 +177,7 @@ class ApiTestCase(TestCase):
             name="agent",
             key_hash=ApiKey.hash_secret(secret),
             prefix=secret[:14],
+            bound_auth_hash=user.get_session_auth_hash(),
             access=access,
             all_collections=all_collections,
             expires_on=expires_on,
@@ -877,6 +879,98 @@ class ApiKeyLifecycleTests(ApiTestCase):
         response = Client().get("/api/entries", **self._auth(secret))
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json(), {"detail": "unauthenticated"})
+
+    def test_failed_mail_password_change_still_ends_the_key(self):
+        _key, secret = self._api_key(self.alice)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+        # The real change-password form with a raising mail backend: allauth
+        # saves the new password, then the notification send raises before
+        # the password_changed signal fires, so no delete ever runs. The
+        # binding alone must end the key.
+        browser = Client(raise_request_exception=False)
+        browser.force_login(self.alice)
+        with override_settings(EMAIL_BACKEND="test_library.FailingEmailBackend"):
+            failed = browser.post(
+                "/accounts/password/change/",
+                data={
+                    "oldpassword": PASSWORD,
+                    "password1": "changed-pass-456",
+                    "password2": "changed-pass-456",
+                },
+            )
+        self.assertEqual(failed.status_code, 500)
+        # The row is still there — the binding, not a delete, now ends it.
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 1)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
+
+    def test_admin_recovery_ends_keys_without_the_reset_link(self):
+        admin, _ = accounts.create_admin(
+            "root@example.com", password=PASSWORD, verified=True
+        )
+        admin_client = self._login(admin)
+        _key, secret = self._api_key(self.alice)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+        recovered = admin_client.post(
+            f"/api/admin/users/{self.alice.pk}/recover",
+            data=json.dumps({"reauth_password": PASSWORD}),
+            content_type="application/json",
+        )
+        self.assertEqual(recovered.status_code, 200)
+        # Nobody ever completes the reset link: the recovery itself already
+        # ended the key (session_version bump plus the row delete).
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 0)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
+
+    def test_key_created_while_disabled_stays_dead_after_reenable(self):
+        real_new_secret = ApiKey.new_secret
+
+        def disable_mid_request():
+            # The admin acts from another process while the create request
+            # is in flight: the same database effect as a user_status
+            # disable, minus the key delete (this key does not exist yet).
+            User.objects.filter(pk=self.alice.pk).update(
+                is_active=False, session_version=F("session_version") + 1
+            )
+            return real_new_secret()
+
+        with mock.patch.object(
+            ApiKey, "new_secret", staticmethod(disable_mid_request)
+        ):
+            created = self._login(self.alice).post(
+                "/api/keys",
+                data=json.dumps({"name": "agent", "reauth_password": PASSWORD}),
+                content_type="application/json",
+            )
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 1)
+        secret = created.json()["secret"]
+        # Re-enabling never revives a key created against the disabled
+        # account: the stored binding predates the disable bump, and the
+        # enable does not restore it.
+        User.objects.filter(pk=self.alice.pk).update(is_active=True)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
+
+    def test_direct_password_change_ends_the_key_without_any_signal(self):
+        _key, secret = self._api_key(self.alice)
+        self.assertEqual(
+            Client().get("/api/entries", **self._auth(secret)).status_code, 200)
+        # `clipshelf.py changepassword` (Django's management command) and
+        # the shell change the password directly: no allauth signal fires
+        # and no delete runs — only the binding ends the key.
+        self.alice.set_password("cli-pass-789")
+        self.alice.save()
+        self.assertEqual(ApiKey.objects.filter(user=self.alice).count(), 1)
+        after = Client().get("/api/entries", **self._auth(secret))
+        self.assertEqual(after.status_code, 401)
+        self.assertEqual(after.json(), {"detail": "unauthenticated"})
 
     def test_membership_removal_ends_scoped_access_at_once(self):
         shared = Collection.objects.create(

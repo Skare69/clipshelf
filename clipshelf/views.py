@@ -891,7 +891,11 @@ def api_keys(request):
                 400, detail="collection_ids must include an accessible collection")
 
     # The raw secret is returned exactly once, in this response; only its
-    # hash and its display prefix are ever stored.
+    # hash and its display prefix are ever stored. The binding reads the
+    # authenticated request's own view of the owner (api_auth materialized
+    # request.user): a disable or password change landing after
+    # authentication changes the database digest, so this key dies at first
+    # use even when the create itself still succeeds.
     secret = ApiKey.new_secret()
     with transaction.atomic():
         key = ApiKey.objects.create(
@@ -901,6 +905,7 @@ def api_keys(request):
             all_collections=all_collections,
             key_hash=ApiKey.hash_secret(secret),
             prefix=secret[:14],
+            bound_auth_hash=user.get_session_auth_hash(),
             expires_on=expires_on,
         )
         if ids:

@@ -763,7 +763,11 @@ class ApiKey(models.Model):
 
     Only the SHA-256 hash is stored, like invitation tokens: a stolen
     database copy cannot hand out usable secrets, and revocation is a plain
-    row delete. The prefix (the secret's first characters) lets secret
+    row delete. Each key also stores the owner's session auth hash of its
+    creation moment (below); the gate in clipshelf.accounts refuses a key
+    whose stored digest no longer matches the owner's current hash, so a
+    password change, reset, recovery or disable ends it even when no
+    deleting signal ran. The prefix (the secret's first characters) lets secret
     scanners and the owner recognize a listed or leaked key without anyone
     ever holding the secret itself. Authorization is deny by default: the
     allowlist in clipshelf.accounts decides every route a key may reach.
@@ -777,6 +781,11 @@ class ApiKey(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="api_keys")
     name = models.CharField(max_length=100)
     key_hash = models.CharField(max_length=64, unique=True)
+    # The owner's session auth hash at creation (folds the password and
+    # session_version). The auth gate refuses a key whose stored digest
+    # differs from the owner's current hash; an empty digest (a row that
+    # predates 0013's backfill) refuses too — fail closed.
+    bound_auth_hash = models.CharField(max_length=64, blank=True, default="")
     prefix = models.CharField(max_length=16)
     access = models.CharField(max_length=16, choices=Access.choices, default=Access.READ)
     all_collections = models.BooleanField(default=True)

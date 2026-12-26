@@ -1921,3 +1921,53 @@ class RevivedInvitationBackfillTests(TransactionTestCase):
     def tearDown(self):
         executor = MigrationExecutor(connection)
         executor.migrate(executor.loader.graph.leaf_nodes())
+
+
+class BoundAuthHashBackfillTests(TransactionTestCase):
+    """The 0013 backfill: a key written before bound_auth_hash existed
+    (no stored digest) binds to its owner's session auth hash as of the
+    deploy, so no working key dies at upgrade. The binding still bites:
+    the first later password change ends the key."""
+
+    def test_0013_binds_legacy_keys_and_the_binding_bites(self):
+        executor = MigrationExecutor(connection)
+        before = [("clipshelf", "0012_apikey")]
+        executor.migrate(before)
+        LegacyKey = executor.loader.project_state(before).apps.get_model(
+            "clipshelf", "ApiKey")
+        user = models.User.objects.create_user(
+            username="legacy", email="legacy@example.com",
+            password="legacy-pass-1234")
+        EmailAddress.objects.create(
+            user=user, email="legacy@example.com", verified=True, primary=True)
+        secret = models.ApiKey.new_secret()
+        # The historical model's FK points at the historical User class:
+        # assign by id, like the 0010 and 0011 backfill tests do.
+        legacy = LegacyKey.objects.create(
+            user_id=user.pk, name="agent",
+            key_hash=models.ApiKey.hash_secret(secret),
+            prefix=secret[:14], access=models.ApiKey.Access.READ,
+            all_collections=True)
+
+        executor = MigrationExecutor(connection)
+        executor.migrate([("clipshelf", "0013_apikey_bound_auth_hash")])
+
+        bound = models.ApiKey.objects.get(pk=legacy.pk)
+        self.assertEqual(bound.bound_auth_hash, user.get_session_auth_hash())
+        # The backfilled key keeps working unchanged...
+        keyed = Client()
+        self.assertEqual(
+            keyed.get("/api/entries", **self._auth(secret)).status_code, 200)
+        # ...and the binding bites on the first later password change.
+        user.set_password("changed-pass-456")
+        user.save()
+        response = keyed.get("/api/entries", **self._auth(secret))
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"detail": "unauthenticated"})
+
+    def _auth(self, secret):
+        return {"HTTP_AUTHORIZATION": f"Bearer {secret}"}
+
+    def tearDown(self):
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())

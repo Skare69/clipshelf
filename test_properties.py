@@ -1074,6 +1074,7 @@ def _bearer_client():
         models.ApiKey.objects.create(
             user=user, name="property",
             key_hash=models.ApiKey.hash_secret(secret), prefix=secret[:14],
+            bound_auth_hash=user.get_session_auth_hash(),
             access=models.ApiKey.Access.READ, all_collections=True)
         _bearer_state.update({"client": Client(), "secret": secret})
     return _bearer_state["client"]
