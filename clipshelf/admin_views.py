@@ -21,46 +21,29 @@ from django.utils import timezone
 
 from allauth.account import app_settings as account_settings
 from allauth.account.adapter import get_adapter
-from allauth.account.internal.flows.login import record_authentication
 from allauth.account.models import EmailAddress
 from allauth.account.utils import user_pk_to_url_str
-from allauth.core import ratelimit
 
 from clipshelf.accounts import (
     INVITATION_TTL,
     api_csrf,
     api_guard,
     canonical_url,
-    has_recent_reauthentication,
     invitation_token_hash,
+    require_reauth as _require_reauth,
 )
 from clipshelf.api import ApiError, json_body, json_error
 from clipshelf import judgment
-from clipshelf.models import Collection, CollectionInvitation, Invitation, Membership
+from clipshelf.models import (
+    ApiKey,
+    Collection,
+    CollectionInvitation,
+    Invitation,
+    Membership,
+)
 from clipshelf.services import get_settings, screening_key
 
 _USER = get_user_model()
-
-
-def _require_reauth(request, body) -> None:
-    """Sensitive admin actions need recent framework reauthentication, or the
-    admin's current password in reauth_password."""
-    if has_recent_reauthentication(request):
-        return
-    password = body.get("reauth_password")
-    if password:
-        if not ratelimit.consume(
-            request, action="reauthenticate", user=request.user
-        ):
-            raise ApiError(429, detail="too_many_reauth_attempts")
-        if get_adapter(request).reauthenticate(request.user, password):
-            # Mirror allauth's own reauthentication bookkeeping so follow-up
-            # sensitive calls inside the timeout window need no password.
-            record_authentication(
-                request, request.user, method="password", reauthenticated=True
-            )
-            return
-    raise ApiError(403, detail="reauthentication_required")
 
 
 def admin_endpoint(*methods):
@@ -160,6 +143,8 @@ def user_status(request, user, user_id):
             target.is_active = False
             target.session_version = F("session_version") + 1
             target.save(update_fields=["is_active", "session_version"])
+            # Same revocation posture as the session_version bump: revoke keys too.
+            ApiKey.objects.filter(user=target).delete()
             # A disabled owner can no longer stand behind an invitation:
             # every live unaccepted member invitation in the collections
             # they own expires now, so queued jobs send nothing under their

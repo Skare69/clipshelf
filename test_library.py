@@ -4,8 +4,10 @@ idempotency/conflict, destination fallback, contributor-local removal.
 Real database, real views, real authorization — no mocks.
 """
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -13,6 +15,7 @@ import shutil
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from datetime import timedelta
 from io import StringIO
@@ -30,13 +33,16 @@ from django.http import Http404
 from django.db import IntegrityError, connection, transaction
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
+from django.urls import get_resolver, resolve
+from django.urls.resolvers import URLPattern, URLResolver
 from django.utils import timezone
 from allauth.account.models import EmailAddress
+from allauth.account.signals import password_changed
 
 from clipshelf import accounts, imports, services, worker
 from clipshelf import acquisition, judgment, views
 from clipshelf.models import ImportRecord, ImportRequest
-from clipshelf.models import Asset, Capture, Collection, CollectionInvitation, Contribution, Entry, History, Job, Membership
+from clipshelf.models import ApiKey, Asset, Capture, Collection, CollectionInvitation, Contribution, Entry, History, Job, Membership
 
 User = get_user_model()
 PASSWORD = "test-pass-1234"
@@ -155,6 +161,59 @@ class ApiTestCase(TestCase):
         }
         body.update(overrides)
         return body
+
+    def _api_key(self, user, access="read", all_collections=None, collections=None,
+                 expires_on=None):
+        """Create an ApiKey row directly; returns (row, raw secret). Without
+        an explicit all_collections, a collections list means a scoped key."""
+        if all_collections is None:
+            all_collections = collections is None
+        secret = ApiKey.new_secret()
+        key = ApiKey.objects.create(
+            user=user,
+            name="agent",
+            key_hash=ApiKey.hash_secret(secret),
+            prefix=secret[:14],
+            access=access,
+            all_collections=all_collections,
+            expires_on=expires_on,
+        )
+        if collections is not None:
+            key.collections.set(collections)
+        return key, secret
+
+    def _auth(self, secret):
+        """The Authorization header keyword arguments for one raw secret."""
+        return {"HTTP_AUTHORIZATION": f"Bearer {secret}"}
+
+    @staticmethod
+    def _captured_logs():
+        """Collect every log record fired inside the block, root logger.
+
+        Unlike assertLogs this stays green when zero records fire: the
+        assertion is what the records must NOT contain, not that logging
+        happened.
+        """
+
+        class CollectingHandler(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.records = []
+
+            def emit(self, record):
+                self.records.append(record)
+
+        @contextlib.contextmanager
+        def capture():
+            handler = CollectingHandler()
+            root = logging.getLogger()
+            root.addHandler(handler)
+            try:
+                yield handler.records
+            finally:
+                root.removeHandler(handler)
+
+        return capture()
 
 
 class InstanceProbeTests(ApiTestCase):

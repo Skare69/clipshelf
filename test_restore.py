@@ -11,10 +11,12 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 
+from clipshelf import models, services
 from clipshelf.management.commands import clean as clean_cmd
 from clipshelf.management.commands import restore as restore_cmd
 
@@ -325,6 +327,71 @@ class RestoreRevocationTests(RestoreMixin, SimpleTestCase):
         self.assertEqual(
             self.restored_users(), {"member": 4, "admin": 2},
             "no session rows to expire, but the version bump still applies")
+
+
+class RestoreApiKeyWipeTests(TransactionTestCase):
+    """Restore publishes a historical snapshot (CLIP-354): every
+    clipshelf_apikey row must be wiped in the staged copy before the swap.
+    The snapshot predates every revocation made after the backup — disable,
+    password change — so a restored row would hand a removed credential its
+    live hash back, the exact revival restore exists to prevent."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="clipshelf-restore-keys-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.backup = self.tmp / "backup"
+        self.fresh = self.tmp / "fresh"
+        self.fresh.mkdir()
+        self.fresh_db = self.fresh / "restored.db"
+
+    def _backup_library_holding_one_key(self):
+        live = self.tmp / "live"
+        with override_settings(DATA_DIR=str(live)):
+            services.get_settings()  # the manifest reads the instance id
+            user = get_user_model().objects.create_user(
+                username="keyowner", email="keyowner@example.com",
+                password="restore-pass-1234")
+            services.personal_collection(user)
+            secret = models.ApiKey.new_secret()
+            models.ApiKey.objects.create(
+                user=user, name="agent",
+                key_hash=models.ApiKey.hash_secret(secret),
+                prefix=secret[:14], access=models.ApiKey.Access.READ,
+                all_collections=True)
+            call_command("backup", "--output", str(self.backup),
+                         stdout=io.StringIO())
+
+    def _table_count(self, path, table):
+        con = sqlite3.connect(str(path))
+        try:
+            return con.execute(
+                f"SELECT count(*) FROM {table}").fetchone()[0]
+        finally:
+            con.close()
+
+    def test_restore_wipes_every_api_key_row(self):
+        self._backup_library_holding_one_key()
+        # The snapshot must hold the row for the wipe assertion to mean
+        # anything; the guard also proves the table exists in a real backup.
+        self.assertEqual(
+            self._table_count(self.backup / "db.sqlite3", "clipshelf_apikey"), 1
+        )
+        with override_settings(
+            DATA_DIR=str(self.fresh),
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
+                                   "NAME": str(self.fresh_db)}}):
+            call_command(restore_cmd.Command(), "--input", str(self.backup))
+        con = sqlite3.connect(str(self.fresh_db))
+        try:
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            con.close()
+        self.assertIn("clipshelf_apikey", tables)
+        self.assertEqual(
+            self._table_count(self.fresh_db, "clipshelf_apikey"), 0,
+            "a restored key row would revive a pre-backup credential",
+        )
 
 
 class CleanExecuteCountTests(SimpleTestCase):

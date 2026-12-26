@@ -20,6 +20,7 @@ from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.http import Http404
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 # The public allauth ratelimit wrapper cannot take an explicit limit config;
@@ -94,18 +95,26 @@ def personal_collection(user):
         return Collection.objects.get(kind=Collection.Kind.PERSONAL, owner=user)
 
 
-def accessible_collections(user):
-    """QuerySet of collections the user may see (owned or member)."""
-    return (
+def accessible_collections(user, api_key=None):
+    """QuerySet of collections the user may see (owned or member). A key
+    limited to named collections narrows the QuerySet to that scope's
+    intersection with the caller's own access."""
+    qs = (
         Collection.objects.filter(Q(owner=user) | Q(memberships__user=user))
         .distinct()
         .order_by("kind", "name")
     )
+    if api_key is not None and not api_key.all_collections:
+        qs = qs.filter(id__in=api_key.collections.values("id"))
+    return qs
 
 
-def can_write(user, collection):
+def can_write(user, collection, api_key=None):
     if user is None or collection is None or not user.is_active:
         return False
+    if api_key is not None and not api_key.all_collections:
+        if not api_key.collections.filter(pk=collection.id).exists():
+            return False
     if collection.owner_id == user.id:
         return True
     if collection.kind == Collection.Kind.PERSONAL:
@@ -113,19 +122,23 @@ def can_write(user, collection):
     return Membership.objects.filter(collection_id=collection.id, user_id=user.id).exists()
 
 
-def destination_for(user, requested_id):
+def destination_for(user, requested_id, api_key=None):
     """Resolve the effective capture destination. Falls back to the same
     user's Personal collection with a visible notice; never raises for an
-    unavailable destination, only for malformed input."""
+    unavailable destination, only for malformed input — except that a key
+    capture never falls back outside the key's scope: with api_key, an
+    unavailable or out-of-scope destination raises Http404."""
     requested = _requested_uuid(requested_id)
     if requested is not None:
         collection = Collection.objects.filter(pk=requested).first()
-        if collection is not None and can_write(user, collection):
+        if collection is not None and can_write(user, collection, api_key):
             return collection, ""
     else:
         default = user.default_collection
-        if default is not None and can_write(user, default):
+        if default is not None and can_write(user, default, api_key):
             return default, ""
+    if api_key is not None:
+        raise Http404("no such collection")
     if requested is not None or user.default_collection_id:
         notice = "Selected collection is unavailable; saved to your Personal collection."
     else:
@@ -176,12 +189,15 @@ def capture_replay(user, client_request_id, text):
     return existing
 
 
-def accept_capture(user, client_request_id, text, collection_id, follow=None):
+def accept_capture(user, client_request_id, text, collection_id, follow=None,
+                   api_key=None):
     """Validate and durably accept a capture: one transaction writes the
     receipt and queued jobs. Identical retries return the existing capture
     unchanged (created=False); conflicting reuse of the request ID raises
     ValidationError(code="conflict"). follow records followed-source
-    provenance on the capture (null for ordinary captures)."""
+    provenance on the capture (null for ordinary captures). api_key scopes
+    the capture destination: an out-of-scope collection_id raises Http404
+    (key captures never fall back to another collection)."""
     existing, request_id, request_hash, urls = capture_intake(
         user, client_request_id, text
     )
@@ -196,7 +212,7 @@ def accept_capture(user, client_request_id, text, collection_id, follow=None):
     # members together).
     ensure_job_budget(user, len(canonical_urls))
 
-    collection, notice = destination_for(user, collection_id)
+    collection, notice = destination_for(user, collection_id, api_key)
     requested = _requested_uuid(collection_id)
     try:
         with transaction.atomic():

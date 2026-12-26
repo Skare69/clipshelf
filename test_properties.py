@@ -48,7 +48,7 @@ from django.test import runner as test_runner
 from django.test import utils as test_utils
 
 from clipshelf import acquisition, admin_views, follows, imports, interpretation
-from clipshelf import lib, models, network, services
+from clipshelf import accounts, lib, models, network, services
 from clipshelf.project import settings as project_settings
 from clipshelf.api import ApiError, json_body
 
@@ -1043,6 +1043,93 @@ def prop_feed(rng):
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
 
 
+# --------------------------------- 9b. accounts.parse_bearer_header
+
+# Fixed malformed shapes: no scheme, wrong scheme, empty or split token,
+# tab separator, trailing newline, header injection, NUL byte.
+BEARER_BAD = [
+    "", " ", "Bearer", "bearer", "Basic abc", "Bearer  ", "Bearer a b",
+    "Bearer\ta", "Bearer x\n", "Bearer abc\r\nHost: evil.example",
+    "Bearer\tabc\r\nX-Evil: 1", "Bearer\x00",
+]
+
+_bearer_state = {}
+
+
+def _bearer_client():
+    """One key-holding client on the throwaway in-memory test database.
+
+    Reuses the feed fixture's database when it is already up: only one
+    throwaway database exists per process.
+    """
+    if "client" not in _bearer_state:
+        _feed_client()  # sets up the throwaway database once for both clients
+        email = "bearer@example.com"
+        user = get_user_model().objects.create_user(
+            username=email, email=email, password="property-pass-1234")
+        EmailAddress.objects.create(user=user, email=email,
+                                    verified=True, primary=True)
+        services.personal_collection(user)
+        secret = models.ApiKey.new_secret()
+        models.ApiKey.objects.create(
+            user=user, name="property",
+            key_hash=models.ApiKey.hash_secret(secret), prefix=secret[:14],
+            access=models.ApiKey.Access.READ, all_collections=True)
+        _bearer_state.update({"client": Client(), "secret": secret})
+    return _bearer_state["client"]
+
+
+def _ref_bearer(value):
+    """Independent restatement of the Bearer grammar: the credential iff the
+    stripped value is `Bearer<space-or-tab>+<token without whitespace>`."""
+    match = re.fullmatch(r"Bearer[ \t]+(\S+)", value.strip(), re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def prop_bearer_header(rng):
+    """parse_bearer_header agrees with the Bearer grammar for any string and
+    never raises; every parse failure answers 401 at the HTTP boundary —
+    never 500, never a raise."""
+    client = _bearer_client()
+    secret = _bearer_state["secret"]
+    corpus = list(BEARER_BAD)
+    for _ in range(RUNS // 2):
+        corpus.append("".join(
+            chr(rng.choice([rng.randint(1, 0xD7FF),
+                            rng.randint(0xE000, 0x10FFFF)]))
+            for _ in range(rng.randint(0, 40))))
+    bad = []
+    rejected = []  # values the parser refuses, replayed over HTTP below
+    for value in corpus:
+        try:
+            parsed = accounts.parse_bearer_header(value)
+        except Exception as exc:
+            bad.append(("raise", repr(value)[:40], type(exc).__name__))
+            continue
+        expected = _ref_bearer(value)
+        if parsed is None and expected is None:
+            rejected.append(value)
+            continue
+        if (parsed is None) != (expected is None):
+            bad.append(("disagree", repr(value)[:40], repr(parsed)))
+        elif parsed != expected:
+            bad.append(("token mismatch", repr(value)[:40], repr(parsed)))
+    # The HTTP half: RUNS//2 round-trips, fixed counterexamples first.
+    for value in rejected[:RUNS // 2]:
+        if value == secret:
+            continue  # the live credential alone may answer 200
+        try:
+            response = client.get("/api/entries", HTTP_AUTHORIZATION=value)
+        except Exception as exc:
+            # DEBUG mode re-raises view crashes; a crash is never a 401.
+            bad.append(("view raised", repr(value)[:40], type(exc).__name__))
+            continue
+        if response.status_code != 401:
+            bad.append(("status", repr(value)[:40], response.status_code,
+                        response.content[:80]))
+    assert not bad, f"({len(bad)} violations) {bad[:3]}"
+
+
 # ---------------------------------------------- 10. network._bounded_read
 
 class _StagedResp:
@@ -1426,6 +1513,7 @@ PROPERTIES = [
     ("profile_url_fixed_point", prop_profile_url_fixed_point),
     ("list_profile_posts", prop_list_profile_posts),
     ("feed", prop_feed),
+    ("bearer_header", prop_bearer_header),
     ("bounded_read", prop_bounded_read),
 ]
 

@@ -1,0 +1,120 @@
+# Spec: personal API keys
+
+Task CLIP-354. A signed-in user creates an API key in Settings and gives it
+to an agent. The agent reads (or, with a higher level, adds captures to) the
+collections the user selected, without the user's password and without a
+login session. No new dependency: Django, `hashlib` and `secrets` are enough.
+
+## Behavior
+
+- Model `clipshelf.models.ApiKey` (migration `0012_apikey`): `user`,
+  `name` (1-100 chars), `key_hash` (unique SHA-256 hex of the raw secret),
+  `prefix` (the first 14 characters, for recognition), `access`
+  (`read` default / `read_add`), `all_collections` (bool, default True),
+  `collections` (M2M, used when `all_collections` is False), `created_at`,
+  `last_used_at` (null until first use), `expires_on` (optional date). The
+  raw secret is never stored; `clips_` + `secrets.token_urlsafe(32)`
+  (256 bits) so secret scanners can find the prefix.
+- Endpoints (cookie session only, `@api` wrapper, CSRF unchanged):
+  - `GET /api/keys` — list own keys: id, name, prefix, access,
+    all_collections, collections, created_at, last_used_at, expires_on.
+    Never the hash, never the secret.
+  - `POST /api/keys` — create. Body: name, access, all_collections,
+    collection_ids (when not all), optional expires_on `YYYY-MM-DD`,
+    optional reauth_password. Needs recent reauthentication
+    (`accounts.require_reauth`, the admin-API contract: 403
+    `reauthentication_required` first, then reauth_password). 201 returns
+    `{key, secret}`; the secret is shown one time.
+  - `DELETE /api/keys/<uuid>` — revoke: delete the row at once; the next
+    request fails with 401. Unknown id: 404.
+- Authentication: `Authorization: Bearer <key>` on any request. A key
+  request uses no cookie and no session token, and never falls back to
+  either. Invalid, expired, revoked or unknown key: 401 `unauthenticated`.
+  A permitted key on a route outside the allowlist (or below its access
+  level): 403 `forbidden`. Neither answer reveals whether a collection or
+  an entry exists. Collection B and an unknown id both answer 404.
+- Allowlist (deny by default; `accounts.API_KEY_ALLOWLIST`, keyed by the
+  resolved view-function name and method): `GET api_collections`,
+  `api_entries`, `api_entry`, `api_asset` need `read`; `POST api_captures`
+  needs `read_add`. A test walks every URL pattern and proves each route off
+  the list refuses a key. No key can delete, manage members, change
+  settings, manage keys, or reach an admin route, also with an admin owner.
+- Collection scope: the effective access is the key's stored scope
+  intersected with the owner's live membership, enforced in
+  `services.accessible_collections(user, api_key=None)` and the entry and
+  asset lookups — not re-implemented per view. A lost membership ends the
+  access at once. Key captures (`accept_capture(..., api_key=...)`) never
+  fall back to another collection: a destination outside the scope answers
+  404, like a read of a collection the key does not cover.
+- Rate limits: the per-user budgets (capture POST, retry, import, follow,
+  invite, tag suggestion) apply to key requests unchanged, because the
+  budget keys on the owner. Failed key attempts (malformed header, unknown,
+  expired, revoked, disabled owner, unverified owner) spend a per-address
+  budget, `accounts.API_KEY_FAIL_RATE = "30/h"` (allauth per-IP rate, GETs
+  count), checked with a dry run first so a successful key request never
+  spends it.
+- `last_used_at` updates on every allowlisted key request.
+- Lifecycle: account disable (admin `user_status`) deletes the account's
+  keys; a password reset or change (allauth `password_reset` /
+  `password_changed` signals) deletes them; `restore` deletes every
+  `clipshelf_apikey` row in the staged copy, like `django_session`.
+  Re-enabling an account does not bring keys back.
+- Logging: the raw secret never reaches access logs, errors, job records or
+  the browser console. A test captures all log records around a successful
+  and a failed key request and asserts the secret is absent.
+
+## Boundaries and error cases
+
+- Malformed `Authorization` header (wrong scheme, empty credential, extra
+  parts): 401, never an exception; property-tested over arbitrary strings.
+- `POST /api/keys` validation: name 1-100 chars, `access` in choices, a
+  non-all scope needs at least one collection the owner can access (400
+  otherwise), `expires_on` must parse as `YYYY-MM-DD` (400 otherwise).
+- A disabled or unverified owner, an expired or revoked key: 401.
+- Unknown key id on revoke: 404. Revoke of another user's key: 404.
+
+## Acceptance checks
+
+- A read key for collection A lists and searches A, opens an entry and its
+  asset, and gets 404 for collection B and for an unknown id.
+- A read key gets 403 for `POST /api/captures`; a `read_add` key captures
+  into A and gets 404 for B.
+- Refusals for delete, members, settings, admin and key routes, also with
+  an admin owner.
+- After revoke, expiry, account disable, password change, restore, and
+  removal from the collection, the next request fails.
+- The stored row holds no secret; a log capture of a full request and of a
+  failed request holds no secret.
+- Existing browser and Android sign-in behave as before (the Android app
+  sends `X-Session-Token` and no `Authorization` header).
+- The header parser property: any malformed header gives 401 and never an
+  exception.
+
+## Non-goals
+
+OAuth, an MCP server, webhooks, instance-wide keys, per-tag permissions,
+API keys in the Android app, per-address environment configuration of the
+fail budget (a module constant, documented in the user docs).
+
+## Detailed Implementation Plan
+
+- `clipshelf/models.py`: `ApiKey` + `new_secret` / `hash_secret`.
+- `clipshelf/migrations/0012_apikey.py`: schema.
+- `clipshelf/accounts.py`: `parse_bearer_header`, `_api_key_auth`,
+  `API_KEY_ALLOWLIST`, `_api_key_route_allowed`, `require_reauth` (moved
+  from `admin_views._require_reauth`), `api_auth` sets `request.api_key`,
+  `api_guard` enforces the allowlist + `last_used_at`, `api_csrf` skips the
+  cookie-origin checks when an `Authorization` header is present (only
+  scripted same-origin requests can set it; the key must still validate).
+- `clipshelf/services.py`: `accessible_collections`, `can_write`,
+  `destination_for`, `accept_capture` take `api_key=None`.
+- `clipshelf/views.py`: scope the allowlisted reads, key endpoints, routes.
+- `clipshelf/admin_views.py`: disable deletes keys; `require_reauth` import.
+- `clipshelf/project/signals.py`: password signals delete keys.
+- `clipshelf/management/commands/restore.py`: wipe `clipshelf_apikey`.
+- `clipshelf/static/clipshelf/panels.js`: Settings "API keys" panel
+  (create/list/revoke, one-time secret display), per DESIGN.md and
+  ACCESSIBILITY.md.
+- `docs/how-it-works.md`: "Give an agent access".
+- Tests: `test_library.py` (access, deny walk, lifecycle, logging),
+  `test_properties.py` (bearer parser), `test_restore.py` (keys wiped).

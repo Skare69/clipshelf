@@ -1,7 +1,7 @@
 /* clipshelf web app — library, inbox, collections, settings panels. */
 "use strict";
 
-import { $, FALLBACK, ICONS, S, api, banner, captureActive, captureBad, catsFresh, closeDialog, confirmDialog, copyBtn, csrf, el, fmtDate, fmtWhen, hideBanner, hostOf, icon, note, onAuthLoss, onEnter, out, refreshMe, safeUrl, setView, shortHost, toast, uuid, vhead } from "./core.js";
+import { $, FALLBACK, ICONS, S, api, banner, captureActive, captureBad, catsFresh, closeDialog, confirmDialog, copyBtn, csrf, el, fmtDate, fmtWhen, hideBanner, hostOf, icon, note, onAuthLoss, onEnter, out, refreshMe, safeUrl, sensitive, setView, shortHost, toast, uuid, vhead } from "./core.js";
 
 /* ---------- shared view pieces ---------- */
 const qInput = $("#q"), qClear = $("#qclear");
@@ -972,7 +972,7 @@ function renderSettings() {
       el("a", { class: "btn", href: "/accounts/email/" }, "Email addresses"),
       el("a", { class: "btn", href: "/accounts/password/change/" }, "Change password"),
       logoutForm));
-  out.replaceChildren(form, followedSourcesPanel(), account);
+  out.replaceChildren(form, apiKeysPanel(), followedSourcesPanel(), account);
   renderToc();
 }
 

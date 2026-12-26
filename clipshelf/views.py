@@ -12,6 +12,7 @@ import re
 import secrets
 import threading
 import uuid as uuid_mod
+from datetime import date
 from functools import wraps
 from pathlib import Path
 
@@ -45,6 +46,7 @@ from clipshelf import (
     accounts, acquisition, asset_files, follows, imports, interpretation, services,
 )
 from clipshelf.models import (
+    ApiKey,
     Asset,
     Capture,
     Collection,
@@ -104,12 +106,12 @@ def _data_root():
     return os.path.realpath(settings.DATA_DIR)
 
 
-def _accessible_map(user):
-    return {str(c.id): c for c in services.accessible_collections(user)}
+def _accessible_map(user, api_key=None):
+    return {str(c.id): c for c in services.accessible_collections(user, api_key)}
 
 
-def _accessible_collection(user, collection_id):
-    col = _accessible_map(user).get(str(collection_id))
+def _accessible_collection(user, collection_id, api_key=None):
+    col = _accessible_map(user, api_key).get(str(collection_id))
     if col is None:
         raise Http404("collection not accessible")
     return col
@@ -277,7 +279,8 @@ def api_collections(request):
             {
                 "collections": [
                     _collection_json(c, user)
-                    for c in services.accessible_collections(user)
+                    for c in services.accessible_collections(
+                        user, getattr(request, "api_key", None))
                 ]
             }
         )
@@ -504,12 +507,14 @@ def api_settings(request):
 # --- library -----------------------------------------------------------------
 
 
-def _entry_or_404(user, entry_id):
+def _entry_or_404(user, entry_id, api_key=None):
     try:
         entry = Entry.objects.select_related("collection").get(id=entry_id)
     except (Entry.DoesNotExist, ValueError, ValidationError):
         raise Http404("no such entry")
-    if not services.accessible_collections(user).filter(id=entry.collection_id).exists():
+    if not services.accessible_collections(user, api_key).filter(
+        id=entry.collection_id
+    ).exists():
         raise Http404("no such entry")
     return entry
 
@@ -537,7 +542,15 @@ def _entry_filters(entries, params):
 @require_GET
 def api_entries(request):
     user = request.user
-    accessible = list(services.accessible_collections(user))
+    key = getattr(request, "api_key", None)
+    # The collection filter validates before the empty-scope shortcut: a key
+    # whose scope is empty must still answer the neutral 404 for a
+    # collection_id it does not cover, never a 200 empty page.
+    collection_id = request.GET.get("collection_id")
+    collection = (
+        _accessible_collection(user, collection_id, key) if collection_id else None
+    )
+    accessible = list(services.accessible_collections(user, key))
     if not accessible:
         return JsonResponse({"entries": [], "count": 0})
     qs = Entry.objects.filter(collection__in=accessible)
@@ -546,9 +559,7 @@ def api_entries(request):
         if kind not in ("link", "prompt"):
             raise ApiError(400, detail="kind must be link or prompt")
         qs = qs.filter(kind=kind)
-    collection_id = request.GET.get("collection_id")
-    if collection_id:
-        collection = _accessible_collection(user, collection_id)
+    if collection is not None:
         qs = qs.filter(collection=collection)
     # ponytail: serialize-then-filter is O(collection) per request; fine at
     # personal-library scale, move filtering into core services if it grows.
@@ -591,7 +602,7 @@ def api_entries(request):
 @require_http_methods(["GET", "DELETE"])
 def api_entry(request, entry_id):
     user = request.user
-    entry = _entry_or_404(user, entry_id)
+    entry = _entry_or_404(user, entry_id, getattr(request, "api_key", None))
     if request.method == "DELETE":
         services.remove_entry(user, entry)
         return JsonResponse({"removed": True})
@@ -628,7 +639,9 @@ def api_asset(request, asset_id):
         raise Http404("no such asset")
     # Membership plus a remaining contribution in the snapshot collection
     # referencing this job — a hash/path alone is never a credential.
-    if not services.accessible_collections(user).filter(id=asset.collection_id).exists():
+    if not services.accessible_collections(
+        user, getattr(request, "api_key", None)
+    ).filter(id=asset.collection_id).exists():
         raise Http404("no such asset")
     if not Contribution.objects.filter(
         entry__collection_id=asset.collection_id, job_id=asset.job_id
@@ -731,6 +744,7 @@ def api_captures(request):
             str(request_id),
             body.get("text"),
             collection_id,
+            api_key=getattr(request, "api_key", None),
         )
     except ValidationError as exc:
         if getattr(exc, "code", None) == "oversized":
@@ -793,6 +807,112 @@ def api_job_retry(request, job_id):
         except ValueError:
             raise ApiError(409, detail="job is already queued or running")
     return JsonResponse({"job": _job_json(current)})
+
+
+# --- personal API keys ---------------------------------------------------------
+
+
+def _api_key_json(key):
+    """Wire shape of one key: never key_hash, never the raw secret."""
+    return {
+        "id": str(key.id),
+        "name": key.name,
+        "prefix": key.prefix,
+        "access": key.access,
+        "all_collections": key.all_collections,
+        "collections": [
+            {"id": str(c.id), "name": c.name} for c in key.collections.all()
+        ],
+        "created_at": key.created_at.isoformat(),
+        "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+        "expires_on": key.expires_on.isoformat() if key.expires_on else None,
+    }
+
+
+@api
+@require_http_methods(["GET", "POST"])
+def api_keys(request):
+    user = request.user
+    if request.method == "GET":
+        keys = (
+            ApiKey.objects.filter(user=user)
+            .prefetch_related("collections")
+            .order_by("-created_at")
+        )
+        return JsonResponse({"keys": [_api_key_json(k) for k in keys]})
+
+    # Creating a credential is a sensitive action: recent framework
+    # reauthentication, or the account password in reauth_password, before
+    # any validation result or row leaks.
+    body = json_body(request)
+    accounts.require_reauth(request, body)
+
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 100:
+        raise ApiError(400, detail="name must be 1-100 characters")
+    access = body.get("access")
+    if access is None:
+        access = ApiKey.Access.READ
+    if access not in ApiKey.Access.values:
+        raise ApiError(400, detail="access must be read or read_add")
+    raw_all = body.get("all_collections")
+    raw_ids = body.get("collection_ids")
+    if isinstance(raw_all, bool):
+        all_collections = raw_all
+    else:
+        # Presence of collection_ids implies a scoped key.
+        all_collections = not raw_ids
+    ids = []
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list):
+            raise ApiError(400, detail="collection_ids must be a list")
+        for item in raw_ids:
+            try:
+                ids.append(uuid_mod.UUID(str(item)))
+            except (ValueError, TypeError, AttributeError):
+                raise ApiError(400, detail="collection_ids must be UUIDs")
+        ids = list(dict.fromkeys(ids))
+    expires_on = None
+    if body.get("expires_on") not in (None, ""):
+        try:
+            expires_on = date.fromisoformat(str(body["expires_on"]))
+        except ValueError:
+            raise ApiError(400, detail="expires_on must be a date (YYYY-MM-DD)")
+    if not all_collections:
+        if not ids:
+            raise ApiError(
+                400, detail="collection_ids must name at least one collection")
+        if not services.accessible_collections(user).filter(id__in=ids).exists():
+            raise ApiError(
+                400, detail="collection_ids must include an accessible collection")
+
+    # The raw secret is returned exactly once, in this response; only its
+    # hash and its display prefix are ever stored.
+    secret = ApiKey.new_secret()
+    with transaction.atomic():
+        key = ApiKey.objects.create(
+            user=user,
+            name=name,
+            access=access,
+            all_collections=all_collections,
+            key_hash=ApiKey.hash_secret(secret),
+            prefix=secret[:14],
+            expires_on=expires_on,
+        )
+        if ids:
+            key.collections.set(ids)
+    return JsonResponse({"key": _api_key_json(key), "secret": secret}, status=201)
+
+
+@api
+@require_http_methods(["DELETE"])
+def api_key_detail(request, key_id):
+    user = request.user
+    key = ApiKey.objects.filter(id=key_id, user=user).first()
+    if key is None:
+        raise Http404("no such key")
+    key.delete()
+    return JsonResponse({"removed": True})
 
 
 # --- browser tiktok.json import ------------------------------------------------

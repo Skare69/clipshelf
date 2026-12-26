@@ -245,6 +245,52 @@ When an admin disables an account (`clipshelf/admin_views.py` `user_status`), tw
 
 A disabled, perhaps compromised, account cannot admit anyone through a link that it sent earlier. When the account is enabled again, these invitations stay expired. To admit the same person, an active admin issues a new invitation.
 
+## Give an agent access
+
+A personal API key gives an agent read access to your library, or with the
+higher level also the right to add captures, without your password and
+without a browser session. You create one in **Settings → API keys** with:
+
+- a name,
+- an access level: Read, or Read and add (Read and add also allows
+  `POST /api/captures` into the selected collections),
+- the collections: one or more of yours, or all of them,
+- an optional expiry date.
+
+Creating and revoking a key need your signed-in session. Creating additionally
+asks for your password (recent reauthentication). The secret is shown one time
+at creation and stored only as a hash. The visible prefix starts with
+`clips_`, so secret scanners can find it.
+
+The client sends `Authorization: Bearer <key>`. A key request carries no
+cookie and no session token, and the server does not accept either instead
+of the key.
+
+```sh
+export CLIPSHELF_KEY=clips_…        # from Settings → API keys; shown once
+curl -s -H "Authorization: Bearer $CLIPSHELF_KEY" \
+     "http://nas.example:8000/api/entries?q=paper&limit=10"
+```
+
+A key can reach the collection list, the entry list and search
+(`/api/entries` with `q`, `kind`, `cat`, `tag`, `collection_id`, `sort`,
+`limit`, `offset`), single entries, assets, and — only with Read and add —
+captures. Everything else (delete, members, settings, admin, key management)
+answers 403. Collections outside the key's scope answer 404, the same as
+unknown ids.
+
+The effective access is always the key's scope intersected with your current
+membership. Leaving a collection ends the key's access to it at once.
+
+Revoking a key works at once. A disabled account, a password reset and a
+restore of a backup end all keys of the account.
+
+The per-user rate budgets apply to key requests. Failed key attempts (a
+malformed header, an unknown, expired or revoked key, a disabled owner) are
+limited per address.
+
+Send the key only over HTTPS or a trusted network.
+
 ## Migrating an existing `library.json`
 
 From the running app, an old `library.json` goes through the import section of

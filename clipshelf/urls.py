@@ -26,6 +26,8 @@ urlpatterns = [
         views.api_collection_invitations,
     ),
     path("api/settings", views.api_settings),
+    path("api/keys", views.api_keys),
+    path("api/keys/<uuid:key_id>", views.api_key_detail),
     path("api/entries", views.api_entries),
     path("api/entries/<uuid:entry_id>", views.api_entry),
     path("api/assets/<uuid:asset_id>", views.api_asset),

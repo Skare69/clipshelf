@@ -1,9 +1,12 @@
 """Core Clipshelf domain models (rev. 3).
 
 Accounts, collections, captures, jobs, entries, contributions, scoped history,
-retained assets, server settings, invitations, and import records. All
-authorization lives in clipshelf.services; models stay plain persistence.
+retained assets, server settings, invitations, personal API keys, and import
+records. All authorization lives in clipshelf.services; models stay plain
+persistence.
 """
+import hashlib
+import secrets
 import uuid
 from datetime import timedelta
 
@@ -750,3 +753,48 @@ class SeenPost(models.Model):
 
     def __str__(self):
         return f"{self.source_id}:{self.post_id}"
+
+
+API_KEY_PREFIX = "clips_"
+
+
+class ApiKey(models.Model):
+    """A personal key an agent presents as ``Authorization: Bearer <secret>``.
+
+    Only the SHA-256 hash is stored, like invitation tokens: a stolen
+    database copy cannot hand out usable secrets, and revocation is a plain
+    row delete. The prefix (the secret's first characters) lets secret
+    scanners and the owner recognize a listed or leaked key without anyone
+    ever holding the secret itself. Authorization is deny by default: the
+    allowlist in clipshelf.accounts decides every route a key may reach.
+    """
+
+    class Access(models.TextChoices):
+        READ = "read", "Read"
+        READ_ADD = "read_add", "Read and add"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="api_keys")
+    name = models.CharField(max_length=100)
+    key_hash = models.CharField(max_length=64, unique=True)
+    prefix = models.CharField(max_length=16)
+    access = models.CharField(max_length=16, choices=Access.choices, default=Access.READ)
+    all_collections = models.BooleanField(default=True)
+    collections = models.ManyToManyField(Collection, blank=True, related_name="api_keys")
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    expires_on = models.DateField(null=True, blank=True)
+
+    @staticmethod
+    def new_secret() -> str:
+        # 256 bits of urlsafe entropy behind the scannable prefix. The raw
+        # value is shown once at creation and never stored.
+        return API_KEY_PREFIX + secrets.token_urlsafe(32)
+
+    @staticmethod
+    def hash_secret(raw: str) -> str:
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def __str__(self):
+        # Only prefix and owner: the hash never reaches logs or reprs.
+        return f"{self.prefix}… for {self.user_id}"

@@ -29,7 +29,7 @@ from django.http import (
 from django.http.multipartparser import MultiPartParserError, RequestDataTooBig
 from django.middleware.csrf import CsrfViewMiddleware
 from django.shortcuts import redirect, render
-from django.urls import include, path, reverse
+from django.urls import Resolver404, include, path, resolve, reverse
 from django.utils import timezone
 from django.utils.http import urlencode
 from django.utils.translation import gettext_lazy as _
@@ -40,15 +40,24 @@ from urllib.parse import urlsplit, urlunsplit
 from allauth.account import app_settings as account_settings
 from allauth.account.adapter import DefaultAccountAdapter, get_adapter
 from allauth.account.forms import SignupForm
-from allauth.account.internal.flows.login import AUTHENTICATION_METHODS_SESSION_KEY
+from allauth.account.internal.flows.login import (
+    AUTHENTICATION_METHODS_SESSION_KEY,
+    record_authentication,
+)
 from allauth.account.urls import urlpatterns as allauth_account_urlpatterns
 from allauth.account.models import EmailAddress
 from allauth.headless import app_settings as headless_settings
 from allauth.headless.constants import Client
 from allauth.core import context as allauth_context
+# Two allauth rate limiters: the internal module takes the limit explicitly
+# (api-key fail budget, like the per-user budgets in views.py); the account
+# wrapper keeps require_reauth on allauth's own "reauthenticate" setting,
+# exactly as admin_views ran it before the helper moved here.
+from allauth.core import ratelimit as account_ratelimit
+from allauth.core.internal import ratelimit
 
 from clipshelf.api import ApiError, json_error, vmessage
-from clipshelf.models import CollectionInvitation, Invitation, Membership
+from clipshelf.models import ApiKey, CollectionInvitation, Invitation, Membership
 
 logger = logging.getLogger(__name__)
 
@@ -501,8 +510,122 @@ def collection_invite_view(request, token):
     return render(request, "clipshelf/invitation.html")
 
 
+# Failed API-key attempts (malformed header, unknown or revoked key, past
+# expiry, inactive or unverified owner) spend a per-address budget, so
+# probing keys costs like password guessing. Two-part rate form: allauth
+# keys it per address. limit_get=True because failed GETs count too.
+API_KEY_FAIL_RATE = "30/h"
+
+# Rank per access level: a key may act only when its rank covers the
+# route's requirement.
+_API_KEY_ACCESS_RANK = {
+    ApiKey.Access.READ: 0,
+    ApiKey.Access.READ_ADD: 1,
+}
+
+# Deny by default, keyed by the resolved view-function name and method: a
+# key reaches only the library reads (and capture POSTs at read_add).
+# Everything else — deletes, members, settings, key management, admin
+# routes — answers 403 before the view runs, also for an admin's key.
+API_KEY_ALLOWLIST = {
+    "api_collections": {"GET": ApiKey.Access.READ},
+    "api_entries": {"GET": ApiKey.Access.READ},
+    "api_entry": {"GET": ApiKey.Access.READ},
+    "api_asset": {"GET": ApiKey.Access.READ},
+    "api_captures": {"POST": ApiKey.Access.READ_ADD},
+}
+
+
+def parse_bearer_header(value: str | None) -> str | None:
+    """Return the credential of a well-formed ``Bearer <token>`` header.
+
+    Total and pure: any input answers either the token or None, never an
+    exception. Optional surrounding whitespace is field-value padding (OWS),
+    the scheme is case-insensitive, the separator is one or more spaces or
+    tabs (HTTP header whitespace only — any other Unicode whitespace is
+    malformed), and the token itself holds no whitespace.
+    """
+    if value is None:
+        return None
+    match = re.fullmatch(r"(\S+)[ \t]+(\S+)", value.strip())
+    if match is None or match.group(1).lower() != "bearer":
+        return None
+    return match.group(2)
+
+
+def _api_key_budget_free(request) -> bool:
+    """True when one more failed key attempt fits the per-address budget.
+
+    The dry run reserves nothing: a valid key request never spends the
+    budget, so the check can never block a first attempt.
+    """
+    return (
+        ratelimit.consume(
+            request,
+            app="clipshelf",
+            action="api_key_fail",
+            config={"api_key_fail": API_KEY_FAIL_RATE},
+            limit_get=True,
+            dry_run=True,
+        )
+        is not None
+    )
+
+
+def _spend_api_key_fail_budget(request) -> None:
+    """Record one failed key attempt; callers raise PermissionDenied after."""
+    ratelimit.consume(
+        request,
+        app="clipshelf",
+        action="api_key_fail",
+        config={"api_key_fail": API_KEY_FAIL_RATE},
+        limit_get=True,
+    )
+
+
+def _api_key_user(request):
+    """Resolve the Bearer credential to a valid ApiKey row, or fail closed.
+
+    Every failure cause answers the same PermissionDenied after spending
+    the budget, so no response reveals which check failed.
+    """
+    raw = parse_bearer_header(request.headers.get("Authorization"))
+    if raw is None:
+        # Malformed headers are free to make; charge them too, or an
+        # unauthenticated prober pays nothing for the flood.
+        _spend_api_key_fail_budget(request)
+        raise PermissionDenied
+    key = (
+        ApiKey.objects.filter(key_hash=ApiKey.hash_secret(raw))
+        .select_related("user")
+        .first()
+    )
+    if key is not None:
+        live_owner = key.user.is_active and EmailAddress.objects.filter(
+            user=key.user, email__iexact=key.user.email, verified=True
+        ).exists()
+        unexpired = key.expires_on is None or key.expires_on >= timezone.localdate()
+        if live_owner and unexpired:
+            return key
+    _spend_api_key_fail_budget(request)
+    raise PermissionDenied
+
+
+def _api_key_route_allowed(request, api_key) -> bool:
+    """Deny by default: True only when this route and method are allowlisted
+    for keys and the key's access level covers the requirement."""
+    try:
+        view_name = getattr(resolve(request.path).func, "__name__", None)
+    except Resolver404:
+        return False
+    needed = API_KEY_ALLOWLIST.get(view_name, {}).get(request.method)
+    if needed is None:
+        return False
+    return _API_KEY_ACCESS_RANK[api_key.access] >= _API_KEY_ACCESS_RANK[needed]
+
+
 def api_auth(request):
-    """Return (user, token_session) for this request.
+    """Return (user, token_session) for this request, and set request.api_key.
 
     Requests carrying X-Session-Token authenticate exclusively through the
     allauth session-token strategy (session-key token) plus Django's own
@@ -510,12 +633,31 @@ def api_auth(request):
     secrets); a missing or invalid token never falls back to the browser
     cookie session. Raises PermissionDenied when unauthenticated.
 
-    token_session is the session the token names, or None for cookie
-    sessions. Callers that keep allauth bookkeeping for token clients
+    Requests carrying an Authorization header authenticate exclusively as
+    an API key (Bearer scheme, clipshelf.models.ApiKey): no cookie and no
+    session token is read, and any failure — malformed header, unknown or
+    revoked key, past expiry, inactive or unverified owner — raises
+    PermissionDenied after spending the per-address fail budget
+    (API_KEY_FAIL_RATE). On success request.api_key holds the ApiKey row,
+    token_session is None, and api_guard still enforces the route
+    allowlist (API_KEY_ALLOWLIST) before the view runs.
+
+    token_session is the session the token names, or None for cookie and
+    key sessions. Callers that keep allauth bookkeeping for token clients
     (admin reauthentication) run their view against it, then restore the
     original session so SessionMiddleware never leaks the token session as
     a Set-Cookie.
     """
+    request.api_key = None
+    if request.headers.get("authorization") is not None:
+        # Key-only path: an Authorization header never falls back to the
+        # cookie or session-token paths, so a bad key cannot ride ambient
+        # browser authority. Over budget refuses before spending, so the
+        # budget can never block a first attempt.
+        if not _api_key_budget_free(request):
+            raise PermissionDenied
+        request.api_key = _api_key_user(request)
+        return request.api_key.user, None
     strategy = headless_settings.TOKEN_STRATEGY
     session = None
     token = strategy.get_session_token(request)
@@ -641,11 +783,17 @@ def api_csrf(view_func):
     """Central CSRF entry for API views.
 
     Same-site defense runs on every deployment: a cookie request (no
-    X-Session-Token header) to an unsafe method must stay same-origin
-    (_same_origin_ok) and, when it carries a body, name application/json
-    or an api_multipart type (_body_type_ok); anything else answers 403
-    JSON. Token requests skip this; the header must be a valid session
-    token, enforced by api_auth.
+    X-Session-Token or Authorization header) to an unsafe method must stay
+    same-origin (_same_origin_ok) and, when it carries a body, name
+    application/json or an api_multipart type (_body_type_ok); anything
+    else answers 403 JSON. Token requests skip this; the header must be a
+    valid session token, enforced by api_auth.
+
+    A request with an Authorization header skips these checks too: no
+    browser form or no-cors fetch can set that header, and a cross-site
+    scripted request needed this origin's CORS approval to send it. The
+    skip grants nothing by itself — the credential must still validate in
+    api_auth, whose key path never reads cookies.
 
     On top, Django's maintained CSRF verification is opt-in
     (``CLIPSHELF_CSRF=1``): the default deployment is plain HTTP on a LAN
@@ -657,8 +805,10 @@ def api_csrf(view_func):
 
     @wraps(view_func)
     def wrapped(request, *args, **kwargs):
-        if request.method not in _SAFE_METHODS and not request.headers.get(
-            "x-session-token"
+        if (
+            request.method not in _SAFE_METHODS
+            and not request.headers.get("x-session-token")
+            and not request.headers.get("authorization")
         ):
             if not _same_origin_ok(request) or not _body_type_ok(request, view_func):
                 return JsonResponse({"detail": "CSRF verification failed."}, status=403)
@@ -679,6 +829,8 @@ def api_guard(request, run):
     run(user, token_session) returns the response. Auth runs before the
     caller's CSRF check (api_csrf), so unauthenticated requests answer 401
     and only authenticated unsafe requests ever reach CSRF verification.
+    API-key requests additionally pass the deny-by-default route allowlist
+    (_api_key_route_allowed) before the view runs.
     """
     try:
         user, token_session = api_auth(request)
@@ -686,24 +838,37 @@ def api_guard(request, run):
         response = json_error(401, detail="unauthenticated")
     else:
         request.user = user
-        try:
-            response = run(user, token_session)
-        except ApiError as exc:
-            response = exc.response
-        except ValidationError as exc:
-            conflict = getattr(exc, "code", None) == "conflict"
-            response = json_error(
-                409 if conflict else 400,
-                detail=vmessage(exc),
-            )
-        except PermissionDenied:
+        if request.api_key is not None and not _api_key_route_allowed(
+            request, request.api_key
+        ):
+            # One answer whether or not the resource exists: no probe
+            # learns which collection or entry a key may see.
             response = json_error(403, detail="forbidden")
-        except Http404:
-            response = json_error(404, detail="no such resource")
-        except MultiPartParserError:
-            response = json_error(400, detail="malformed multipart body")
-        except RequestDataTooBig:
-            response = json_error(413, detail="request body too large")
+        else:
+            if request.api_key is not None:
+                # Usage stamp only: .update() skips signals, and a concurrent
+                # revoke merely loses one write, it cannot revive the row.
+                ApiKey.objects.filter(pk=request.api_key.pk).update(
+                    last_used_at=timezone.now()
+                )
+            try:
+                response = run(user, token_session)
+            except ApiError as exc:
+                response = exc.response
+            except ValidationError as exc:
+                conflict = getattr(exc, "code", None) == "conflict"
+                response = json_error(
+                    409 if conflict else 400,
+                    detail=vmessage(exc),
+                )
+            except PermissionDenied:
+                response = json_error(403, detail="forbidden")
+            except Http404:
+                response = json_error(404, detail="no such resource")
+            except MultiPartParserError:
+                response = json_error(400, detail="malformed multipart body")
+            except RequestDataTooBig:
+                response = json_error(413, detail="request body too large")
     response["Cache-Control"] = "no-store"
     return response
 
@@ -717,6 +882,27 @@ def has_recent_reauthentication(request) -> bool:
         record.get("at", 0) >= now - timeout
         for record in request.session.get(AUTHENTICATION_METHODS_SESSION_KEY, [])
     )
+
+
+def require_reauth(request, body) -> None:
+    """Sensitive settings and admin actions need recent framework
+    reauthentication, or the user's current password in reauth_password."""
+    if has_recent_reauthentication(request):
+        return
+    password = body.get("reauth_password")
+    if password:
+        if not account_ratelimit.consume(
+            request, action="reauthenticate", user=request.user
+        ):
+            raise ApiError(429, detail="too_many_reauth_attempts")
+        if get_adapter(request).reauthenticate(request.user, password):
+            # Mirror allauth's own reauthentication bookkeeping so follow-up
+            # sensitive calls inside the timeout window need no password.
+            record_authentication(
+                request, request.user, method="password", reauthenticated=True
+            )
+            return
+    raise ApiError(403, detail="reauthentication_required")
 
 
 def _csrf_protect_allauth(patterns):

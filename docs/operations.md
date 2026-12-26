@@ -299,7 +299,8 @@ Restore itself expires every snapshot session and bumps every account's
 `session_version`. Cookies and API session tokens from before the restore
 never validate, and every user must log in again. Restore also expires every
 invitation link that the snapshot holds live: admin signup invitations and
-shared-collection invitation links.
+shared-collection invitation links. Restore removes every API key row from
+the restored database. Users create new API keys after a restore.
 
 A link revoked after the backup stays dead. Every link that was live at
 backup time is dead too. Send new invitations to anyone who still needs one.

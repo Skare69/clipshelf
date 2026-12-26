@@ -14,7 +14,9 @@ Revocation reconciliation: a snapshot predates every post-backup account
 disable, invitation revocation, and password change. Its django_session
 rows would revive pre-revocation browser cookies and X-Session-Token
 values. Restore bumps every session_version and drops every session row in
-the staged copy, so restored credentials cannot validate. The snapshot also
+the staged copy, so restored credentials cannot validate. It also holds
+every API key created before the backup, so restore drops every key row in
+the staged copy and users create new keys afterwards. The snapshot also
 holds every invitation link that was live at backup time, so a link revoked
 after the backup comes back live. Restore expires every still-live signup
 and collection invitation row in the staged copy, so no restored link
@@ -151,6 +153,12 @@ class Command(BaseCommand):
                     "session_version + 1")
                 if "django_session" in tables:
                     con.execute("DELETE FROM django_session")
+                # The snapshot also holds every API key created before the
+                # backup, and a key removed after it would revive (no
+                # tombstone, no session_version fold). Drop every row and
+                # let users create new keys after a restore.
+                if "clipshelf_apikey" in tables:
+                    con.execute("DELETE FROM clipshelf_apikey")
                 # The staged copy is raw SQLite, so stamp expiry exactly as
                 # this backend stores DateTimeField values: every liveness
                 # check compares expires_at strings.
@@ -212,12 +220,13 @@ class Command(BaseCommand):
             f"restored backup from {manifest.get('created_at', '?')} "
             f"(instance_id={instance_id}, counts={manifest.get('counts', {})})"))
         self.stdout.write(self.style.WARNING(
-            "snapshot sessions and live invitation links were expired and "
-            "every session_version was bumped; the snapshot's memberships, "
-            "account states and passwords came back as they were — re-apply "
-            "revocations made after the backup (removed members, disabled "
-            "accounts), re-invite, and reset passwords changed after the "
-            "backup before serving"))
+            "snapshot sessions and live invitation links were expired, "
+            "every session_version was bumped and every API key was "
+            "removed; the snapshot's memberships, account states and "
+            "passwords came back as they were — re-apply revocations made "
+            "after the backup (removed members, disabled accounts), "
+            "re-invite, reset passwords changed after the backup, and "
+            "re-create API keys before serving"))
         self.stdout.write(
             "set these environment/config values before serving if not already: "
             + (", ".join(secrets_needed) if secrets_needed else "(none recorded)"))
