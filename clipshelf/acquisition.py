@@ -21,6 +21,7 @@ import tempfile
 import time
 import urllib.parse
 
+from django.conf import settings
 from PIL import Image
 
 from clipshelf import network
@@ -70,9 +71,8 @@ class ImportBudgetExhausted(AcquisitionError):
 
 IMPORT_TIME_BUDGET = 30 * 60      # inline network work per import, seconds
 IMPORT_FETCH_BUDGET = 2000        # network fetches per import
-# Cumulative media bytes one import may stage (slides, videos, page bodies,
-# extractor output); CLIPSHELF_IMPORT_BUDGET_BYTES overrides the default.
-IMPORT_BUDGET_BYTES = int(os.environ.get("CLIPSHELF_IMPORT_BUDGET_BYTES") or (2 << 30))
+# The default byte allowance (CLIPSHELF_IMPORT_BUDGET_BYTES) is parsed in
+# clipshelf/project/settings.py, next to the other import ceilings.
 
 
 class ImportBudget:
@@ -85,7 +85,8 @@ class ImportBudget:
         self.left = IMPORT_FETCH_BUDGET if fetches is None else fetches
         self.deadline = time.monotonic() + (
             IMPORT_TIME_BUDGET if seconds is None else seconds)
-        self.left_bytes = IMPORT_BUDGET_BYTES if bytes is None else bytes
+        self.left_bytes = (
+            settings.CLIPSHELF_IMPORT_BUDGET_BYTES if bytes is None else bytes)
 
     def spend(self):
         """Charge one network fetch; raise once any bound is spent."""

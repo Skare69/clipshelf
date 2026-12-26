@@ -243,6 +243,12 @@ CLIPSHELF_MAX_IMPORT_BYTES = int(
 CLIPSHELF_MAX_IMPORT_STAGING_BYTES = int(
     os.environ.get("CLIPSHELF_MAX_IMPORT_STAGING_BYTES") or 1073741824
 )
+# Cumulative media bytes one import may stage (slides, videos, page bodies,
+# extractor output); acquisition.ImportBudget's default allowance. Blank
+# behaves as unset.
+CLIPSHELF_IMPORT_BUDGET_BYTES = int(
+    os.environ.get("CLIPSHELF_IMPORT_BUDGET_BYTES") or (2 << 30)
+)
 DATA_UPLOAD_MAX_MEMORY_SIZE = CLIPSHELF_MAX_IMPORT_BYTES
 FILE_UPLOAD_MAX_MEMORY_SIZE = CLIPSHELF_MAX_IMPORT_BYTES
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000

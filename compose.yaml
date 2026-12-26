@@ -30,7 +30,11 @@ x-app: &app
     CLIPSHELF_SECRET_KEY_FALLBACKS: ${CLIPSHELF_SECRET_KEY_FALLBACKS:-}
     CLIPSHELF_CSRF: ${CLIPSHELF_CSRF:-}
     CLIPSHELF_DEBUG: ${CLIPSHELF_DEBUG:-0}
+    # Import byte ceilings: upload body, retained staging spools per user,
+    # staged media bytes per import. Blank = code default.
     CLIPSHELF_MAX_IMPORT_BYTES: ${CLIPSHELF_MAX_IMPORT_BYTES:-}
+    CLIPSHELF_MAX_IMPORT_STAGING_BYTES: ${CLIPSHELF_MAX_IMPORT_STAGING_BYTES:-}
+    CLIPSHELF_IMPORT_BUDGET_BYTES: ${CLIPSHELF_IMPORT_BUDGET_BYTES:-}
     # Per-user request budgets, rate strings "count/period/user" (e.g.
     # 30/h/user): captures, "Try again" presses, imports, follows,
     # collection invites, tag suggestions. Blank = code default; an invalid

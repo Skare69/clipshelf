@@ -35,6 +35,10 @@ $PY test_extractor_group.py
 # Publish-tag regression: docker-publish derives tags from the validated
 # version, never the raw GITHUB_REF_NAME (v0.11.0 release-review finding).
 $PY test_workflow_tags.py
+# Docker pass-through pin: every variable the operator's env example
+# documents must reach the containers through compose.yaml (CLIP-361: the
+# two import ceilings were documented but never passed).
+$PY test_compose_env.py
 # JS regression checks pinning the v0.10.0 fixes, plus the mutation
 # harness's own target-confinement/sampling asserts.
 node test_dom_events.mjs

@@ -23,6 +23,21 @@ import clipshelf.interpretation as interp
 import clipshelf.network as net
 from PIL import Image
 
+# ImportBudget's default byte allowance lives in Django settings (parsed in
+# clipshelf/project/settings.py); the import tests below construct
+# ImportBudget() and override the setting, so Django must be up first (same
+# bootstrap as test_properties.py).
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "clipshelf.project.settings")
+os.environ.setdefault("CLIPSHELF_DATA_DIR",
+                      tempfile.mkdtemp(prefix="clipshelf-sources-"))
+os.environ.setdefault("CLIPSHELF_DEBUG", "1")
+
+import django
+
+django.setup()
+
+from django.conf import settings
+
 PUBLIC = "93.184.216.34"
 
 
@@ -778,7 +793,8 @@ def test_import_media_byte_budget(tmp):
     cap, allowance = 4 << 20, 10 << 20
     payload = png_bytes() + b"\0" * (cap - len(png_bytes()))
     real_fetch, real_cap, real_allowance = (
-        net.fetch_public, acq.IMPORT_MEDIA_MAX_BYTES, acq.IMPORT_BUDGET_BYTES)
+        net.fetch_public, acq.IMPORT_MEDIA_MAX_BYTES,
+        settings.CLIPSHELF_IMPORT_BUDGET_BYTES)
     fetched = []
 
     def fake_fetch(url, **kwargs):
@@ -786,7 +802,7 @@ def test_import_media_byte_budget(tmp):
         return {"url": url, "body": payload, "content_type": "image/png"}
 
     acq.IMPORT_MEDIA_MAX_BYTES = cap
-    acq.IMPORT_BUDGET_BYTES = allowance
+    settings.CLIPSHELF_IMPORT_BUDGET_BYTES = allowance
     net.fetch_public = fake_fetch
     try:
         items = [{"url": f"https://www.tiktok.com/@u/photo/{i}",
@@ -828,7 +844,7 @@ def test_import_media_byte_budget(tmp):
 
         # an interpreted item's inline page fetch charges the same allowance
         # (non-tiktok URL: the page path, not the extractor path)
-        acq.IMPORT_BUDGET_BYTES = 1 << 20
+        settings.CLIPSHELF_IMPORT_BUDGET_BYTES = 1 << 20
         fetched.clear()
         source = acq.import_export(
             [{"url": "https://www.example.com/page/budget",
@@ -841,7 +857,7 @@ def test_import_media_byte_budget(tmp):
     finally:
         net.fetch_public = real_fetch
         acq.IMPORT_MEDIA_MAX_BYTES = real_cap
-        acq.IMPORT_BUDGET_BYTES = real_allowance
+        settings.CLIPSHELF_IMPORT_BUDGET_BYTES = real_allowance
     print("import byte budget ok")
 
 
@@ -1388,9 +1404,6 @@ def test_verify_urls_splits_on_unicode_space():
 
 
 def test_screening_warning_projection():
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "clipshelf.project.settings")
-    import django
-    django.setup()
     from clipshelf.models import Job
 
     warning = "screening: suspicious content flagged; proceeding"
