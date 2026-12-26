@@ -1088,8 +1088,11 @@ def _ref_bearer(value):
 
 def prop_bearer_header(rng):
     """parse_bearer_header agrees with the Bearer grammar for any string and
-    never raises; every parse failure answers 401 at the HTTP boundary —
-    never 500, never a raise."""
+    never raises; for an unauthenticated client, every parse failure still
+    answers 401 at the HTTP boundary — never 500, never a raise. A
+    non-Bearer scheme reaches that 401 as an ignored header, a malformed
+    Bearer one through the key path (test_library.ProxyAuthHeaderTests
+    pins the logged-in cases)."""
     client = _bearer_client()
     secret = _bearer_state["secret"]
     corpus = list(BEARER_BAD)

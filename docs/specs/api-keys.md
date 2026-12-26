@@ -27,12 +27,18 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
     `{key, secret}`; the secret is shown one time.
   - `DELETE /api/keys/<uuid>` — revoke: delete the row at once; the next
     request fails with 401. Unknown id: 404.
-- Authentication: `Authorization: Bearer <key>` on any request. A key
-  request uses no cookie and no session token, and never falls back to
-  either. Invalid, expired, revoked or unknown key: 401 `unauthenticated`.
-  A permitted key on a route outside the allowlist (or below its access
-  level): 403 `forbidden`. Neither answer reveals whether a collection or
-  an entry exists. Collection B and an unknown id both answer 404.
+- Authentication: `Authorization: Bearer <key>` on any request. Only the
+  `Bearer` scheme (case-insensitive, one shared helper for the auth and
+  CSRF gates) enters the key path. A key request uses no cookie and no
+  session token, and never falls back to either. Invalid, expired, revoked
+  or unknown key: 401 `unauthenticated`. A permitted key on a route
+  outside the allowlist (or below its access level): 403 `forbidden`.
+  Neither answer reveals whether a collection or an entry exists.
+  Collection B and an unknown id both answer 404. An `Authorization`
+  header naming another scheme — a reverse proxy's forwarded `Basic`
+  credentials, for example — is not a key attempt: the header is ignored,
+  the cookie or session-token path decides, and the same-site checks
+  apply.
 - Allowlist (deny by default; `accounts.API_KEY_ALLOWLIST`, keyed by the
   resolved view-function name and method): `GET api_collections`,
   `api_entries`, `api_entry`, `api_asset` need `read`; `POST api_captures`
@@ -65,8 +71,12 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
 
 ## Boundaries and error cases
 
-- Malformed `Authorization` header (wrong scheme, empty credential, extra
-  parts): 401, never an exception; property-tested over arbitrary strings.
+- A header naming the `Bearer` scheme is a key attempt even when malformed
+  (no credential, extra parts): 401, never an exception; property-tested
+  over arbitrary strings. A header naming another scheme (`Basic`,
+  `Digest`, a bare scheme word) is not a key attempt: it is ignored, it
+  never spends the fail budget, and it never bypasses the same-site
+  checks.
 - `POST /api/keys` validation: name 1-100 chars, `access` in choices, a
   non-all scope needs at least one collection the owner can access (400
   otherwise), `expires_on` must parse as `YYYY-MM-DD` (400 otherwise).
@@ -87,8 +97,13 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   failed request holds no secret.
 - Existing browser and Android sign-in behave as before (the Android app
   sends `X-Session-Token` and no `Authorization` header).
-- The header parser property: any malformed header gives 401 and never an
-  exception.
+- The header parser property: for an unauthenticated client, any malformed
+  header gives 401 and never an exception.
+- A cookie-authenticated request carrying a proxy's `Authorization: Basic
+  ...` header answers 200 like the same request without the header; an
+  unsafe cross-origin request with that header answers 403; `Bearer
+  <invalid>` with a valid cookie answers 401; a Basic header never spends
+  the per-address fail budget.
 
 ## Non-goals
 
@@ -100,12 +115,15 @@ fail budget (a module constant, documented in the user docs).
 
 - `clipshelf/models.py`: `ApiKey` + `new_secret` / `hash_secret`.
 - `clipshelf/migrations/0012_apikey.py`: schema.
-- `clipshelf/accounts.py`: `parse_bearer_header`, `_api_key_auth`,
+- `clipshelf/accounts.py`: `parse_bearer_header`, `_is_bearer_auth`,
+  `_api_key_auth`,
   `API_KEY_ALLOWLIST`, `_api_key_route_allowed`, `require_reauth` (moved
   from `admin_views._require_reauth`), `api_auth` sets `request.api_key`,
   `api_guard` enforces the allowlist + `last_used_at`, `api_csrf` skips the
-  cookie-origin checks when an `Authorization` header is present (only
-  scripted same-origin requests can set it; the key must still validate).
+  cookie-origin checks when a Bearer `Authorization` header is present (a
+  form or a no-cors fetch cannot set a custom header; the key must still
+  validate; a non-Bearer header — cached Basic credentials, for example —
+  skips nothing). One shared helper names the Bearer path for both gates.
 - `clipshelf/services.py`: `accessible_collections`, `can_write`,
   `destination_for`, `accept_capture` take `api_key=None`.
 - `clipshelf/views.py`: scope the allowlisted reads, key endpoints, routes.

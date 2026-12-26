@@ -551,6 +551,25 @@ def parse_bearer_header(value: str | None) -> str | None:
     return match.group(2)
 
 
+def _is_bearer_auth(request) -> bool:
+    """True when the Authorization header names the Bearer scheme: this
+    request is an API-key attempt.
+
+    One helper serves api_auth and api_csrf so the two gates cannot
+    differ. The scheme compares case-insensitively (an HTTP auth-scheme
+    is case-insensitive); a malformed Bearer credential still counts as
+    an attempt and fails on the key path. Any other scheme — a reverse
+    proxy's forwarded Basic credentials, for example — is not a key
+    attempt: the header is ignored and the session-token or cookie path
+    decides.
+    """
+    value = request.headers.get("Authorization")
+    if value is None:
+        return False
+    parts = value.split(maxsplit=1)
+    return bool(parts) and parts[0].lower() == "bearer"
+
+
 def _spend_api_key_fail_budget(request) -> None:
     """Record one failed key attempt; callers raise PermissionDenied after.
 
@@ -624,16 +643,21 @@ def api_auth(request):
     secrets); a missing or invalid token never falls back to the browser
     cookie session. Raises PermissionDenied when unauthenticated.
 
-    Requests carrying an Authorization header authenticate exclusively as
-    an API key (Bearer scheme, clipshelf.models.ApiKey): no cookie and no
-    session token is read. A valid key authenticates regardless of the
-    per-address fail budget (API_KEY_FAIL_RATE): its secret carries 256
-    random bits, so the budget guards load, not guessing, and one client's
-    failed attempts never invalidate another client's key at the same
-    address. An invalid credential — malformed header, unknown or revoked
-    key, past expiry, inactive or unverified owner — spends the budget and
-    raises PermissionDenied, or ApiError(429) once the budget is gone. On
-    success request.api_key holds the ApiKey row,
+    Requests carrying a Bearer Authorization header authenticate
+    exclusively as an API key (clipshelf.models.ApiKey): no cookie and no
+    session token is read. _is_bearer_auth names the key path for this
+    check and api_csrf, so the gates cannot differ: a header naming
+    another scheme — a reverse proxy's forwarded Basic credentials, for
+    example — is not a key attempt; it is ignored and the session-token
+    or cookie path decides, with the api_csrf same-site checks in force.
+    A valid key authenticates regardless of the per-address fail budget
+    (API_KEY_FAIL_RATE): its secret carries 256 random bits, so the budget
+    guards load, not guessing, and one client's failed attempts never
+    invalidate another client's key at the same address. An invalid
+    credential — malformed credential, unknown or revoked key, past
+    expiry, inactive or unverified owner — spends the budget and raises
+    PermissionDenied, or ApiError(429) once the budget is gone. On success
+    request.api_key holds the ApiKey row,
     token_session is None, and api_guard still enforces the route
     allowlist (API_KEY_ALLOWLIST) before the view runs.
 
@@ -644,8 +668,8 @@ def api_auth(request):
     a Set-Cookie.
     """
     request.api_key = None
-    if request.headers.get("authorization") is not None:
-        # Key-only path: an Authorization header never falls back to the
+    if _is_bearer_auth(request):
+        # Key-only path: a Bearer attempt never falls back to the
         # cookie or session-token paths, so a bad key cannot ride ambient
         # browser authority. The budget never gates the lookup:
         # _api_key_user checks the key first, spends the budget only for
@@ -783,11 +807,15 @@ def api_csrf(view_func):
     else answers 403 JSON. Token requests skip this; the header must be a
     valid session token, enforced by api_auth.
 
-    A request with an Authorization header skips these checks too: no
-    browser form or no-cors fetch can set that header, and a cross-site
-    scripted request needed this origin's CORS approval to send it. The
-    skip grants nothing by itself — the credential must still validate in
-    api_auth, whose key path never reads cookies.
+    A request with a Bearer Authorization header skips these checks too:
+    no browser form or no-cors fetch can set a custom header, and a
+    cross-site scripted request needed this origin's CORS approval to
+    send it. The skip grants nothing by itself — the credential must
+    still validate in api_auth, whose key path never reads cookies. A
+    non-Bearer Authorization header skips nothing: browsers attach
+    cached Basic credentials (a reverse proxy's login, for example) to
+    their own cross-origin form posts, so such a request is a cookie
+    request and keeps the full checks.
 
     On top, Django's maintained CSRF verification is opt-in
     (``CLIPSHELF_CSRF=1``): the default deployment is plain HTTP on a LAN
@@ -802,7 +830,7 @@ def api_csrf(view_func):
         if (
             request.method not in _SAFE_METHODS
             and not request.headers.get("x-session-token")
-            and not request.headers.get("authorization")
+            and not _is_bearer_auth(request)
         ):
             if not _same_origin_ok(request) or not _body_type_ok(request, view_func):
                 return JsonResponse({"detail": "CSRF verification failed."}, status=403)

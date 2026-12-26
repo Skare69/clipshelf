@@ -320,6 +320,85 @@ class AuthenticationBoundaryTests(ApiTestCase):
         self.assertEqual(response.status_code, 401)
 
 
+class ProxyAuthHeaderTests(ApiTestCase):
+    """A reverse proxy forwards the browser's Authorization header, so a
+    signed-in browser sends `Authorization: Basic ...` with every /api
+    request. Only the Bearer scheme (one shared helper in api_auth and
+    api_csrf) is a key attempt: a Basic header rides the cookie session
+    with the full same-site checks and never spends the key fail budget,
+    while a Bearer attempt never falls back to the cookie."""
+
+    def setUp(self):
+        super().setUp()
+        # The api_key_fail budget counts in the process-local cache.
+        cache.clear()
+        _, self.secret = self._api_key(self.alice)
+
+    def test_proxy_basic_header_keeps_the_cookie_session(self):
+        client = self._login(self.alice)
+        self.assertEqual(client.get("/api/me").status_code, 200)
+        # Any non-Bearer scheme is ignored, whatever its case or shape.
+        for value in ("Basic YTpi", "basic YTpi", "Digest xyz", "Negotiate"):
+            response = client.get("/api/me", HTTP_AUTHORIZATION=value)
+            self.assertEqual(response.status_code, 200, value)
+
+    def test_unsafe_cross_origin_with_basic_header_is_403(self):
+        client = self._login(self.alice)
+        response = client.post(
+            "/api/collections",
+            data=json.dumps({"name": "Shop"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Basic YTpi",
+            HTTP_ORIGIN="https://evil.example",
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {"detail": "CSRF verification failed."})
+
+    def test_malformed_bearer_stays_on_the_key_path(self):
+        client = self._login(self.alice)
+        for value in ("Bearer", "bearer", "Bearer forged-key", "Bearer a b"):
+            response = client.get("/api/me", HTTP_AUTHORIZATION=value)
+            self.assertEqual(response.status_code, 401, value)
+            self.assertEqual(response.json()["detail"], "unauthenticated")
+
+    def test_lowercase_bearer_scheme_is_a_key_attempt(self):
+        response = Client().get(
+            "/api/collections", HTTP_AUTHORIZATION=f"bearer {self.secret}"
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_basic_header_never_spends_the_key_fail_budget(self):
+        keyed = Client()
+        auth = self._auth(self.secret)
+        with mock.patch.object(accounts, "API_KEY_FAIL_RATE", "2/h"):
+            # Sanity: bad Bearer attempts do spend. Two fill the 2/h
+            # budget, and a further bad key answers 429 over it.
+            for _ in range(2):
+                self.assertEqual(
+                    Client().get(
+                        "/api/me", HTTP_AUTHORIZATION="Bearer forged"
+                    ).status_code,
+                    401,
+                )
+            over = Client().get("/api/me", HTTP_AUTHORIZATION="Bearer forged")
+            self.assertEqual(over.status_code, 429)
+            self.assertEqual(
+                over.json(),
+                {"detail": "too many failed key attempts; try again soon"},
+            )
+            # A Basic header spends nothing: the budget stays free and the
+            # valid key still authenticates.
+            cache.clear()
+            for _ in range(3):
+                self.assertEqual(
+                    Client().get(
+                        "/api/me", HTTP_AUTHORIZATION="Basic YTpi"
+                    ).status_code,
+                    401,
+                )
+            self.assertEqual(keyed.get("/api/collections", **auth).status_code, 200)
+
+
 class ApiKeyAccessTests(ApiTestCase):
     """A Bearer key sees only its scoped slice of the owner's library, and
     every route off accounts.API_KEY_ALLOWLIST refuses it (403 forbidden) —

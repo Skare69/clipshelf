@@ -266,6 +266,11 @@ The client sends `Authorization: Bearer <key>`. A key request carries no
 cookie and no session token, and the server does not accept either instead
 of the key.
 
+If your reverse proxy protects clipshelf with HTTP Basic authentication,
+the browser sends `Authorization: Basic ...` with each request. The server
+uses only a `Bearer` header as a key attempt. It ignores every other
+scheme, so your signed-in session keeps working behind the proxy.
+
 ```sh
 export CLIPSHELF_KEY=clips_…        # from Settings → API keys; shown once
 curl -s -H "Authorization: Bearer $CLIPSHELF_KEY" \
