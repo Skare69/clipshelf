@@ -4,8 +4,10 @@ available_update() never blocks a page render: it answers from the in-memory
 cache and, when the cache is stale, starts one background check. A good answer
 is trusted for an hour. A failed check keeps the last good answer (none on a
 cold start: never a guessed update) and waits 60 s before github is asked
-again. The check is opt-in: with CLIPSHELF_UPDATE_CHECK unset no request
-leaves the server, and CLIPSHELF_UPDATE_CHECK=1 turns it on.
+again. The check runs by default (CLIP-374): an unset CLIPSHELF_UPDATE_CHECK,
+or the empty value compose.yaml passes through, lets the server ask github.
+CLIPSHELF_UPDATE_CHECK=0 turns it off, and any other value also keeps it off:
+an unrecognized value never enables egress.
 """
 import json
 import logging
@@ -42,7 +44,8 @@ def is_newer(latest, current):
 
 def available_update(current):
     """{"version", "url"} of a newer stable release, else None."""
-    if os.environ.get("CLIPSHELF_UPDATE_CHECK") != "1":
+    # on by default (CLIP-374); 0 or an unknown value keeps it off
+    if os.environ.get("CLIPSHELF_UPDATE_CHECK", "") not in ("", "1"):
         return None
     if not _NUMERIC.fullmatch(current):
         # is_newer() refuses a non-numeric current (dev, prerelease suffix),

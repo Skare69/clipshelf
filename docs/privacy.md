@@ -31,10 +31,10 @@
   material, to re-verify links after the first model call returns; an
   unreachable model endpoint costs no fetches. Only a capture
   that screening flags at the action level (steer at or above 0.70) skips
-  these fetches, and a lower review-level flag does not. The optional
-  release check, enabled with `CLIPSHELF_UPDATE_CHECK=1`, asks api.github.com
-  for the latest release when the version is numeric; a dev or prerelease
-  build never asks. A good
+  these fetches, and a lower review-level flag does not. The release check
+  asks api.github.com by default for the latest release when the version is
+  numeric; a dev or prerelease build never asks. Set
+  `CLIPSHELF_UPDATE_CHECK=0` to turn the check off. A good
   answer stops new requests for one hour; a failed check retries after 60
   seconds, so continued failures can ask several times in one hour. Each
   request shows the server IP and the time of the check to GitHub.
