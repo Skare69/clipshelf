@@ -523,17 +523,41 @@ def _entry_or_404(user, entry_id, api_key=None):
     return entry
 
 
+def _match_snippet(item, terms):
+    # snippet window: at most 80 chars before the earliest hit, 240 chars max;
+    # hit positions come from the lowered copy, the slice uses the original
+    # text; edges snap to word bounds so the window never opens mid-word.
+    for field in ("title", "desc", "summary", "text", "url"):
+        value = str(item.get(field) or "")
+        hay = value.lower()
+        hits = [pos for pos in (hay.find(term) for term in terms) if pos >= 0]
+        if hits:
+            start = max(0, min(hits) - 80)
+            if start:
+                bound = value.find(" ", start)
+                start = bound + 1 if bound != -1 else start
+            end = min(len(value), start + 240)
+            if end < len(value):
+                bound = value.rfind(" ", start, end)
+                end = bound if bound > start else end
+            return {"field": field, "text": value[start:end]}
+    return None
+
+
 def _entry_filters(entries, params):
     q = params.get("q", "").strip().lower()
     cat = params.get("cat", "").strip().lower()
     tag = params.get("tag", "").strip().lower()
+    terms = q.split()
     for item in entries:
-        if q:
+        item["snippet"] = None
+        if terms:
             hay = " ".join(
                 str(item.get(f) or "") for f in ("title", "desc", "summary", "text", "url")
             ).lower()
-            if q not in hay:
+            if any(term not in hay for term in terms):
                 continue
+            item["snippet"] = _match_snippet(item, terms)
         categories = [str(category).lower() for category in (item.get("cat") or [])]
         if cat and cat not in categories and not (cat == "other" and not categories):
             continue

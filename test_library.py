@@ -3125,6 +3125,110 @@ class EntryApiTests(ApiTestCase):
              "zulu prompt"],
         )
 
+    def test_multi_term_query_requires_every_term(self):
+        entry_a, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/deploy")
+        Contribution.objects.filter(entry=entry_a, user=self.alice).update(
+            data={"title": "django test suite guide"}
+        )
+        entry_b, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/rest")
+        Contribution.objects.filter(entry=entry_b, user=self.alice).update(
+            data={"title": "django rest basics"}
+        )
+        entry_c, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/fixtures")
+        Contribution.objects.filter(entry=entry_c, user=self.alice).update(
+            data={"title": "test fixtures guide"}
+        )
+        alice = self._login(self.alice)
+
+        def ids(response):
+            return {item["id"] for item in response.json()["entries"]}
+
+        self.assertEqual(
+            ids(alice.get("/api/entries", {"q": "django test"})), {str(entry_a.id)}
+        )
+        self.assertEqual(
+            ids(alice.get("/api/entries", {"q": "django"})),
+            {str(entry_a.id), str(entry_b.id)},
+        )
+        # matching stays case-insensitive across terms
+        self.assertEqual(
+            ids(alice.get("/api/entries", {"q": "Django Test"})), {str(entry_a.id)}
+        )
+
+    def test_snippet_names_the_field_and_windows_the_hit(self):
+        deep, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/deep-page")
+        Contribution.objects.filter(entry=deep, user=self.alice).update(
+            data={"title": "Django Testing", "text": "filler " * 300 + "needle at depth"}
+        )
+        titled, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/titled-page")
+        Contribution.objects.filter(entry=titled, user=self.alice).update(
+            data={"title": "Django Testing"}
+        )
+        alice = self._login(self.alice)
+
+        found = alice.get("/api/entries", {"q": "needle"}).json()["entries"][0]
+        snippet = found["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertIn("needle", snippet["text"])
+        self.assertLessEqual(len(snippet["text"]), 240)
+        # the window keeps leading context and never opens mid-word
+        self.assertTrue(snippet["text"].startswith("filler "))
+        # the window is bounded: it is not the whole 2100-char field
+        self.assertNotEqual(snippet["text"], "filler " * 300 + "needle at depth")
+
+        found = alice.get("/api/entries", {"q": "django testing"}).json()["entries"][0]
+        # the snippet slices the original text, not the lowered copy
+        self.assertEqual(found["snippet"]["text"], "Django Testing")
+
+    def test_snippet_covers_url_only_match(self):
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/postgres-handbook")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"title": "Cooking notes"}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": "postgres"})
+        found = response.json()["entries"][0]
+        self.assertEqual(found["snippet"]["field"], "url")
+        self.assertIn("postgres", found["snippet"]["text"])
+
+    def test_snippet_uses_first_matched_field_across_terms(self):
+        entry, _ = self._contribute(self.alice, self.alice_personal)
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"title": "Django guide", "desc": "test recipes"}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": "django test"})
+        found = response.json()["entries"][0]
+        self.assertEqual(found["id"], str(entry.id))
+        self.assertEqual(found["snippet"]["field"], "title")
+        self.assertIn("Django", found["snippet"]["text"])
+
+    def test_empty_or_absent_query_yields_null_snippets(self):
+        first, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/first-note")
+        Contribution.objects.filter(entry=first, user=self.alice).update(
+            data={"title": "alpha note"}
+        )
+        second, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/second-note")
+        Contribution.objects.filter(entry=second, user=self.alice).update(
+            data={"title": "beta note"}
+        )
+        alice = self._login(self.alice)
+        for response in (
+            alice.get("/api/entries"),
+            alice.get("/api/entries", {"q": ""}),
+            alice.get("/api/entries", {"q": "   "}),
+        ):
+            self.assertEqual(response.json()["count"], 2)
+            self.assertEqual(
+                [item["snippet"] for item in response.json()["entries"]], [None, None]
+            )
+
     def test_interpretation_summary_describes_the_link(self):
         entry, job = self._contribute(self.alice, self.alice_personal)
         Contribution.objects.filter(entry=entry).update(data={"desc": "my uv cheatsheet #python"})

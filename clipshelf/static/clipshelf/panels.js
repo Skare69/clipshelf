@@ -145,6 +145,8 @@ function contents(e) {
   return text ? el("p", { class: "contents", text })
     : el("p", { class: "contents none", text: e.interpreted ? "No summary." : "Not read yet." });
 }
+const snippetLine = e => e.snippet && e.snippet.text
+  ? el("p", { class: "snippet", text: e.snippet.text }) : null;
 function kindMark(e) {
   return e.kind === "prompt" ? [icon(ICONS.prompt, 16), el("span", { text: "Prompt" })]
     : [icon(ICONS.link, 16), el("span", { text: "Link" })];
@@ -162,6 +164,7 @@ function entryLabel(e, grouped) {
       e.found ? el("time", { class: "date", datetime: e.found, text: fmtDate(e.found) }) : null),
     el("button", { class: "lt", type: "button", "data-detail": e.id }, el("span", { class: "ltitle", text: title })),
     prompt ? el("pre", { class: "code", text: e.text || "" }) : contents(e),
+    snippetLine(e),
     tagList(e.tags, 4),
     byLine(e),
     el("hr", { class: "perf" }),
@@ -184,7 +187,8 @@ function entryRow(e, grouped) {
           el("span", { class: "ltitle", text: title })),
         url ? el("a", { class: "from src", href: url, title: url, target: "_blank", rel: "noopener noreferrer nofollow",
           "aria-label": `Open the original on ${shortHost(e.url)} (new tab)` }, shortHost(e.url)) : null),
-      line ? el("p", { class: "contents", text: line }) : null),
+      line ? el("p", { class: "contents", text: line }) : null,
+      snippetLine(e)),
     el("div", { class: "rside" },
       e.found ? el("time", { class: "date", datetime: e.found, text: fmtDate(e.found) }) : null,
       prompt && e.text ? copyBtn(() => e.text, "Copy prompt")
