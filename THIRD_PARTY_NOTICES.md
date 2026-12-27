@@ -53,7 +53,7 @@ are the source of record; every wheel ships its license text inside
 | Package | Observed | License | Notes |
 |---|---|---|---|
 | django | 6.1.4 | BSD-3-Clause | |
-| django-allauth | 65.23.1 | MIT | |
+| django-allauth | 65.23.2 | MIT | |
 | waitress | 3.0.2 | ZPL-2.1 | |
 | pillow | 13.0.0 | MIT-CMU | |
 | gallery-dl | 1.32.22 | **GPL-2.0-only** | subprocess only; obligations below |
@@ -61,12 +61,12 @@ are the source of record; every wheel ships its license text inside
 | argon2-cffi | 25.1.0 | MIT | |
 | typesafe-sdk | 0.7.6 | MIT | |
 | truststore | 0.10.5 | MIT | required by httpx2 on all non-emscripten platforms |
-| asgiref | 3.13.0 | BSD-3-Clause | |
+| asgiref | 3.14.0 | BSD-3-Clause | |
 | sqlparse | 0.6.1 | BSD-3-Clause | |
 | requests | 2.34.2 | Apache-2.0 | |
 | charset-normalizer | 3.5.3 | MIT | |
 | idna | 3.22 | BSD-3-Clause | |
-| urllib3 | 2.8.0 | MIT | |
+| urllib3 | 2.8.1 | MIT | |
 | certifi | 2026.11.20 | MPL-2.0 | |
 | curl-cffi | 0.17.1 | MIT | |
 | cffi | 2.1.1 | MIT-0 | |
@@ -86,8 +86,8 @@ are the source of record; every wheel ships its license text inside
 | tzdata | 2026.5 | Apache-2.0 | django declares it only on win32, but `requirements.lock` ships it on every platform, including the linux image |
 | pywhispercpp | 1.5.1 | MIT | local Whisper speech-to-text; bundles whisper.cpp/ggml (MIT) |
 | numpy | 2.5.5 | BSD-3-Clause | metadata `BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0`: bundled components are 0BSD/MIT/Zlib/CC0-1.0, all permissive; required by pywhispercpp |
-| tqdm | 4.70.1 | MPL-2.0 | metadata `MPL-2.0 AND MIT`; installed unmodified; required by pywhispercpp |
-| platformdirs | 4.14.10 | MIT | required by pywhispercpp |
+| tqdm | 4.70.2 | MPL-2.0 | metadata `MPL-2.0 AND MIT`; installed unmodified; required by pywhispercpp |
+| platformdirs | 4.16.0 | MIT | required by pywhispercpp |
 
 Not installed on purpose: yt-dlp's `[default]` extras (mutagen — **GPL-2.0+**,
 pycryptodomex, websockets, yt-dlp-ejs, brotli). If requirements ever enable

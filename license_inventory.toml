@@ -39,7 +39,7 @@ fonts = ["OFL-1.1"]
 [python.entries]
 
 django            = { observed = "6.1.4",   license = "BSD-3-Clause", meta = "BSD-3-Clause" }
-django-allauth    = { observed = "65.23.1", license = "MIT",          meta = "MIT" }
+django-allauth    = { observed = "65.23.2", license = "MIT",          meta = "MIT" }
 waitress          = { observed = "3.0.2",   license = "ZPL-2.1",      meta = "ZPL 2.1" }
 pillow            = { observed = "13.0.0",  license = "MIT-CMU",      meta = "MIT-CMU" }
 gallery-dl        = { observed = "1.32.22", license = "GPL-2.0-only", meta = "GPL-2.0-only" }
@@ -47,12 +47,12 @@ yt-dlp            = { observed = "2026.12.12", license = "Unlicense", meta = "Un
 argon2-cffi       = { observed = "25.1.0",  license = "MIT",          meta = "MIT" }
 typesafe-sdk      = { observed = "0.7.6",   license = "MIT",          meta = "MIT" }
 truststore        = { observed = "0.10.5",  license = "MIT",          meta = "MIT" }
-asgiref           = { observed = "3.13.0",  license = "BSD-3-Clause", meta = "BSD-3-Clause" }
+asgiref           = { observed = "3.14.0",  license = "BSD-3-Clause", meta = "BSD-3-Clause" }
 sqlparse          = { observed = "0.6.1",   license = "BSD-3-Clause", meta = "BSD License" }
 requests          = { observed = "2.34.2",  license = "Apache-2.0",   meta = "Apache-2.0" }
 charset-normalizer = { observed = "3.5.3",  license = "MIT",          meta = "MIT" }
 idna              = { observed = "3.22",    license = "BSD-3-Clause", meta = "BSD-3-Clause" }
-urllib3           = { observed = "2.8.0",   license = "MIT",          meta = "MIT" }
+urllib3           = { observed = "2.8.1",   license = "MIT",          meta = "MIT" }
 certifi           = { observed = "2026.11.20", license = "MPL-2.0",   meta = "MPL-2.0" }
 curl-cffi         = { observed = "0.17.1",  license = "MIT",          meta = "MIT" }
 cffi              = { observed = "2.1.1",   license = "MIT-0",        meta = "MIT-0" }
@@ -80,8 +80,8 @@ pywhispercpp      = { observed = "1.5.1",   license = "MIT",          meta = "MI
 numpy             = { observed = "2.5.5",   license = "BSD-3-Clause", meta = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0" }
 # tqdm is MPL-2.0 (weak, file-level copyleft) with MIT-licensed parts; unmodified
 # (pywhispercpp dep).
-tqdm              = { observed = "4.70.1",  license = "MPL-2.0",      meta = "MPL-2.0 AND MIT" }
-platformdirs      = { observed = "4.14.10", license = "MIT",          meta = "MIT" }
+tqdm              = { observed = "4.70.2",  license = "MPL-2.0",      meta = "MPL-2.0 AND MIT" }
+platformdirs      = { observed = "4.16.0",  license = "MIT",          meta = "MIT" }
 
 [android]
 # Resolved releaseRuntimeClasspath (Gradle 8.9 / AGP 8.7.3, build-time tooling
