@@ -324,7 +324,8 @@ if CLIPSHELF_ORIGIN.startswith("https://") and not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
 # The single IP address of the TLS-terminating proxy that connects to the
-# app; the built-in server honors X-Forwarded-Proto from that peer only
+# app; the built-in server honors X-Forwarded-Proto and the client address
+# in X-Forwarded-For from that peer only
 # (exact match on the connecting peer, so with proxy chains this is the last
 # hop). Empty: no peer is trusted and every forwarded header stays cleared —
 # which makes an https:// CLIPSHELF_ORIGIN 301-loop behind a proxy, so

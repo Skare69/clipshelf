@@ -302,9 +302,21 @@ attempt answers 429, so a client can read "try again later" instead of
 "key invalid".
 
 Failed logins are limited too: 10 per minute at one address. Both limits
-use the address the HTTP server reports for the connection, so all clients
-behind one reverse proxy share the proxy's budget unless the server names
-each client's own address, for example waitress's trusted_proxy setting.
+use the client address that the server reports. Every client behind one
+reverse proxy reports the proxy's address, so without a trusted proxy the
+clients share one budget: one client can spend it and keep every user of
+the proxy out. Set `CLIPSHELF_TRUSTED_PROXY` to the proxy's address (see
+docs/install.md): the server then reads each client's own address from the
+`X-Forwarded-For` header that the trusted proxy added.
+
+The server honors only the address that the trusted proxy itself received
+the request from, so a client cannot forge its own entry. The proxy must
+add the client address to the header, as nginx's default
+`proxy_add_x_forwarded_for` does, or overwrite the header with it; a
+configuration that passes a client's own `X-Forwarded-For` through would
+let that client name any address. One hop is honored: behind a chain, for
+example a CDN in front of nginx, the honored address is the middle hop's,
+and the chain's clients still share one budget.
 
 Send the key only over HTTPS or a trusted network.
 

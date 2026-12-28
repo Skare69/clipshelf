@@ -55,14 +55,24 @@ def _migrate():
 
 
 def _proxy_kwargs():
-    """Waitress kwargs: honor the request scheme from the trusted proxy only."""
+    """Waitress kwargs: honor scheme and client address from the trusted proxy.
+
+    The client address needs a trusted_proxy_headers entry for x-forwarded-
+    for, or Django keeps seeing the proxy's own address and every client of
+    the proxy shares one per-address budget (10 failed logins per minute, 30
+    failed key attempts per hour): one client's failures then keep all users
+    of the proxy out. The count stays at 1, so only the rightmost entry —
+    the address the trusted proxy itself received the request from — is
+    honored and a client's own forged entry cannot win.
+    """
     from django.conf import settings
 
     if not settings.CLIPSHELF_TRUSTED_PROXY:
         return {}
     return {
         "trusted_proxy": settings.CLIPSHELF_TRUSTED_PROXY,
-        "trusted_proxy_headers": {"x-forwarded-proto"},
+        "trusted_proxy_count": 1,
+        "trusted_proxy_headers": {"x-forwarded-for", "x-forwarded-proto"},
     }
 
 

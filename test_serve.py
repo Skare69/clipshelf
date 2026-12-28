@@ -53,8 +53,12 @@ class ServeProxyKwargsTest(SimpleTestCase):
         ):
             cli._serve("127.0.0.1", 8000)
         self.assertEqual(serve.call_args.kwargs["trusted_proxy"], "127.0.0.1")
+        # One count: only the address the trusted proxy itself received the
+        # request from wins, so a client's forged leftmost entry cannot.
+        self.assertEqual(serve.call_args.kwargs["trusted_proxy_count"], 1)
         self.assertEqual(
-            serve.call_args.kwargs["trusted_proxy_headers"], {"x-forwarded-proto"}
+            serve.call_args.kwargs["trusted_proxy_headers"],
+            {"x-forwarded-for", "x-forwarded-proto"},
         )
 
     def test_serve_keeps_clearing_without_a_trusted_proxy(self):
