@@ -11,9 +11,12 @@ serve and ordinary commands hold the shared data lock; a command that takes
 the exclusive one itself declares owns_data_lock = True on its Command class;
 check/test run unlocked.
 """
+import logging
 import os
 import time
 from contextlib import nullcontext
+
+log = logging.getLogger(__name__)
 
 
 def _bind(arg):
@@ -64,16 +67,82 @@ def _proxy_kwargs():
     of the proxy out. The count stays at 1, so only the rightmost entry —
     the address the trusted proxy itself received the request from — is
     honored and a client's own forged entry cannot win.
+
+    Waitress's own clearing of forwarded headers stays off: it removes them
+    before any app code runs, so with the clearing on, nothing can see the
+    X-Forwarded-Proto that causes the 301 loop. _forwarded_scheme_app below
+    drops the same headers instead, after its warning check.
     """
     from django.conf import settings
 
     if not settings.CLIPSHELF_TRUSTED_PROXY:
-        return {}
+        return {"clear_untrusted_proxy_headers": False}
     return {
         "trusted_proxy": settings.CLIPSHELF_TRUSTED_PROXY,
         "trusted_proxy_count": 1,
         "trusted_proxy_headers": {"x-forwarded-for", "x-forwarded-proto"},
+        "clear_untrusted_proxy_headers": False,
     }
+
+
+# The proxy headers waitress clears by default; the wrapper drops the same set.
+_FORWARDED_HEADERS = (
+    "HTTP_X_FORWARDED_FOR",
+    "HTTP_X_FORWARDED_HOST",
+    "HTTP_X_FORWARDED_PORT",
+    "HTTP_X_FORWARDED_PROTO",
+    "HTTP_X_FORWARDED_BY",
+    "HTTP_FORWARDED",
+)
+_warned_untrusted_peers: set[str] = set()
+
+
+def _forwarded_scheme_app(application):
+    """Drop forwarded headers from untrusted peers; warn on the 301-loop case.
+
+    The same trust rule as waitress's own clearing: only CLIPSHELF_TRUSTED_PROXY
+    may set the request scheme and the client address, and no forwarded header
+    reaches Django from any other peer. When the https redirect is on, a peer
+    that announces https and still loops names itself once in the log, with
+    its address and the variable, so the operator can set
+    CLIPSHELF_TRUSTED_PROXY to the address the app really sees
+    (docs/install.md "Deploy on the NAS").
+    """
+
+    def app(environ, start_response):
+        from django.conf import settings
+
+        trusted = settings.CLIPSHELF_TRUSTED_PROXY
+        peer = environ.get("REMOTE_ADDR", "")
+        if peer == trusted:
+            # The trusted proxy keeps its X-Forwarded-Proto (waitress already
+            # set the scheme from it) and its X-Forwarded-For (waitress already
+            # set REMOTE_ADDR from its rightmost entry); every other forwarded
+            # header goes.
+            for name in _FORWARDED_HEADERS:
+                if name not in ("HTTP_X_FORWARDED_PROTO", "HTTP_X_FORWARDED_FOR"):
+                    environ.pop(name, None)
+        else:
+            if (
+                environ.get("HTTP_X_FORWARDED_PROTO", "").lower() == "https"
+                and getattr(settings, "SECURE_SSL_REDIRECT", False)
+                and peer not in _warned_untrusted_peers
+            ):
+                _warned_untrusted_peers.add(peer)
+                log.warning(
+                    "Request from untrusted peer %s announces X-Forwarded-Proto: "
+                    "https, but CLIPSHELF_TRUSTED_PROXY names %s, so the request "
+                    "stays plain http for Django and the https redirect loops. "
+                    "Set CLIPSHELF_TRUSTED_PROXY to the address the app sees for "
+                    "the proxy (docs/install.md).",
+                    peer,
+                    trusted or "(unset)",
+                )
+            for name in _FORWARDED_HEADERS:
+                environ.pop(name, None)
+        return application(environ, start_response)
+
+    return app
 
 
 def _serve(host, port):
@@ -105,7 +174,7 @@ def _serve(host, port):
         # default per connection before Django's own 413 can answer; the extra
         # 1 MiB covers multipart overhead around the import ceiling.
         serve(
-            application,
+            _forwarded_scheme_app(application),
             host=host,
             port=port,
             channel_timeout=900,

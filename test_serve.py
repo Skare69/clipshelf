@@ -60,12 +60,18 @@ class ServeProxyKwargsTest(SimpleTestCase):
             serve.call_args.kwargs["trusted_proxy_headers"],
             {"x-forwarded-for", "x-forwarded-proto"},
         )
+        # The clearing stays off: the guard must see the raw headers first.
+        self.assertFalse(serve.call_args.kwargs["clear_untrusted_proxy_headers"])
+        # serve() receives the app wrapped in the scheme guard.
+        self.assertEqual(serve.call_args.args[0].__module__, "clipshelf.cli")
 
-    def test_serve_keeps_clearing_without_a_trusted_proxy(self):
+    def test_serve_keeps_the_scheme_guard_without_a_trusted_proxy(self):
         with mock.patch("waitress.serve") as serve:
             cli._serve("127.0.0.1", 8000)
         self.assertNotIn("trusted_proxy", serve.call_args.kwargs)
         self.assertNotIn("trusted_proxy_headers", serve.call_args.kwargs)
+        self.assertFalse(serve.call_args.kwargs["clear_untrusted_proxy_headers"])
+        self.assertEqual(serve.call_args.args[0].__module__, "clipshelf.cli")
 
     def test_serve_refuses_https_origin_without_a_trusted_proxy(self):
         # Serve is mocked: on code without the refusal the call must fail the
@@ -91,6 +97,57 @@ class ServeProxyKwargsTest(SimpleTestCase):
         self.assertNotIn("trusted_proxy", serve.call_args.kwargs)
 
 
+class ForwardedSchemeAppTest(SimpleTestCase):
+    """The guard drops forwarded headers like waitress's clearing, except
+    that it can warn first: only the trusted peer keeps its X-Forwarded-Proto,
+    and no forwarded header reaches the app from any other peer."""
+
+    def _run_guard(self, peer, trusted, redirect=False, proto="https"):
+        seen = {}
+
+        def app(environ, start_response):
+            seen.update(environ)
+
+        environ = {
+            "REMOTE_ADDR": peer,
+            "HTTP_X_FORWARDED_PROTO": proto,
+            "HTTP_X_FORWARDED_FOR": "192.0.2.9",
+            "HTTP_FORWARDED": "for=192.0.2.9",
+        }
+        guard = cli._forwarded_scheme_app(app)
+        with override_settings(
+            CLIPSHELF_TRUSTED_PROXY=trusted, SECURE_SSL_REDIRECT=redirect
+        ):
+            if redirect:
+                with self.assertLogs("clipshelf.cli", level="WARNING"):
+                    guard(environ, lambda *a, **k: None)
+            else:
+                with self.assertNoLogs("clipshelf.cli", level="WARNING"):
+                    guard(environ, lambda *a, **k: None)
+        return seen
+
+    def test_trusted_peer_keeps_proto_and_forwarded_for(self):
+        seen = self._run_guard(peer="10.0.0.1", trusted="10.0.0.1")
+        # waitress already set the scheme and REMOTE_ADDR from these two; the
+        # guard must not undo the client address the budgets key on.
+        self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], "https")
+        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], "192.0.2.9")
+        self.assertNotIn("HTTP_FORWARDED", seen)
+
+    def test_untrusted_peer_loses_every_forwarded_header(self):
+        seen = self._run_guard(peer="10.0.0.2", trusted="10.0.0.1")
+        self.assertNotIn("HTTP_X_FORWARDED_PROTO", seen)
+        self.assertNotIn("HTTP_X_FORWARDED_FOR", seen)
+        self.assertNotIn("HTTP_FORWARDED", seen)
+
+    def test_untrusted_warning_covers_case_and_needs_the_redirect(self):
+        cli._warned_untrusted_peers.clear()
+        # Uppercase announces https too, and the loop warning names the peer.
+        self._run_guard(peer="10.0.0.2", trusted="10.0.0.1", redirect=True,
+                        proto="HTTPS")
+        self.assertIn("10.0.0.2", cli._warned_untrusted_peers)
+
+
 class TrustedProxyDocsTest(SimpleTestCase):
     """The documented compose deployment never shows the app a loopback peer:
     a proxy on the host reaches the published port through Docker, so the app
@@ -105,15 +162,23 @@ class TrustedProxyDocsTest(SimpleTestCase):
         text = self._doc("docs/install.md")
         self.assertNotIn("127.0.0.1 when a proxy on the host", text)
         self.assertIn("gateway", text)
+        # A proxy on another machine keeps its real source address; the old
+        # claim that every published-port connection arrives from the gateway
+        # sent those operators to the redirect loop.
+        self.assertIn("another machine", text)
+        self.assertNotIn("(and every connection to the published port)", text)
 
     def test_env_example_names_a_reachable_compose_peer(self):
         text = self._doc("deploy/clipshelf.env.example")
         self.assertNotIn("127.0.0.1 for a proxy on the host", text)
         self.assertIn("gateway", text)
+        self.assertIn("another machine", text)
 
 
 class ServeForwardedSchemeTest(TransactionTestCase):
-    """The real waitress server, wired exactly as clipshelf.py serve wires it.
+    """The real waitress server, wired exactly as clipshelf.py serve wires it:
+    _proxy_kwargs for the waitress adjustments and _forwarded_scheme_app
+    around the handler, the way _serve wires them.
 
     On code without the fix, `_proxy_kwargs` is absent; the fallback reproduces
     the reported loop: waitress clears X-Forwarded-Proto from every peer, so
@@ -153,18 +218,26 @@ class ServeForwardedSchemeTest(TransactionTestCase):
             setattr, clipshelf.setup, "_setup_done", clipshelf.setup._setup_done
         )
         clipshelf.setup._setup_done = False
+        # The once-per-peer warning state must not leak between tests.
+        cli._warned_untrusted_peers.clear()
+        self.addCleanup(cli._warned_untrusted_peers.clear)
+
+    def _srv(self):
+        kwargs = getattr(cli, "_proxy_kwargs", lambda: {})()
+        handler = cli._forwarded_scheme_app(WSGIHandler())
+        srv = create_server(handler, host="127.0.0.1", port=0, **kwargs)
+        thread = threading.Thread(target=srv.run, daemon=True)
+        thread.start()
+        return srv, thread
 
     def test_forwarded_scheme_only_from_the_trusted_peer(self):
         with override_settings(**HTTPS_OVERRIDES):
-            kwargs = getattr(cli, "_proxy_kwargs", lambda: {})()
-            handler = WSGIHandler()
-            srv = create_server(handler, host="127.0.0.1", port=0, **kwargs)
-            thread = threading.Thread(target=srv.run, daemon=True)
-            thread.start()
+            srv, thread = self._srv()
             try:
                 port = srv.effective_port
-                # The trusted proxy announces https: no redirect loop.
-                status, location = self._get(port, "127.0.0.1", proto=True)
+                # The trusted proxy announces https: no redirect loop, no warning.
+                with self.assertNoLogs("clipshelf.cli", level="WARNING"):
+                    status, location = self._get(port, "127.0.0.1", proto=True)
                 self.assertEqual(status, 200, f"Location: {location}")
                 # The same peer without the header still redirects to https.
                 status, location = self._get(port, "127.0.0.1", proto=False)
@@ -176,6 +249,36 @@ class ServeForwardedSchemeTest(TransactionTestCase):
                 self.assertEqual(
                     (status, location), (301, "https://nas.example/setup")
                 )
+            finally:
+                srv.close()
+                thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+
+    def test_untrusted_forwarded_https_warns_once_per_peer(self):
+        with override_settings(**HTTPS_OVERRIDES):
+            srv, thread = self._srv()
+            try:
+                port = srv.effective_port
+                # The untrusted peer's https announcement is the loop case:
+                # the redirect answers, and one warning names the peer and
+                # the variable that must change.
+                with self.assertLogs("clipshelf.cli", level="WARNING") as captured:
+                    status, location = self._get(port, "127.0.0.2", proto=True)
+                self.assertEqual(
+                    (status, location), (301, "https://nas.example/setup")
+                )
+                joined = "\n".join(captured.output)
+                self.assertIn("127.0.0.2", joined)
+                self.assertIn("CLIPSHELF_TRUSTED_PROXY", joined)
+                # Once per peer: a second request from the same peer stays silent.
+                with self.assertNoLogs("clipshelf.cli", level="WARNING"):
+                    self._get(port, "127.0.0.2", proto=True)
+                # A different untrusted peer warns again with its own address.
+                with self.assertLogs("clipshelf.cli", level="WARNING") as captured:
+                    self._get(port, "127.0.0.3", proto=True)
+                joined = "\n".join(captured.output)
+                self.assertIn("127.0.0.3", joined)
+                self.assertNotIn("127.0.0.2", joined)
             finally:
                 srv.close()
                 thread.join(timeout=10)

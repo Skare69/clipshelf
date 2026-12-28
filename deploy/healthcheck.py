@@ -12,9 +12,11 @@ import sys
 import urllib.request
 
 URL = "http://127.0.0.1:8000/healthz"
-# Production redirects plain HTTP to HTTPS; the ingress terminates TLS and
-# forwards this header, so the local probe must present it the same way.
-REQUEST = urllib.request.Request(URL, headers={"X-Forwarded-Proto": "https"})
+# /healthz is exempt from the https redirect (settings.py), so the probe
+# presents no forwarded header. An untrusted peer that announces
+# X-Forwarded-Proto: https is exactly what the loop warning in cli.py looks
+# for, and the container loopback is never the trusted proxy.
+REQUEST = urllib.request.Request(URL)
 
 try:
     with urllib.request.urlopen(REQUEST, timeout=10) as response:
