@@ -924,6 +924,21 @@ class PasswordSaveScopeTests(AccountTestCase):
     in, and the counter write clobbered an administrator's bump (v0.15.0
     delta review finding)."""
 
+    def assert_held_sessions(self, probes, expected):
+        """Fail-safe cross-transport revocation check. `probes` maps a
+        label to a zero-argument probe returning the status of one held
+        session — a browser cookie session or an app session token.
+        Whatever a test holds in `probes` is checked before the change
+        (expected 200) and after it (expected 401), so a session of any
+        transport surviving a change submitted on any transport fails
+        here."""
+
+        def check(label, probe):
+            self.assertEqual(probe(), expected, label)
+
+        for label, probe in probes.items():
+            check(label, probe)
+
     def test_adapter_set_password_never_revives_a_disabled_account(self):
         member = make_user("stale@clipshelf.test")
         initial = member.session_version  # 2: the initial set bumps a new row
@@ -966,17 +981,18 @@ class PasswordSaveScopeTests(AccountTestCase):
         changer.force_login(member)
         other = Client()
         other.force_login(member)
-        # A separate, valid app session must end too: hold its token before
-        # the change and check it on both sides.
+        # A separate, valid app session must end too.
         app_token = self.headless_login(
             member.email, client=Client()
         ).json()["meta"]["session_token"]
-        self.assertEqual(
-            self.client.get(
+        probes = {
+            "changing browser": lambda: changer.get("/probe").status_code,
+            "other browser": lambda: other.get("/probe").status_code,
+            "app token": lambda: self.client.get(
                 "/probe", headers={"x-session-token": app_token}
             ).status_code,
-            200,
-        )
+        }
+        self.assert_held_sessions(probes, 200)
 
         response = changer.post(
             "/accounts/password/change/",
@@ -987,12 +1003,7 @@ class PasswordSaveScopeTests(AccountTestCase):
             },
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(changer.get("/probe").status_code, 401)
-        self.assertEqual(other.get("/probe").status_code, 401)
-        self.assertEqual(
-            self.client.get("/probe", headers={"x-session-token": app_token}).status_code,
-            401,
-        )
+        self.assert_held_sessions(probes, 401)
         # The person signs in again with the new credential; the old one is
         # dead.
         self.assertEqual(
@@ -1018,17 +1029,22 @@ class PasswordSaveScopeTests(AccountTestCase):
         in."""
         member = make_user("mobile@clipshelf.test")
         token = self.headless_login(member.email).json()["meta"]["session_token"]
-        # A separate, valid app session must end too: hold its token before
-        # the change and check it on both sides.
+        # A separate app session and a browser session must end too.
         other_token = self.headless_login(
             member.email, client=Client()
         ).json()["meta"]["session_token"]
-        self.assertEqual(
-            self.client.get(
+        browser = Client()
+        browser.force_login(member)
+        probes = {
+            "submitting app token": lambda: self.client.get(
+                "/probe", headers={"x-session-token": token}
+            ).status_code,
+            "separate app token": lambda: self.client.get(
                 "/probe", headers={"x-session-token": other_token}
             ).status_code,
-            200,
-        )
+            "browser session": lambda: browser.get("/probe").status_code,
+        }
+        self.assert_held_sessions(probes, 200)
         response = self.client.post(
             "/_allauth/app/v1/account/password/change",
             data=json.dumps(
@@ -1041,16 +1057,7 @@ class PasswordSaveScopeTests(AccountTestCase):
         # No usable session token anywhere in the response: the meta block
         # carries none, and the old token no longer authenticates.
         self.assertNotIn("session_token", response.json()["meta"])
-        self.assertEqual(
-            self.client.get("/probe", headers={"x-session-token": token}).status_code,
-            401,
-        )
-        self.assertEqual(
-            self.client.get(
-                "/probe", headers={"x-session-token": other_token}
-            ).status_code,
-            401,
-        )
+        self.assert_held_sessions(probes, 401)
         self.assertEqual(
             self.headless_login(
                 member.email, password="mobile-new-47!", client=Client()
