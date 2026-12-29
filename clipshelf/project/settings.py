@@ -197,11 +197,7 @@ ACCOUNT_UNIQUE_EMAIL = True
 ACCOUNT_EMAIL_VERIFICATION = "mandatory"
 ACCOUNT_EMAIL_NOTIFICATIONS = True
 ACCOUNT_REAUTHENTICATION_REQUIRED = True
-# Allauth's default: the browser that makes the change keeps its session
-# (update_session_auth_hash re-stamps the hash that folds session_version).
-# Every other browser and mobile session still ends through the counter
-# bump, and the password_changed signal still deletes every API key.
-ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE = False
+ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE = True  # invalidates browser + mobile sessions
 ACCOUNT_PREVENT_ENUMERATION = True
 ACCOUNT_EMAIL_SUBJECT_PREFIX = "[clipshelf] "  # not the Sites default domain
 PASSWORD_RESET_TIMEOUT = 3600  # bounded, single-use reset links
