@@ -393,6 +393,26 @@ class AccountAdapter(DefaultAccountAdapter):
         request.session.pop(SESSION_INVITATION_KEY, None)
         return saved
 
+    def set_password(self, user, password):
+        # Scoped write: the framework default here saves the whole stale
+        # request row and would resurrect a just-disabled account with its
+        # new password, and its counter write would revert an
+        # administrator's bump. Write only the columns the change owns, and
+        # move the counter on the database's current value. The counter is
+        # reloaded onto `user` afterwards: both session auth hashes fold it
+        # in, so the session that made the change stays valid while every
+        # other session ends.
+        before = user.session_version
+        user.set_password(password)
+        updates = {"password": user.password}
+        if user.session_version != before:
+            # Same rule as User.set_password: only a real credential change
+            # moves the counter; the transparent hash upgrade never does.
+            updates["session_version"] = F("session_version") + 1
+        user.__class__.objects.filter(pk=user.pk).update(**updates)
+        if "session_version" in updates:
+            user.refresh_from_db(fields=["session_version"])
+
     # -- links always come from the configured origin, never a Host header ----
     def get_reset_password_from_key_url(self, key):
         return canonical_url(super().get_reset_password_from_key_url(key))

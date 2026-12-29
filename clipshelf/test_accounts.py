@@ -21,6 +21,7 @@ from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
+from django.db.models import F
 from django.db.migrations.executor import MigrationExecutor
 from django.http import JsonResponse
 from django.test import (
@@ -35,6 +36,7 @@ from django.urls import include, path, reverse
 from django.utils import timezone
 
 from allauth.account import app_settings as account_settings
+from allauth.account.adapter import get_adapter
 from allauth.account.models import EmailAddress
 from allauth.account.utils import user_pk_to_url_str
 
@@ -912,6 +914,119 @@ class TokenAdminReauthTests(AccountTestCase):
             # The limiter blocks before password verification; no action runs.
             self.assertTrue(get_user_model().objects.get(pk=self.target.pk).is_active)
             self.assertNotIn(settings.SESSION_COOKIE_NAME, response.cookies)
+
+
+class PasswordSaveScopeTests(AccountTestCase):
+    """A password save owns only the password column and the revocation
+    counter. allauth's default adapter write saves the WHOLE request-loaded
+    row: a disable landing inside its save window (which includes the
+    password hash work) was silently reverted and the account signed back
+    in, and the counter write clobbered an administrator's bump (v0.15.0
+    delta review finding)."""
+
+    def test_adapter_set_password_never_revives_a_disabled_account(self):
+        member = make_user("stale@clipshelf.test")
+        initial = member.session_version  # 2: the initial set bumps a new row
+        stale = get_user_model().objects.get(pk=member.pk)
+        # The administrator's disable lands while the request's password
+        # save is running.
+        get_user_model().objects.filter(pk=member.pk).update(
+            is_active=False, session_version=F("session_version") + 1
+        )
+
+        get_adapter().set_password(stale, "fresh-passphrase-44!")
+
+        row = get_user_model().objects.get(pk=member.pk)
+        self.assertFalse(row.is_active)
+        # Both changes moved the counter: the disable and the password.
+        self.assertEqual(row.session_version, initial + 2)
+        self.assertTrue(row.check_password("fresh-passphrase-44!"))
+        # The loaded copy carries the persisted counter: both session auth
+        # hashes fold it in.
+        self.assertEqual(stale.session_version, initial + 2)
+
+    def test_adapter_set_password_leaves_counter_on_same_credential(self):
+        member = make_user("upgrade@clipshelf.test")
+        initial = member.session_version
+        stale = get_user_model().objects.get(pk=member.pk)
+        get_adapter().set_password(stale, PASSWORD)
+        row = get_user_model().objects.get(pk=member.pk)
+        # The transparent hash upgrade never moves a counter (the rule in
+        # User.set_password) and never touches a status column.
+        self.assertEqual(row.session_version, initial)
+        self.assertTrue(row.check_password(PASSWORD))
+        self.assertNotEqual(row.password, PASSWORD)
+
+    @override_settings(ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE=False)
+    def test_browser_password_change_keeps_changer_and_ends_other_sessions(self):
+        """The acceptance path: with logout-on-change off, the changing
+        browser keeps its session (update_session_auth_hash re-stamps the
+        hash that folds the reloaded counter) while every other session
+        of the account ends."""
+        member = make_user("changer@clipshelf.test")
+        changer = Client()
+        changer.force_login(member)
+        other = Client()
+        other.force_login(member)
+
+        response = changer.post(
+            "/accounts/password/change/",
+            {
+                "oldpassword": PASSWORD,
+                "password1": "brand-new-passphrase-46!",
+                "password2": "brand-new-passphrase-46!",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(changer.get("/probe").status_code, 200)
+        self.assertEqual(other.get("/probe").status_code, 401)
+        fresh = Client()
+        self.assertEqual(
+            fresh.post(
+                "/accounts/login/",
+                {"login": member.email, "password": "brand-new-passphrase-46!"},
+            ).status_code,
+            302,
+        )
+        self.assertEqual(
+            Client()
+            .post("/accounts/login/", {"login": member.email, "password": PASSWORD})
+            .status_code,
+            200,
+        )
+
+    @override_settings(ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE=True)
+    def test_headless_password_change_under_project_defaults_ends_sessions(self):
+        """The mobile (headless app) flow under the project defaults: the
+        change ends every session of the account, the making token too, and
+        the new credential signs in."""
+        member = make_user("mobile@clipshelf.test")
+        token = self.headless_login(member.email).json()["meta"]["session_token"]
+        response = self.client.post(
+            "/_allauth/app/v1/account/password/change",
+            data=json.dumps(
+                {"current_password": PASSWORD, "new_password": "mobile-new-47!"}
+            ),
+            content_type="application/json",
+            headers={"x-session-token": token},
+        )
+        # Logout-on-change (the project default) logs the account out inside
+        # the request: allauth answers 401 and the app re-logins.
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            self.client.get("/probe", headers={"x-session-token": token}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.headless_login(
+                member.email, password="mobile-new-47!", client=Client()
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.headless_login(member.email, client=Client()).status_code,
+            400,
+        )
 
 
 _CSRF_MIDDLEWARE = list(settings.MIDDLEWARE)
