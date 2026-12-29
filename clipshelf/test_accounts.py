@@ -966,6 +966,17 @@ class PasswordSaveScopeTests(AccountTestCase):
         changer.force_login(member)
         other = Client()
         other.force_login(member)
+        # A separate, valid app session must end too: hold its token before
+        # the change and check it on both sides.
+        app_token = self.headless_login(
+            member.email, client=Client()
+        ).json()["meta"]["session_token"]
+        self.assertEqual(
+            self.client.get(
+                "/probe", headers={"x-session-token": app_token}
+            ).status_code,
+            200,
+        )
 
         response = changer.post(
             "/accounts/password/change/",
@@ -978,6 +989,10 @@ class PasswordSaveScopeTests(AccountTestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(changer.get("/probe").status_code, 401)
         self.assertEqual(other.get("/probe").status_code, 401)
+        self.assertEqual(
+            self.client.get("/probe", headers={"x-session-token": app_token}).status_code,
+            401,
+        )
         # The person signs in again with the new credential; the old one is
         # dead.
         self.assertEqual(
@@ -1003,6 +1018,17 @@ class PasswordSaveScopeTests(AccountTestCase):
         in."""
         member = make_user("mobile@clipshelf.test")
         token = self.headless_login(member.email).json()["meta"]["session_token"]
+        # A separate, valid app session must end too: hold its token before
+        # the change and check it on both sides.
+        other_token = self.headless_login(
+            member.email, client=Client()
+        ).json()["meta"]["session_token"]
+        self.assertEqual(
+            self.client.get(
+                "/probe", headers={"x-session-token": other_token}
+            ).status_code,
+            200,
+        )
         response = self.client.post(
             "/_allauth/app/v1/account/password/change",
             data=json.dumps(
@@ -1017,6 +1043,12 @@ class PasswordSaveScopeTests(AccountTestCase):
         self.assertNotIn("session_token", response.json()["meta"])
         self.assertEqual(
             self.client.get("/probe", headers={"x-session-token": token}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/probe", headers={"x-session-token": other_token}
+            ).status_code,
             401,
         )
         self.assertEqual(
