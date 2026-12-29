@@ -957,12 +957,10 @@ class PasswordSaveScopeTests(AccountTestCase):
         self.assertTrue(row.check_password(PASSWORD))
         self.assertNotEqual(row.password, PASSWORD)
 
-    @override_settings(ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE=False)
     def test_browser_password_change_keeps_changer_and_ends_other_sessions(self):
-        """The acceptance path: with logout-on-change off, the changing
-        browser keeps its session (update_session_auth_hash re-stamps the
-        hash that folds the reloaded counter) while every other session
-        of the account ends."""
+        """Under the project default, the changing browser keeps its session
+        (update_session_auth_hash re-stamps the hash that folds the reloaded
+        counter) while every other session of the account ends."""
         member = make_user("changer@clipshelf.test")
         changer = Client()
         changer.force_login(member)
@@ -995,13 +993,15 @@ class PasswordSaveScopeTests(AccountTestCase):
             200,
         )
 
-    @override_settings(ACCOUNT_LOGOUT_ON_PASSWORD_CHANGE=True)
-    def test_headless_password_change_under_project_defaults_ends_sessions(self):
+    def test_headless_password_change_keeps_app_and_ends_other_sessions(self):
         """The mobile (headless app) flow under the project defaults: the
-        change ends every session of the account, the making token too, and
-        the new credential signs in."""
+        app that makes the change keeps its session, every other session of
+        the account ends, and the new credential signs in."""
         member = make_user("mobile@clipshelf.test")
         token = self.headless_login(member.email).json()["meta"]["session_token"]
+        other = self.headless_login(
+            member.email, client=Client()
+        ).json()["meta"]["session_token"]
         response = self.client.post(
             "/_allauth/app/v1/account/password/change",
             data=json.dumps(
@@ -1010,13 +1010,28 @@ class PasswordSaveScopeTests(AccountTestCase):
             content_type="application/json",
             headers={"x-session-token": token},
         )
-        # Logout-on-change (the project default) logs the account out inside
-        # the request: allauth answers 401 and the app re-logins.
-        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.status_code, 200)
+        # update_session_auth_hash cycles the session key: the response
+        # hands the app its rotated token, and the session survives with the
+        # re-stamped auth hash that folds the reloaded counter.
+        rotated = response.json()["meta"]["session_token"]
+        self.assertNotEqual(rotated, token)
+        self.assertEqual(
+            self.client.get(
+                "/probe", headers={"x-session-token": rotated}
+            ).status_code,
+            200,
+        )
+        # The pre-change token and every other session of the account ended.
         self.assertEqual(
             self.client.get("/probe", headers={"x-session-token": token}).status_code,
             401,
         )
+        self.assertEqual(
+            self.client.get("/probe", headers={"x-session-token": other}).status_code,
+            401,
+        )
+        # The new credential signs in; the old one does not.
         self.assertEqual(
             self.headless_login(
                 member.email, password="mobile-new-47!", client=Client()
