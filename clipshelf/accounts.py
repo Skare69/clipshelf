@@ -18,7 +18,6 @@ from functools import wraps
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth import get_user as django_get_user
-from django.contrib.auth import login as django_login
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.mail import send_mail as django_send_mail
 from django.db import close_old_connections, transaction
@@ -998,73 +997,8 @@ def _csrf_protect_allauth(patterns):
     return patterns
 
 
-def _preserve_password_change_session(view_func):
-    """Keep the browser that changes its password signed in.
-
-    The framework default ends the changing session on every password
-    change, and every OTHER session of the account ends through the
-    session_version bump. This re-login gives the changing browser its
-    session back. It is fail-safe against administrative revocations: it
-    happens only when the account row is active and the revocation counter
-    moved exactly one step, this change's own bump. Any concurrent bump (a
-    disable, a recovery, a restore) lands as more than one step and wins:
-    the changing session stays logged out like every other session of the
-    account, and a later re-enable never revives it. The headless app
-    endpoint keeps the framework behavior (401, the app re-logins).
-    """
-
-    @wraps(view_func)
-    def wrapped(request, *args, **kwargs):
-        user = request.user
-        authenticated = user.is_authenticated
-        before = user.session_version if authenticated else None
-        response = view_func(request, *args, **kwargs)
-        # A completed change under the logout default ends with a redirect
-        # and a flushed session. Nothing else re-logins here: a form
-        # re-render (200) changed nothing, and the set-password redirect
-        # (302, still authenticated) is not a change.
-        if (
-            not authenticated
-            or response.status_code != 302
-            or request.user.is_authenticated
-        ):
-            return response
-        row = (
-            get_user_model()
-            .objects.filter(pk=user.pk, is_active=True, session_version=before + 1)
-            .first()
-        )
-        if row is None:
-            return response
-        django_login(request, row)
-        return response
-
-    return wrapped
-
-
-def _with_preserved_password_change_session(patterns):
-    # Browser-only seam: the headless views stay on the framework behavior.
-    return [
-        path(
-            str(pattern.pattern),
-            _preserve_password_change_session(pattern.callback),
-            name=pattern.name,
-        )
-        if getattr(pattern, "name", None) == "account_change_password"
-        else pattern
-        for pattern in patterns
-    ]
-
-
 account_urlpatterns = [
-    path(
-        "accounts/",
-        include(
-            _csrf_protect_allauth(
-                _with_preserved_password_change_session(allauth_account_urlpatterns)
-            )
-        ),
-    ),
+    path("accounts/", include(_csrf_protect_allauth(allauth_account_urlpatterns))),
     path("_allauth/", include("allauth.headless.urls")),
     path("invite/<str:token>", invite_view, name="clipshelf_invite"),
     path(

@@ -957,10 +957,10 @@ class PasswordSaveScopeTests(AccountTestCase):
         self.assertTrue(row.check_password(PASSWORD))
         self.assertNotEqual(row.password, PASSWORD)
 
-    def test_browser_password_change_keeps_changer_and_ends_other_sessions(self):
-        """Under the project defaults, the changing browser keeps its
-        session (the adapter's wrapped change view re-logins it after the
-        framework logout) while every other session of the account ends."""
+    def test_browser_password_change_ends_every_session_and_needs_a_new_login(self):
+        """The acceptance under the project defaults: the change ends the
+        changing browser's session too, and the person signs in again with
+        the new password while every other session stays ended."""
         member = make_user("changer@clipshelf.test")
         changer = Client()
         changer.force_login(member)
@@ -976,14 +976,17 @@ class PasswordSaveScopeTests(AccountTestCase):
             },
         )
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(changer.get("/probe").status_code, 200)
+        self.assertEqual(changer.get("/probe").status_code, 401)
         self.assertEqual(other.get("/probe").status_code, 401)
-        fresh = Client()
+        # The person signs in again with the new credential; the old one is
+        # dead.
         self.assertEqual(
-            fresh.post(
+            Client()
+            .post(
                 "/accounts/login/",
                 {"login": member.email, "password": "brand-new-passphrase-46!"},
-            ).status_code,
+            )
+            .status_code,
             302,
         )
         self.assertEqual(
@@ -993,10 +996,11 @@ class PasswordSaveScopeTests(AccountTestCase):
             200,
         )
 
-    def test_headless_password_change_under_project_defaults_ends_sessions(self):
+    def test_headless_password_change_ends_sessions_without_a_usable_token(self):
         """The mobile (headless app) flow under the project defaults: the
-        change ends every session of the account, the making token too, and
-        the new credential signs in."""
+        change answers 401, the response carries no usable session token,
+        every session of the account ends, and the new credential signs
+        in."""
         member = make_user("mobile@clipshelf.test")
         token = self.headless_login(member.email).json()["meta"]["session_token"]
         response = self.client.post(
@@ -1007,11 +1011,10 @@ class PasswordSaveScopeTests(AccountTestCase):
             content_type="application/json",
             headers={"x-session-token": token},
         )
-        # Logout-on-change (the project default) logs the account out inside
-        # the request: allauth answers 401 and the app re-logins. The
-        # retention stays browser-scoped: this endpoint never returns a
-        # usable session token.
         self.assertEqual(response.status_code, 401)
+        # No usable session token anywhere in the response: the meta block
+        # carries none, and the old token no longer authenticates.
+        self.assertNotIn("session_token", response.json()["meta"])
         self.assertEqual(
             self.client.get("/probe", headers={"x-session-token": token}).status_code,
             401,
@@ -1025,98 +1028,6 @@ class PasswordSaveScopeTests(AccountTestCase):
         self.assertEqual(
             self.headless_login(member.email, client=Client()).status_code,
             400,
-        )
-
-    def test_disable_during_a_password_change_never_revives_its_session(self):
-        """Send-back 2, blocker 4: a disable landing while the change is in
-        flight must not come back as a revived session when the account is
-        re-enabled (user_status's re-enable does not move the counter)."""
-        member = make_user("raced-disable@clipshelf.test")
-        changer = Client()
-        changer.force_login(member)
-        other = Client()
-        other.force_login(member)
-        real = accounts.AccountAdapter.set_password
-
-        def raced(adapter_self, user, password):
-            # The administrator's disable lands inside the change window:
-            # the user_status write (is_active False, counter + 1).
-            get_user_model().objects.filter(pk=user.pk).update(
-                is_active=False, session_version=F("session_version") + 1
-            )
-            real(adapter_self, user, password)
-
-        with patch.object(accounts.AccountAdapter, "set_password", raced):
-            response = changer.post(
-                "/accounts/password/change/",
-                {
-                    "oldpassword": PASSWORD,
-                    "password1": "raced-new-passphrase-48!",
-                    "password2": "raced-new-passphrase-48!",
-                },
-            )
-        self.assertEqual(response.status_code, 302)
-        # The disable's revocation stands: re-enabling the account (which
-        # does not move the counter) never revives the changing session.
-        self.client.force_login(self.admin)
-        response = self.admin_post(
-            f"/api/admin/users/{member.pk}/status", {"active": True}, reauth=True
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(changer.get("/probe").status_code, 401)
-        self.assertEqual(other.get("/probe").status_code, 401)
-        # The person is not locked out: the new credential signs in.
-        self.assertEqual(
-            Client()
-            .post(
-                "/accounts/login/",
-                {"login": member.email, "password": "raced-new-passphrase-48!"},
-            )
-            .status_code,
-            302,
-        )
-
-    def test_recovery_during_a_password_change_keeps_its_revocation(self):
-        """Send-back 2, blocker 5: a recovery bump landing while the change
-        is in flight must revoke the changing session too — the retention
-        may never absorb an administrative counter bump."""
-        member = make_user("raced-recover@clipshelf.test")
-        changer = Client()
-        changer.force_login(member)
-        other = Client()
-        other.force_login(member)
-        real = accounts.AccountAdapter.set_password
-
-        def raced(adapter_self, user, password):
-            # The administrator's recovery lands inside the change window:
-            # the user_recover write (counter + 1).
-            get_user_model().objects.filter(pk=user.pk).update(
-                session_version=F("session_version") + 1
-            )
-            real(adapter_self, user, password)
-
-        with patch.object(accounts.AccountAdapter, "set_password", raced):
-            response = changer.post(
-                "/accounts/password/change/",
-                {
-                    "oldpassword": PASSWORD,
-                    "password1": "raced-new-passphrase-49!",
-                    "password2": "raced-new-passphrase-49!",
-                },
-            )
-        self.assertEqual(response.status_code, 302)
-        # The recovery's revocation stands: the changing session is gone.
-        self.assertEqual(changer.get("/probe").status_code, 401)
-        self.assertEqual(other.get("/probe").status_code, 401)
-        # The person is not locked out: the new credential signs in.
-        self.assertEqual(
-            Client()
-            .post(
-                "/accounts/login/",
-                {"login": member.email, "password": "raced-new-passphrase-49!"},
-            )
-            .status_code,
-            302,
         )
 
 
