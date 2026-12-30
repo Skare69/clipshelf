@@ -8,6 +8,7 @@ import codecs
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import uuid
@@ -700,6 +701,10 @@ def _input_digest(items, prompts, seen, removed, cache_dir, resolve_cache=True):
 MANIFEST_MAX_BYTES = 512 * 1024
 MANIFEST_FOUND_MAX = 200
 MANIFEST_SEEN_VALUE_MAX = 200
+# A media key stores as the normalized relative path; longer paths drop
+# out of the stored copy whole (never merged) and the omission flags
+# truncated.
+MANIFEST_PATH_MAX = 500
 # views.MAX_IMPORT_RECEIPT_URLS reads the first refusals; dropping keeps
 # at least that many.
 MANIFEST_REFUSED_KEEP = 20
@@ -735,6 +740,35 @@ def _bound_sources(value):
     return out
 
 
+def _bound_media(files_record):
+    """The stored media bookkeeping: each key stores as the normalized
+    relative path — redundant spellings of one file collapse instead of
+    storing twice — and any path past MANIFEST_PATH_MAX is omitted whole,
+    never merged, because shortening a key could fuse two files ahead of
+    counts. Returns the bounded copies plus whether anything was omitted
+    or collapsed (the caller records truncated)."""
+    files, missing, bounded = {}, [], False
+    for rel, rec in files_record["files"].items():
+        key = os.path.normpath(str(rel))
+        if len(key) > MANIFEST_PATH_MAX:
+            bounded = True
+            continue
+        if key in files:
+            bounded = True
+            continue
+        files[key] = rec
+    for rel in files_record["missing"]:
+        key = os.path.normpath(str(rel))
+        if len(key) > MANIFEST_PATH_MAX:
+            bounded = True
+            continue
+        if key in missing:
+            bounded = True
+            continue
+        missing.append(key)
+    return files, missing, bounded
+
+
 def _bound_seen(seen):
     """Bounded stored history map: keys stay verbatim — a redirect alias is
     a recorded-seen URL of its own, and shortening a key could merge two
@@ -751,38 +785,55 @@ def _byte_len(value):
     return len(json.dumps(value))
 
 
+def _pop_cost(entry, key=None):
+    """The stored bytes one end-pop frees while entries remain: measured
+    through the same serializer that stores the manifest, so separator
+    spacing and escaping are facts, never modeled constants. A pop that
+    empties its collection frees a delimiter less; the probe over-counts
+    that one pop by two bytes, which stops a drop one entry early — the
+    conservative direction, and the caller's re-measure covers it."""
+    if key is None:
+        return _byte_len(["", entry]) - _byte_len([""])
+    return _byte_len({"": 0, key: entry}) - _byte_len({"": 0})
+
+
 def _drop_entries(body, floor, over):
-    """Pop entries from the end of one collection until roughly `over`
+    """Pop entries from the end of one collection until `over` measured
     stored bytes are gone or only `floor` entries remain; True when
-    anything dropped. The per-entry cost estimates savings: a map entry
-    frees its colon and one comma, a list entry one comma; the caller
-    re-measures exactly after every collection."""
+    anything dropped."""
     dropped = 0
     if isinstance(body, dict):
         for key in reversed(list(body)):
             if len(body) <= floor or dropped >= over:
                 break
-            dropped += (_byte_len(key) + _byte_len(body.pop(key)) + 2)
+            dropped += _pop_cost(body.pop(key), key=key)
     elif isinstance(body, list):
         while len(body) > floor and dropped < over:
-            dropped += _byte_len(body.pop()) + 1
+            dropped += _pop_cost(body.pop())
     return dropped > 0
 
 
 def _fit_manifest(manifest):
-    """Drop lowest-priority entries until the canonical manifest fits
-    MANIFEST_MAX_BYTES: history first, then media paths, then refusals (the
-    receipt keeps the first MANIFEST_REFUSED_KEEP), then prompts, then
-    links. The skeleton outside the droppable collections is fixed and
-    tiny, so the cap is always reachable; a run that drops anything — or
-    one that finds the skeleton alone over the cap — records truncated."""
-    if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
+    """Drop lowest-priority entries until the stored manifest fits
+    MANIFEST_MAX_BYTES with room for the truncation flag this run adds:
+    history first, then media paths, then refusals (the receipt keeps the
+    first MANIFEST_REFUSED_KEEP), then prompts, then links. The skeleton
+    outside the droppable collections is fixed and tiny (origin is a
+    server constant), so the cap is always reachable; a run that drops
+    anything — or one that finds the skeleton alone over the cap —
+    records truncated, and the flag's own stored cost is measured and
+    reserved before the fit, so the returned manifest never sits over the
+    cap because of it."""
+    flag_cost = _pop_cost(True, key="truncated")
+    limit = (MANIFEST_MAX_BYTES if "truncated" in manifest
+             else MANIFEST_MAX_BYTES - flag_cost)
+    if _byte_len(manifest) <= limit:
         return manifest
     steps = (("seen", 0), ("removed", 0), ("missing_media", 0),
              ("media_files", 0), ("refused", MANIFEST_REFUSED_KEEP),
              ("prompts", 0), ("links", 0))
     for _round in range(len(steps) + 1):
-        if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
+        if _byte_len(manifest) <= limit:
             break
         dropped = False
         for name, floor in steps:
@@ -791,11 +842,11 @@ def _fit_manifest(manifest):
                 # Measure this collection against the excess its
                 # predecessors left, not the round's opening excess: a
                 # stale measure over-drops every lower-priority collection.
-                over = _byte_len(manifest) - MANIFEST_MAX_BYTES
+                over = _byte_len(manifest) - limit
                 if over <= 0:
                     break
                 dropped = _drop_entries(body, floor, over) or dropped
-                if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
+                if _byte_len(manifest) <= limit:
                     break
         if not dropped:
             break
@@ -805,6 +856,7 @@ def _fit_manifest(manifest):
 
 def _manifest(items, prompts, seen, removed_keys, files_record, origin,
               refused=()):
+    media_files, missing_media, media_bounded = _bound_media(files_record)
     links = {}
     for item in items:
         # Keys stay verbatim: shortening a key could merge two links (a
@@ -838,7 +890,7 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin,
             "interpreted": _bound_text(p.get("interpreted", ""),
                                        services.DESC_MAX),
         }
-    return _fit_manifest({
+    manifest = {
         "generated_at": timezone.now().isoformat(),
         "origin": origin,
         "counts": {
@@ -848,15 +900,20 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin,
             "missing_media": len(files_record["missing"]),
             "refused": len(refused),
         },
-        "media_files": dict(files_record["files"]),
-        "missing_media": list(files_record["missing"]),
+        "media_files": media_files,
+        "missing_media": missing_media,
         "refused": [str(r)[:MAX_REFUSED_URL_LENGTH] for r in refused or []],
         "seen": _bound_seen(seen),
         "removed": sorted(removed_keys),
         "legacy_settings": {"interpret_cmd_recorded_only": True},
         "links": links,
         "prompts": prompt_manifest,
-    })
+    }
+    if media_bounded:
+        # An omission or a collapsed spelling is its own truncation; the
+        # flag is set before the fit, which then keeps its cost reserved.
+        manifest["truncated"] = True
+    return _fit_manifest(manifest)
 
 
 def _plans(items, sources):

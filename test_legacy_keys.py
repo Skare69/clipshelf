@@ -324,22 +324,144 @@ class ManifestCapTests(TestCase):
                              imports.MANIFEST_MAX_BYTES + 64)
         self.assertTrue(out["truncated"])
 
-    def test_list_drops_count_one_delimiter_not_two(self):
-        # A list pop frees one comma (a map entry frees its colon and its
-        # comma). The phantom second byte made the path collection stop
-        # early and pushed the loss up to prompts and links.
-        manifest = {
+    def _fit_fixture(self, seen=None, removed=None, missing=None, files=None,
+                     refused=None, prompts=None, links=None):
+        """A manifest skeleton the fit rounds can work on; counts stay
+        server-shaped and every droppable collection is replaceable."""
+        return {
             "generated_at": "t", "origin": "test", "counts": {},
-            "legacy_settings": {},
-            "seen": {}, "removed": {},
-            "missing_media": ["x" for _ in range(100_000)],
-            "media_files": {},
-            "refused": [f"https://x.example/{i}" for i in range(25)],
-            "prompts": {"0" * 64: {"interpreted": "p" * 250_000}},
-            "links": {"https://l.example/": {"interpreted": "l" * 250_000}},
+            "legacy_settings": {"interpret_cmd_recorded_only": True},
+            "seen": seen or {}, "removed": removed or [],
+            "missing_media": missing or [], "media_files": files or {},
+            "refused": refused or [], "prompts": prompts or {},
+            "links": links or {},
         }
+
+    def _fit_limit(self):
+        """The size the fit rounds drive the manifest under: the cap minus
+        the measured cost of the truncation flag they add."""
+        return (imports.MANIFEST_MAX_BYTES
+                - imports._pop_cost(True, key="truncated"))
+
+    def _padded_to_over(self, manifest, target_over):
+        """Lengthen the skeleton's generated_at until the manifest's
+        excess over the fit limit equals target_over stored bytes; the
+        fixture pins behavior by measurement, so serializer drift cannot
+        flip it."""
+        current = imports._byte_len(manifest) - self._fit_limit()
+        pad = (len(manifest.get("generated_at") or "") + target_over
+               - current)
+        manifest["generated_at"] = "p" * max(pad, 0)
+        return manifest
+
+    def _path_fixture(self, target_over):
+        """Paths are the only sizable collection and sit just over the
+        fit limit: every other collection stays tiny, so the test watches
+        the list drop stop where the measured excess says and not
+        escalate."""
+        probe = (imports._byte_len(["", "x"]) - imports._byte_len([""]))
+        base = self._fit_fixture(
+            missing=[],
+            refused=[f"https://x.example/{i}" for i in range(25)],
+            prompts={"0" * 64: {"interpreted": "p"}},
+            links={"https://l.example/": {"interpreted": "l"}})
+        count = (self._fit_limit() + target_over
+                 - imports._byte_len(base)) // probe
+        base["missing_media"] = ["x"] * count
+        self._padded_to_over(base, target_over)
+        return base, count
+
+    def test_list_drop_stops_at_the_measured_need(self):
+        # A list pop frees its entry plus the ", " separator. The old
+        # one-byte credit under-counted, so the loop popped one path more
+        # than the excess required. Costs are now measured with the same
+        # serializer that stores the manifest.
+        manifest, count = self._path_fixture(9)  # two pops free 10 bytes
         out = imports._fit_manifest(manifest)
-        self.assertEqual(len(out["missing_media"]), 0)
+        self.assertEqual(len(out["missing_media"]), count - 2)
+        self.assertEqual(len(out["refused"]), 25)
         self.assertEqual(len(out["links"]), 1)
         self.assertLessEqual(imports._byte_len(out),
-                             imports.MANIFEST_MAX_BYTES + 64)
+                             imports.MANIFEST_MAX_BYTES)
+        self.assertTrue(out["truncated"])
+
+    def test_fit_keeps_thousands_of_paths_when_the_excess_is_small(self):
+        # Correct byte counts leave room for thousands of paths; the
+        # dropper must not strip the collection because the excess is
+        # small. (An earlier test pinned the wrong, lossy result.)
+        manifest, count = self._path_fixture(5)  # one pop frees 5 bytes
+        out = imports._fit_manifest(manifest)
+        self.assertEqual(len(out["missing_media"]), count - 1)
+        self.assertGreaterEqual(len(out["missing_media"]), 90_000)
+        self.assertEqual(len(out["refused"]), 25)
+        self.assertEqual(len(out["links"]), 1)
+
+    def test_map_drop_stops_at_the_measured_need(self):
+        # A map entry frees its key, its value and the ": " pair plus one
+        # ", " when entries remain — four separator bytes, not two. The old
+        # two-byte credit under-counted, so the loop popped a second 90 KB
+        # entry after one pop already covered the excess.
+        tiny = {"https://b.example/": "y" * 10}
+        big = {"https://a.example/": "x" * 90_000}
+        manifest = self._fit_fixture(seen={**tiny, **big})
+        one_pop = (imports._byte_len({"": 0, "https://a.example/": "x" * 90_000})
+                   - imports._byte_len({"": 0}))
+        self._padded_to_over(manifest, one_pop - 1)
+        out = imports._fit_manifest(manifest)
+        self.assertEqual(len(out["seen"]), 1)
+        self.assertIn("https://b.example/", out["seen"])
+        self.assertLessEqual(imports._byte_len(out),
+                             imports.MANIFEST_MAX_BYTES)
+        self.assertTrue(out["truncated"])
+
+    def test_truncation_flag_fits_inside_the_cap(self):
+        # The flag costs about 20 stored bytes; fitting to the cap before
+        # adding it let a result land up to 19 bytes over. The fit now
+        # reserves the flag's measured cost, through the real _manifest.
+        key = "https://s0.example/"
+        filler_key = "https://f.example/"
+        skeleton = imports._manifest([], [], {}, [],
+                                     {"files": {}, "missing": []}, "test")
+        s0 = imports._byte_len(skeleton)
+        cost = (imports._byte_len({"": 0, key: "AA"})
+                - imports._byte_len({"": 0}))
+        n = (imports.MANIFEST_MAX_BYTES + 15 - s0 - 300) // cost
+        rem = imports.MANIFEST_MAX_BYTES + 15 - s0 - n * cost
+        filler_cost_probe = (imports._byte_len({"": 0, filler_key: ""})
+                             - imports._byte_len({"": 0}))
+        filler_len = rem - (filler_cost_probe - 2)
+        seen = {filler_key: "F" * filler_len}
+        seen.update({f"https://s{i}.example/": "AA" for i in range(n)})
+        result = imports._manifest([], [], seen, [],
+                                   {"files": {}, "missing": []}, "test")
+        self.assertGreater(imports._byte_len(result),
+                           imports.MANIFEST_MAX_BYTES - 100)
+        self.assertLessEqual(imports._byte_len(result),
+                             imports.MANIFEST_MAX_BYTES)
+        self.assertTrue(result["truncated"])
+
+    def test_media_keys_are_normalized_and_bounded(self):
+        # Redundant ./ spellings stored verbatim, and a 600-char path
+        # entered the stored copy whole. The stored key is the normalized
+        # relative path; paths past the bound are omitted whole, never
+        # merged, and the omission records truncated.
+        files = {"./cache/abc": {"sha256": "0" * 64, "size": 1},
+                 "x" * 600: {"sha256": "1" * 64, "size": 2},
+                 "y" * 600: {"sha256": "2" * 64, "size": 3}}
+        result = imports._manifest([], [], {}, [],
+                                   {"files": files, "missing": []}, "test")
+        self.assertIn("cache/abc", result["media_files"])
+        self.assertEqual(len(result["media_files"]), 1)
+        self.assertEqual(result["counts"]["media_files"], 3)
+        self.assertTrue(result["truncated"])
+
+    def test_missing_media_paths_are_bounded(self):
+        # Without an import cache every unresolved path lands in the
+        # missing list, so a 600-char path stored whole. Past the bound
+        # the path is omitted and the omission records truncated.
+        result = imports._manifest(
+            [], [], {}, [],
+            {"files": {}, "missing": ["cache/gone", "z" * 600]}, "test")
+        self.assertEqual(result["missing_media"], ["cache/gone"])
+        self.assertEqual(result["counts"]["missing_media"], 2)
+        self.assertTrue(result["truncated"])

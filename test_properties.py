@@ -542,9 +542,16 @@ def prop_manifest_cap(rng):
         result = imports._manifest(items, prompts, seen, removed, files,
                                    "test", refused=refused)
         # The stored copy is bounded in the encoding the column stores
-        # (json.dumps defaults: escapes, spaced separators).
-        assert len(json.dumps(result)) <= imports.MANIFEST_MAX_BYTES + 64, \
-            len(json.dumps(result))
+        # (json.dumps defaults: escapes, spaced separators), strictly
+        # inside the cap — the truncation flag's cost is reserved before
+        # the fit, and the skeleton outside the droppable collections is
+        # server constants.
+        stored = len(json.dumps(result))
+        assert stored <= imports.MANIFEST_MAX_BYTES, stored
+        for key in result["media_files"]:
+            assert len(key) <= imports.MANIFEST_PATH_MAX, key
+        for path in result["missing_media"]:
+            assert len(path) <= imports.MANIFEST_PATH_MAX, path
         counts = result["counts"]
         assert counts["links"] == len(items), counts
         assert counts["prompts"] == len(prompts), counts
