@@ -687,30 +687,144 @@ def _input_digest(items, prompts, seen, removed, cache_dir, resolve_cache=True):
     return h.hexdigest()
 
 
+# The stored manifest is bounded (CLIP-380): no code reads the copied link,
+# prompt or history entries back — replay keys off the input digest and the
+# receipt reads only counts and the first refusals — and nothing deletes
+# ImportRecord rows, so verbatim copies let one member grow db.sqlite3 by
+# tens of MB per upload. Every value gets a fixed limit and the whole
+# manifest a byte cap; entries drop lowest-value first until the cap holds
+# and the manifest records the truncation. counts stays truthful about the
+# import, so the CLI summary and the receipt are unchanged.
+MANIFEST_MAX_BYTES = 512 * 1024
+MANIFEST_FOUND_MAX = 200
+MANIFEST_SEEN_VALUE_MAX = 200
+MANIFEST_PATH_MAX = 500
+# views.MAX_IMPORT_RECEIPT_URLS reads the first refusals; dropping keeps
+# at least that many.
+MANIFEST_REFUSED_KEEP = 20
+
+
+def _bound_text(value, limit):
+    """One bounded stored text: strings cut to the limit, other scalars
+    kept verbatim, containers serialized and cut."""
+    if isinstance(value, str):
+        return value[:limit]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _canonical(value)[:limit]
+
+
+def _bound_sources(value):
+    """Bounded stored source list: the served url+title shape, capped at
+    SOURCES_MAX entries."""
+    out = []
+    for s in value if isinstance(value, list) else []:
+        if len(out) >= services.SOURCES_MAX:
+            break
+        if isinstance(s, dict):
+            out.append({"url": _bound_text(s.get("url"), lib.MAX_URL_LENGTH),
+                        "title": _bound_text(s.get("title"),
+                                             services.TITLE_MAX)})
+        elif isinstance(s, str):
+            out.append(s[:lib.MAX_URL_LENGTH])
+    return out
+
+
+def _bound_seen(seen):
+    """Bounded stored history map: every key is kept (a redirect alias is a
+    recorded-seen URL of its own), cut to the URL bound; each informational
+    value is cut to a short string."""
+    return {str(url)[:lib.MAX_URL_LENGTH]:
+            _bound_text(value, MANIFEST_SEEN_VALUE_MAX)
+            for url, value in seen.items()}
+
+
+def _byte_len(value):
+    """Storage size of one value: the canonical form's UTF-8 length, the
+    same measure the database column and the receipt reader pay."""
+    return len(_canonical(value).encode("utf-8"))
+
+
+def _drop_entries(body, floor, over):
+    """Pop entries from the end of one collection until roughly `over`
+    canonical bytes are gone or only `floor` entries remain; True when
+    anything dropped. The per-entry cost (canonical entry plus key and
+    delimiters) estimates savings; the caller re-measures exactly after
+    every collection."""
+    dropped = 0
+    if isinstance(body, dict):
+        for key in reversed(list(body)):
+            if len(body) <= floor or dropped >= over:
+                break
+            dropped += (_byte_len(key) + _byte_len(body.pop(key)) + 2)
+    elif isinstance(body, list):
+        while len(body) > floor and dropped < over:
+            dropped += _byte_len(body.pop()) + 2
+    return dropped > 0
+
+
+def _fit_manifest(manifest):
+    """Drop lowest-priority entries until the canonical manifest fits
+    MANIFEST_MAX_BYTES: history first, then media paths, then refusals (the
+    receipt keeps the first MANIFEST_REFUSED_KEEP), then prompts, then
+    links. The skeleton outside the droppable collections is fixed and
+    tiny, so the cap is always reachable; a run that drops anything — or
+    one that finds the skeleton alone over the cap — records truncated."""
+    if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
+        return manifest
+    steps = (("seen", 0), ("removed", 0), ("missing_media", 0),
+             ("media_files", 0), ("refused", MANIFEST_REFUSED_KEEP),
+             ("prompts", 0), ("links", 0))
+    for _round in range(len(steps) + 1):
+        over = _byte_len(manifest) - MANIFEST_MAX_BYTES
+        if over <= 0:
+            break
+        dropped = False
+        for name, floor in steps:
+            body = manifest.get(name)
+            if isinstance(body, (dict, list)) and len(body) > floor:
+                dropped = _drop_entries(body, floor, over) or dropped
+                if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
+                    break
+        if not dropped:
+            break
+    manifest["truncated"] = True
+    return manifest
+
+
 def _manifest(items, prompts, seen, removed_keys, files_record, origin,
               refused=()):
     links = {}
     for item in items:
-        url = str(item["url"])
+        url = str(item["url"])[:lib.MAX_URL_LENGTH]
         fields = {k: v for k, v in item.items()
                   if k not in ("images", "video", "cache", "b64")}
         links[url] = {
             "fields_sha256": _sha256_bytes(_canonical(fields).encode()),
-            "title": item.get("title", ""), "found": item.get("found", ""),
-            "interpreted": item.get("interpreted", ""),
+            "title": _bound_text(item.get("title", ""), services.TITLE_MAX),
+            "found": _bound_text(item.get("found", ""), MANIFEST_FOUND_MAX),
+            "interpreted": _bound_text(item.get("interpreted", ""),
+                                       services.DESC_MAX),
             "pending": bool(item.get("pending")),
-            "sources": item.get("sources", []), "tags": item.get("tags", []),
-            "cat": item.get("cat", ""), "install": item.get("install", ""),
+            "sources": _bound_sources(item.get("sources", [])),
+            "tags": services._string_items(item.get("tags", []),
+                                           services.TAGS_MAX, services.TAG_MAX),
+            "cat": _bound_text(item.get("cat", ""), services.TAG_MAX),
+            "install": _bound_text(item.get("install", ""),
+                                   services.INSTALL_MAX),
         }
     prompt_manifest = {}
     for p in prompts:
         key = publication.prompt_key(p.get("text", ""))
         prompt_manifest[key] = {
             "fields_sha256": _sha256_bytes(_canonical(p).encode()),
-            "title": p.get("title", ""), "cat": p.get("cat", ""),
-            "found": p.get("found", ""), "interpreted": p.get("interpreted", ""),
+            "title": _bound_text(p.get("title", ""), services.TITLE_MAX),
+            "cat": _bound_text(p.get("cat", ""), services.TAG_MAX),
+            "found": _bound_text(p.get("found", ""), MANIFEST_FOUND_MAX),
+            "interpreted": _bound_text(p.get("interpreted", ""),
+                                       services.DESC_MAX),
         }
-    return {
+    return _fit_manifest({
         "generated_at": timezone.now().isoformat(),
         "origin": origin,
         "counts": {
@@ -720,15 +834,18 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin,
             "missing_media": len(files_record["missing"]),
             "refused": len(refused),
         },
-        "media_files": files_record["files"],
-        "missing_media": files_record["missing"],
-        "refused": refused or [],
-        "seen": seen,  # verbatim: includes redirect aliases recorded as seen
-        "removed": sorted(removed_keys),
+        "media_files": {str(rel)[:MANIFEST_PATH_MAX]: rec
+                        for rel, rec in files_record["files"].items()},
+        "missing_media": [str(m)[:MANIFEST_PATH_MAX]
+                          for m in files_record["missing"]],
+        "refused": [str(r)[:MAX_REFUSED_URL_LENGTH] for r in refused or []],
+        "seen": _bound_seen(seen),
+        "removed": [str(k)[:lib.MAX_URL_LENGTH]
+                    for k in sorted(removed_keys)],
         "legacy_settings": {"interpret_cmd_recorded_only": True},
         "links": links,
         "prompts": prompt_manifest,
-    }
+    })
 
 
 def _plans(items, sources):

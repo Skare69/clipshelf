@@ -5401,6 +5401,59 @@ class ImportTests(ApiTestCase):
         self.assertEqual(payload["count"], 1)
         self.assertEqual(payload["entries"][0]["install"], "")
         self.assertFalse(payload["entries"][0]["interpreted"])
+    # --- stored-manifest size cap (CLIP-380) -------------------------------
+
+    def _run_upload_and_measure(self, client, content):
+        """One upload through the real path: admission, one worker run, then
+        the size of the manifest JSON the database stores."""
+        response = self._post_import(client, content)
+        self.assertEqual(response.status_code, 201)
+        claimed = worker._claim_imports(1)
+        self.assertEqual(len(claimed), 1)
+        worker._run_import(claimed[0])
+        record = ImportRecord.objects.get(pk=response.json()["import"]["id"])
+        record.refresh_from_db()
+        self.assertEqual(record.manifest.get("status"), "done")
+        return len(json.dumps(record.manifest).encode("utf-8"))
+
+    def test_30mb_seen_value_stores_a_manifest_under_1mib(self):
+        # CLIP-380: _manifest stored the seen map verbatim, so one member
+        # could grow db.sqlite3 by ~30 MB per upload. The stored manifest of
+        # this upload must stay under 1 MiB.
+        body = json.dumps(
+            {"links": {}, "seen": {"https://a.example/": "A" * 30_000_000}}
+        ).encode()
+        stored = self._run_upload_and_measure(self._login(self.alice), body)
+        self.assertLess(stored, 1 << 20)
+
+    def test_30mb_upload_shapes_store_manifests_under_1mib(self):
+        # Each acceptance shape: an upload near the 32 MiB ceiling whose
+        # stored manifest must stay under 1 MiB (CLIP-380).
+        shapes = {
+            "many seen keys": {"links": {}, "seen": {
+                f"https://h{i}.example/p": "v" * 3000
+                for i in range(10000)}},
+            "long seen keys": {"links": {}, "seen": {
+                f"https://k{i:05d}.example/" + "L" * 2020: None
+                for i in range(10000)}},
+            "one long title": {"links": {
+                "https://a.example/x": {"title": "T" * 30_000_000}}},
+            "one long interpreted text": {"links": {
+                "https://a.example/x": {"interpreted": "I" * 30_000_000}}},
+            "long tags list": {"links": {
+                "https://a.example/x": {"tags": ["t" * 300] * 100_000}}},
+            "long sources list": {"links": {
+                "https://a.example/x": {"sources": [
+                    "https://s.example/" + "u" * 4000] * 6000}}},
+            "long prompts": {"links": {}, "prompts": {"p1": {
+                "text": "x" * 20_000_000, "title": "T" * 9_000_000}}},
+        }
+        for name, payload in shapes.items():
+            with self.subTest(shape=name):
+                body = json.dumps(payload).encode()
+                stored = self._run_upload_and_measure(
+                    self._login(self.alice), body)
+                self.assertLess(stored, 1 << 20)
     # --- mutant-kill tests -------------------------------------------------
 
     def test_import_rejects_export_nesting_beyond_max_depth(self):

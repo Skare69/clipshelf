@@ -48,6 +48,7 @@ from django.test import runner as test_runner
 from django.test import utils as test_utils
 
 from clipshelf import acquisition, admin_views, follows, imports, interpretation
+from clipshelf import publication
 from clipshelf import accounts, lib, models, network, services
 from clipshelf.project import settings as project_settings
 from clipshelf.api import ApiError, json_body
@@ -479,6 +480,102 @@ def prop_import_byte_budget(rng):
             else:
                 bad.append(("spend passed an empty byte ledger",))
     assert not bad, f"({len(bad)} violations) {bad[:3]}"
+
+
+# --------------------------------------------- 4c. imports._manifest storage cap
+
+def _manifest_noise(rng, limit):
+    """Random stored-copy noise: visible text, a control byte, unicode."""
+    return "".join(rng.choice("ab XYZé漢\x00n:/?")
+                   for _ in range(rng.randint(0, limit)))
+
+
+def prop_manifest_cap(rng):
+    """_manifest keeps the stored copy bounded (CLIP-380): for arbitrary
+    inputs the canonical form fits MANIFEST_MAX_BYTES plus the truncation
+    flag, counts stay truthful about the input, the first refusals and the
+    smallest fields survive, and any entry drop records truncated."""
+    # Explicit example: the CLIP-298 upload shape, one 30 MB seen value.
+    big = imports._manifest([], [], {"https://a.example/": "A" * 30_000_000},
+                            [], {"files": {}, "missing": []}, "test")
+    assert big["counts"]["seen"] == 1 and big["counts"]["links"] == 0
+    assert len(json.dumps(big, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode()) < 1 << 20
+    for _ in range(RUNS):
+        items = [{"url": f"https://e.example/{i}",
+                  **{field: _manifest_noise(rng, 8000)
+                     for field in ("title", "found", "interpreted", "cat",
+                                   "install") if rng.random() < 0.5},
+                  **{"tags": [_manifest_noise(rng, 400)
+                              for _ in range(rng.randint(0, 300))]
+                     if rng.random() < 0.5 else []},
+                  **{"sources": [_manifest_noise(rng, 3000)
+                                 if rng.random() < 0.5 else
+                                 {"url": _manifest_noise(rng, 3000),
+                                  "title": _manifest_noise(rng, 600),
+                                  "extra": _manifest_noise(rng, 3000)}
+                                 for _ in range(rng.randint(0, 300))]
+                     if rng.random() < 0.5 else []},
+                  **({"pending": rng.choice([True, False, "yes"])}
+                     if rng.random() < 0.3 else {})}
+                 for i in range(rng.randint(0, 30))]
+        prompts = [{"text": f"P{i}", "title": _manifest_noise(rng, 8000),
+                    "cat": _manifest_noise(rng, 200),
+                    "found": _manifest_noise(rng, 8000),
+                    "interpreted": rng.choice(
+                        [True, "yes", _manifest_noise(rng, 8000)])}
+                   for i in range(rng.randint(0, 20))]
+        seen = {f"https://s.example/{i}" + _manifest_noise(rng, 2400):
+                rng.choice([None, True, 3, _manifest_noise(rng, 2000),
+                            {"ts": _manifest_noise(rng, 2000)}])
+                for i in range(rng.randint(0, 400))}
+        removed = {f"removed.example/{i}" + _manifest_noise(rng, 2400)
+                   for i in range(rng.randint(0, 100))}
+        files = {"files": {f"cache/{i}/" + _manifest_noise(rng, 900):
+                           {"sha256": "0" * 64, "size": rng.randint(0, 1 << 20)}
+                           for i in range(rng.randint(0, 200))},
+                 "missing": [f"cache/gone-{i}/" + _manifest_noise(rng, 900)
+                             for i in range(rng.randint(0, 200))]}
+        refused = [_manifest_noise(rng, 300) for _ in range(rng.randint(0, 200))]
+        result = imports._manifest(items, prompts, seen, removed, files,
+                                   "test", refused=refused)
+        body = json.dumps(result, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode()
+        assert len(body) <= imports.MANIFEST_MAX_BYTES + 32, len(body)
+        counts = result["counts"]
+        assert counts["links"] == len(items), counts
+        assert counts["prompts"] == len(prompts), counts
+        assert counts["seen"] == len(seen), counts
+        assert counts["removed"] == len(removed), counts
+        assert counts["media_files"] == len(files["files"]), counts
+        assert counts["missing_media"] == len(files["missing"]), counts
+        assert counts["refused"] == len(refused), counts
+        keep = imports.MANIFEST_REFUSED_KEEP
+        assert result["refused"][:keep] == [
+            r[:imports.MAX_REFUSED_URL_LENGTH] for r in refused[:keep]]
+        # Prompt labels survive short and whole; links keep the fields_sha256.
+        # An entry missing from the stored copy was dropped to fit the cap;
+        # counts stay truthful about the input either way.
+        for p in prompts:
+            stored = result["prompts"].get(publication.prompt_key(p["text"]))
+            if stored is None:
+                continue
+            assert stored["found"] == p["found"][:imports.MANIFEST_FOUND_MAX]
+            assert stored["fields_sha256"]
+        for item in items:
+            link = result["links"].get(item["url"])
+            if link is None:
+                continue
+            assert link["tags"] == services._string_items(
+                item["tags"], services.TAGS_MAX, services.TAG_MAX)
+        kept = (len(result["seen"]) == len(seen)
+                and len(result["removed"]) == len(removed)
+                and len(result["media_files"]) == len(files["files"])
+                and len(result["missing_media"]) == len(files["missing"])
+                and len(result["refused"]) == len(refused)
+                and len(result["prompts"]) == len(prompts)
+                and len(result["links"]) == len(items))
+        assert kept or result.get("truncated") is True
 
 
 # ------------------------------------------------- 5. network._assert_public_ip
@@ -1643,6 +1740,7 @@ PROPERTIES = [
     ("admission_worker_agreement", prop_admission_worker_agreement),
     ("element_budget", prop_element_budget),
     ("import_byte_budget", prop_import_byte_budget),
+    ("manifest_cap", prop_manifest_cap),
     ("public_ip", prop_public_ip),
     ("validated", prop_validated),
     ("prompts_bound", prop_prompts_bound),
