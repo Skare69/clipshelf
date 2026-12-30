@@ -5549,33 +5549,43 @@ class ImportTests(ApiTestCase):
         # Re-uploading the same bytes under a new request id used to write
         # an ImportRequest row per upload before the budget gate: one file,
         # unbounded rows. docs/configuration.md gives the free replay to
-        # accepted ids only, so a fresh id spends the import budget first;
-        # once the budget is spent the replay answers 429 and the table
-        # stops growing. The replay of the accepted id stays free even
-        # after that.
-        with override_settings(CLIPSHELF_IMPORT_RATE="1/h/user"):
+        # accepted ids only, so a fresh id spends the import budget first:
+        # the first fresh-id replay takes the last count and binds, every
+        # further one answers 429 and writes no row. The accepted ids keep
+        # their free replay even with the budget spent.
+        with override_settings(CLIPSHELF_IMPORT_RATE="2/h/user"):
             alice = self._login(self.alice)
             content = b"[]"
-            self.assertEqual(self._post_import(alice, content).status_code, 201)
+            first = self._post_import(alice, content)
+            self.assertEqual(first.status_code, 201)
             accepted_crid = ImportRequest.objects.get(user=self.alice).request_id
+            # The last available count goes to a fresh id's replay, and its
+            # id binds for the resend.
+            replay_crid = str(uuid.uuid4())
+            replay = self._post_import(alice, content, crid=replay_crid)
+            self.assertEqual(replay.status_code, 200)
+            self.assertTrue(
+                ImportRequest.objects.filter(
+                    user=self.alice, request_id=replay_crid).exists())
+            # Every further fresh id is refused and writes no row.
             replies = [
                 self._post_import(alice, content, crid=str(uuid.uuid4()))
                 for _ in range(20)
             ]
-            # The accepted id's lost-reply replay still answers 200 with
-            # the budget exhausted.
             resend = self._post_import(alice, content, crid=str(accepted_crid))
+            resend_replay = self._post_import(alice, content, crid=replay_crid)
         self.assertEqual(
             [r.status_code for r in replies], [429] * 20)
         self.assertEqual(
             [r.json()["detail"] for r in replies],
             ["too many imports; try again soon"] * 20)
-        # The first admission's binding is the only row: the refused
-        # replays wrote none.
+        # Two budgeted admissions only: the refused replays wrote none.
         self.assertEqual(
-            ImportRequest.objects.filter(user=self.alice).count(), 1)
+            ImportRequest.objects.filter(user=self.alice).count(), 2)
         self.assertEqual(ImportRecord.objects.count(), 1)
+        # The accepted ids replay free with the budget spent.
         self.assertEqual(resend.status_code, 200)
+        self.assertEqual(resend_replay.status_code, 200)
 
     def test_errored_reupload_still_spends_the_budget(self):
         # A re-queued import runs the worker again, so it is new work: the
@@ -5602,6 +5612,52 @@ class ImportTests(ApiTestCase):
                                         "staging"))),
             1,
         )
+
+    def test_refused_requeue_writes_no_request_row(self):
+        # A fresh id over an errored record used to bind before the
+        # re-queue's spend: the refused retry would still grow the table.
+        # Only a spend may write the row, so a refused re-queue writes none.
+        with override_settings(CLIPSHELF_IMPORT_RATE="1/h/user"):
+            alice = self._login(self.alice)
+            content = b"[]"
+            self.assertEqual(self._post_import(alice, content).status_code, 201)
+            record = ImportRecord.objects.get()
+            record.manifest["status"] = "error"
+            record.manifest["error"] = "offline"
+            record.save(update_fields=["manifest"])
+            retry = self._post_import(alice, content)
+        self.assertEqual(retry.status_code, 429)
+        # The first admission's binding is the only row: the refused
+        # re-queue wrote none.
+        self.assertEqual(
+            ImportRequest.objects.filter(user=self.alice).count(), 1)
+        self.assertEqual(record.manifest["status"], "error")
+
+    def test_requeued_import_binds_its_fresh_id_for_the_resend(self):
+        # A successful re-queue durably binds its fresh id: the resend of a
+        # lost 201 replays with no counts left instead of paying again and
+        # answering 429.
+        with override_settings(CLIPSHELF_IMPORT_RATE="2/h/user"):
+            alice = self._login(self.alice)
+            content = b"[]"
+            self.assertEqual(self._post_import(alice, content).status_code, 201)
+            record = ImportRecord.objects.get()
+            record.manifest["status"] = "error"
+            record.manifest["error"] = "offline"
+            record.save(update_fields=["manifest"])
+            crid = str(uuid.uuid4())
+            requeued = self._post_import(alice, content, crid=crid)
+            self.assertEqual(requeued.status_code, 201)
+            # The re-queue spent the last count; the resend must not need
+            # one.
+            resend = self._post_import(alice, content, crid=crid)
+        self.assertEqual(resend.status_code, 200)
+        self.assertEqual(resend.json()["import"]["id"], str(record.id))
+        self.assertEqual(resend.json()["import"]["status"], "pending")
+        # One row per budgeted admission: the first upload and the
+        # re-queue's fresh id.
+        self.assertEqual(
+            ImportRequest.objects.filter(user=self.alice).count(), 2)
 
 
 class ImportReplayConcurrencyTests(TransactionTestCase):
@@ -5651,20 +5707,28 @@ class ImportReplayConcurrencyTests(TransactionTestCase):
         }
         return client.post("/api/import", data=data)
 
-    def test_same_fresh_request_id_at_once_500s_never_and_binds_one_row(self):
-        content = b"[]"
-        self.assertEqual(
-            self._post_import(self._login(self.alice), content,
-                              crid=str(uuid.uuid4())).status_code, 201)
-        crid = str(uuid.uuid4())
+    def _race_two_posts(self, crid, content):
+        """Run the same fresh request id on two threads, both held between
+        the unbound lookup and the insert: the race under test is the
+        duplicate insert, not thread scheduling. Returns (statuses,
+        failures)."""
         barrier = threading.Barrier(2, timeout=10)
+        real_bind = services.bind_import_request
+
+        def gated_bind(user, request_id, record):
+            # Both requests passed the lookup (both saw the id unbound)
+            # before either insert starts.
+            barrier.wait()
+            return real_bind(user, request_id, record)
+
         statuses, failures = [], []
 
         def fire():
             try:
                 client = self._login(self.alice)
-                barrier.wait()
-                response = self._post_import(client, content, crid=crid)
+                with mock.patch.object(services, "bind_import_request",
+                                       side_effect=gated_bind):
+                    response = self._post_import(client, content, crid=crid)
                 statuses.append(response.status_code)
             except Exception as exc:  # surfaced below, never hidden
                 failures.append(exc)
@@ -5679,12 +5743,42 @@ class ImportReplayConcurrencyTests(TransactionTestCase):
         for thread in threads:
             self.assertFalse(thread.is_alive())
         self.assertEqual(failures, [])
-        # Both uploads replay the record; the loser of the binding race
-        # stays a no-op instead of a 500.
+        return statuses, failures
+
+    def test_same_fresh_request_id_at_once_500s_never_and_binds_one_row(self):
+        content = b"[]"
+        self.assertEqual(
+            self._post_import(self._login(self.alice), content,
+                              crid=str(uuid.uuid4())).status_code, 201)
+        crid = str(uuid.uuid4())
+        statuses, _failures = self._race_two_posts(crid, content)
+        # Both uploads replay the record; the loser of the duplicate-insert
+        # race stays a no-op instead of a 500.
         self.assertEqual(sorted(statuses), [200, 200])
         self.assertEqual(
             ImportRequest.objects.filter(
                 user=self.alice, request_id=uuid.UUID(crid)).count(), 1)
+
+    def test_same_fresh_request_id_requeue_race_binds_one_row(self):
+        # The duplicate insert can also land on the re-queue path: one
+        # re-queue wins (201), the loser replays the live pending state,
+        # and the id still carries exactly one binding row.
+        content = b"[]"
+        self.assertEqual(
+            self._post_import(self._login(self.alice), content,
+                              crid=str(uuid.uuid4())).status_code, 201)
+        record = ImportRecord.objects.get()
+        record.manifest["status"] = "error"
+        record.manifest["error"] = "old failure"
+        record.save(update_fields=["manifest"])
+        crid = str(uuid.uuid4())
+        statuses, _failures = self._race_two_posts(crid, content)
+        self.assertEqual(sorted(statuses), [200, 201])
+        self.assertEqual(
+            ImportRequest.objects.filter(
+                user=self.alice, request_id=uuid.UUID(crid)).count(), 1)
+        record.refresh_from_db()
+        self.assertEqual(record.manifest["status"], "pending")
 
 
 class ImportStagingQuotaTests(ApiTestCase):
