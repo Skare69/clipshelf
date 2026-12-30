@@ -837,6 +837,61 @@ class ImportTests(MigrationMixin, TestCase):
                 entry__collection=self.personal)},
             {"legacy-import"})
 
+    def test_staged_legacy_import_member_cannot_resolve_import_cache(self):
+        # CLIP-342: import-cache is one shared directory for the whole
+        # server, so a member's staged import must not resolve media from
+        # it even when the referenced file exists: the reference is
+        # reported missing and nothing is copied.
+        shared = Path(self.tmp) / "import-cache"
+        shared.mkdir()
+        (shared / Path(CACHE_NAME).name).write_bytes(CACHE_BYTES)
+        staging_rel = "staging/legacy-library.json"
+        with override_settings(DATA_DIR=str(self.tmp)):
+            (Path(self.tmp) / "staging").mkdir(parents=True, exist_ok=True)
+            (Path(self.tmp) / staging_rel).write_bytes(self.input_bytes)
+            record = models.ImportRecord.objects.create(
+                user=self.user, input_digest=uuid.uuid4().hex,
+                manifest={"status": "pending", "format": "legacy",
+                          "staging": staging_rel,
+                          "collection_id": str(self.personal.id)})
+            with mock.patch("clipshelf.acquisition.acquire",
+                            side_effect=fake_acquire):
+                result = imports.run_staged_import(record)
+        self.assertEqual(result["manifest"]["missing_media"], [CACHE_NAME])
+        self.assertEqual(result["manifest"]["media_files"], {})
+        self.assertEqual(models.Asset.objects.count(), 0,
+                         "a member's import copied shared import-cache media")
+        self.assertTrue(models.Entry.objects.filter(
+            collection=self.personal, kind="link",
+            key="https://github.com/a/b").exists())
+
+    def test_staged_legacy_import_resolves_import_cache_for_admin(self):
+        # The app admin's own staged import keeps the operator's migration
+        # flow: the shared directory resolves for is_app_admin users only.
+        self.user.is_app_admin = True
+        self.user.save(update_fields=["is_app_admin"])
+        shared = Path(self.tmp) / "import-cache"
+        shared.mkdir()
+        (shared / Path(CACHE_NAME).name).write_bytes(CACHE_BYTES)
+        staging_rel = "staging/legacy-library.json"
+        with override_settings(DATA_DIR=str(self.tmp)):
+            (Path(self.tmp) / "staging").mkdir(parents=True, exist_ok=True)
+            (Path(self.tmp) / staging_rel).write_bytes(self.input_bytes)
+            record = models.ImportRecord.objects.create(
+                user=self.user, input_digest=uuid.uuid4().hex,
+                manifest={"status": "pending", "format": "legacy",
+                          "staging": staging_rel,
+                          "collection_id": str(self.personal.id)})
+            with mock.patch("clipshelf.acquisition.acquire",
+                            side_effect=fake_acquire):
+                result = imports.run_staged_import(record)
+        manifest = result["manifest"]
+        self.assertEqual(manifest["counts"]["media_files"], 1)
+        self.assertEqual(manifest["counts"]["missing_media"], 0)
+        self.assertEqual(manifest["media_files"][CACHE_NAME]["sha256"],
+                         hashlib.sha256(CACHE_BYTES).hexdigest())
+        self.assertEqual(models.Asset.objects.count(), 1)
+
     def test_staged_upload_reads_the_same_bytes_as_admission(self):
         # Admission parses the spooled bytes with json's BOM/UTF-16 sniffing;
         # the worker must use the same decoder, or a 201 upload dies in the

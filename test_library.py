@@ -4172,6 +4172,11 @@ class ImportTests(ApiTestCase):
         self.assertEqual(listing.json()["count"], 0)
 
     def test_upload_replay_of_cli_import_reports_its_own_refused_url(self):
+        # run_staged_import attaches import-cache for the app admin only
+        # (CLIP-342), so the CLI/worker digest parity below holds for the
+        # admin importer, the operator's own migration account.
+        self.alice.is_app_admin = True
+        self.alice.save(update_fields=["is_app_admin"])
         alice = self._login(self.alice)
         accepted = "https://good.example/page"
         cli_refused = "https:refused.example/cli"

@@ -56,16 +56,23 @@ def run_staged_import(record):
     fmt, args = parse_upload(payload)
     if fmt == "legacy":
         # Legacy library.json upload: media referenced as cache/<sha1>.<ext> is
-        # resolved from <DATA_DIR>/import-cache — copy the old installation's
-        # cache/ directory there before importing to retain its media;
-        # unresolved files are recorded in the manifest's missing list.
-        cache = _data("import-cache")
+        # resolved from <DATA_DIR>/import-cache — the operator copies the old
+        # installation's cache/ directory there, and only the app admin's
+        # import resolves from it. The directory is one shared pool for the
+        # whole server, so a member's import would otherwise copy any file it
+        # can name into the member's own collection (CLIP-342). A member's
+        # import comes in without media, and the manifest lists every
+        # reference as missing.
+        cache_dir = None
+        if record.user.is_app_admin:
+            shared = _data("import-cache")
+            cache_dir = str(shared) if shared.is_dir() else None
         return import_items(
             user=record.user,
             collection_id=manifest.get("collection_id"),
             client_request_id=manifest.get("client_request_id"),
             record=record,
-            cache_dir=str(cache) if cache.is_dir() else None,
+            cache_dir=cache_dir,
             origin="legacy-import",
             **args,
         )
