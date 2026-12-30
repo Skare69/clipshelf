@@ -698,7 +698,9 @@ class ImportRecord(models.Model):
 
 class ImportRequest(models.Model):
     """Durable per-user binding of every accepted import request id to the
-    ImportRecord that consumed it, including same-digest 200 retries. The
+    ImportRecord that consumed it, including same-digest 200 retries the
+    import budget admits (a fresh request id binds only after its spend, so
+    a replay flood under new ids writes no rows past the budget). The
     database unique constraint is the only request-id uniqueness enforced
     under concurrent uploads; manifest["client_request_id"] is an
     informational copy, never a lookup path."""

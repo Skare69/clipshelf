@@ -5545,6 +5545,38 @@ class ImportTests(ApiTestCase):
             1,
         )
 
+    def test_fresh_id_replay_of_one_upload_stays_budget_bounded(self):
+        # Re-uploading the same bytes under a new request id used to write
+        # an ImportRequest row per upload before the budget gate: one file,
+        # unbounded rows. docs/configuration.md gives the free replay to
+        # accepted ids only, so a fresh id spends the import budget first;
+        # once the budget is spent the replay answers 429 and the table
+        # stops growing. The replay of the accepted id stays free even
+        # after that.
+        with override_settings(CLIPSHELF_IMPORT_RATE="1/h/user"):
+            alice = self._login(self.alice)
+            content = b"[]"
+            self.assertEqual(self._post_import(alice, content).status_code, 201)
+            accepted_crid = ImportRequest.objects.get(user=self.alice).request_id
+            replies = [
+                self._post_import(alice, content, crid=str(uuid.uuid4()))
+                for _ in range(20)
+            ]
+            # The accepted id's lost-reply replay still answers 200 with
+            # the budget exhausted.
+            resend = self._post_import(alice, content, crid=str(accepted_crid))
+        self.assertEqual(
+            [r.status_code for r in replies], [429] * 20)
+        self.assertEqual(
+            [r.json()["detail"] for r in replies],
+            ["too many imports; try again soon"] * 20)
+        # The first admission's binding is the only row: the refused
+        # replays wrote none.
+        self.assertEqual(
+            ImportRequest.objects.filter(user=self.alice).count(), 1)
+        self.assertEqual(ImportRecord.objects.count(), 1)
+        self.assertEqual(resend.status_code, 200)
+
     def test_errored_reupload_still_spends_the_budget(self):
         # A re-queued import runs the worker again, so it is new work: the
         # budget gate stays on the requeue path, not only on first
@@ -5570,6 +5602,89 @@ class ImportTests(ApiTestCase):
                                         "staging"))),
             1,
         )
+
+
+class ImportReplayConcurrencyTests(TransactionTestCase):
+    """Two simultaneous uploads of the same bytes under one fresh request
+    id: neither request may answer 500 and the unique (user, request_id)
+    pair holds at most one binding row.
+
+    TransactionTestCase, not TestCase: the requests run on their own
+    threads with their own connections, so the first admission's committed
+    record must be visible to them."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="clipshelf-import-concurrency-test-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        override = override_settings(DATA_DIR=tmp)
+        override.enable()
+        self.addCleanup(override.disable)
+        # The import budget counts in the process-local cache.
+        cache.clear()
+        self.alice = self._user("alice@example.com")
+        self.instance_id = str(services.get_settings().instance_id)
+
+    def _user(self, email):
+        user = User.objects.create_user(
+            username=email, email=email, password=PASSWORD
+        )
+        EmailAddress.objects.create(
+            user=user, email=email, verified=True, primary=True
+        )
+        return user
+
+    def _login(self, user):
+        client = Client()
+        client.force_login(user)
+        return client
+
+    def _post_import(self, client, content, crid):
+        destination = services.personal_collection(self.alice)
+        data = {
+            "client_request_id": crid,
+            "collection_id": str(destination.id),
+            "instance_id": self.instance_id,
+            "user_id": str(self.alice.id),
+            "file": SimpleUploadedFile(
+                "tiktok.json", content, content_type="application/json"
+            ),
+        }
+        return client.post("/api/import", data=data)
+
+    def test_same_fresh_request_id_at_once_500s_never_and_binds_one_row(self):
+        content = b"[]"
+        self.assertEqual(
+            self._post_import(self._login(self.alice), content,
+                              crid=str(uuid.uuid4())).status_code, 201)
+        crid = str(uuid.uuid4())
+        barrier = threading.Barrier(2, timeout=10)
+        statuses, failures = [], []
+
+        def fire():
+            try:
+                client = self._login(self.alice)
+                barrier.wait()
+                response = self._post_import(client, content, crid=crid)
+                statuses.append(response.status_code)
+            except Exception as exc:  # surfaced below, never hidden
+                failures.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=fire) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(failures, [])
+        # Both uploads replay the record; the loser of the binding race
+        # stays a no-op instead of a 500.
+        self.assertEqual(sorted(statuses), [200, 200])
+        self.assertEqual(
+            ImportRequest.objects.filter(
+                user=self.alice, request_id=uuid.UUID(crid)).count(), 1)
 
 
 class ImportStagingQuotaTests(ApiTestCase):

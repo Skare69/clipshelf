@@ -383,9 +383,14 @@ def ensure_job_budget(user, additional):
 def import_for_request(user, request_id, input_digest, collection):
     """First admission pass, before payload parsing: raise ValidationError
     (code="conflict") when the request id was accepted for a different digest
-    or the digest already lives in another collection; return the record to
-    replay on a same-digest retry (the caller re-queues an errored record
-    instead of replaying it), None when the upload may create."""
+    or the digest already lives in another collection; return (record, bound)
+    where record is the record to replay on a same-digest retry (the caller
+    re-queues an errored record instead of replaying it) and bound says
+    whether the request id already carries its binding; (None, False) when
+    the upload may create. The caller owns the bind: a fresh request id over
+    a known digest writes its row only after its own import-budget spend
+    (admit_upload), so repeated uploads under new ids cannot grow the table
+    past the budget."""
     binding = (
         ImportRequest.objects.select_related("record")
         .filter(user=user, request_id=request_id)
@@ -397,13 +402,12 @@ def import_for_request(user, request_id, input_digest, collection):
         )
     existing = ImportRecord.objects.filter(user=user, input_digest=input_digest).first()
     if existing is None:
-        return None
+        return None, False
     if (existing.manifest or {}).get("collection_id") != str(collection.id):
         raise ValidationError(
             "file was already imported to a different collection", code="conflict"
         )
-    bind_import_request(user, request_id, existing)
-    return existing
+    return existing, binding is not None
 
 
 def _staging_finished_at(completed_at, created_at):
@@ -558,9 +562,13 @@ def admit_import(user, request_id, input_digest, collection, staging_rel, fmt,
         # race; both inserts above rolled back together. Re-run the first
         # admission pass: it replays the winner or raises the matching
         # conflict under the same policy as the pre-insert check.
-        record = import_for_request(user, request_id, input_digest, collection)
+        record, _bound = import_for_request(
+            user, request_id, input_digest, collection)
         if record is None:
             raise
+        # This request already spent its own budget in admit_upload, so its
+        # id binds here like every accepted request id.
+        bind_import_request(user, request_id, record)
         return record, False
     return record, True
 
@@ -678,12 +686,29 @@ def admit_upload(request, user, request_id, input_digest, collection,
 
     # Upload retry identity is the file digest, not the request id alone;
     # every previously accepted request id is durably bound to its record.
-    existing = import_for_request(user, request_id, input_digest, collection)
+    existing, bound = import_for_request(user, request_id, input_digest, collection)
     requeue = (
         existing is not None
         and (existing.manifest or {}).get("status") == ImportRecord.Status.ERROR
     )
     if existing is not None and not requeue:
+        # The free replay belongs to the accepted id only (the outbox retry
+        # of a timed-out upload): a fresh id over a known digest spends the
+        # import budget before its replay writes the binding row, so one
+        # file under endless new ids cannot grow the table past the budget.
+        if not bound:
+            allowed = ratelimit.consume(
+                request,
+                app="clipshelf",
+                action="import",
+                config={"import": getattr(
+                    settings, "CLIPSHELF_IMPORT_RATE", "10/h/user")},
+                user=user,
+            )
+            if not allowed:
+                raise ValidationError(
+                    "too many imports; try again soon", code="rate_limited")
+            bind_import_request(user, request_id, existing)
         return ImportAdmission("replay", existing)
 
     # New work only: a first admission or an errored record's re-run queues
@@ -734,6 +759,9 @@ def admit_upload(request, user, request_id, input_digest, collection,
         # pending count and the re-run reserves its whole item count again,
         # so a giant errored import re-runs only after the backlog drains.
         ensure_job_budget(user, len(args["items"]))
+        # The re-queue's spend above backs the fresh id's binding row too.
+        if not bound:
+            bind_import_request(user, request_id, existing)
         # An errored import no longer blocks its bytes: the validated
         # re-upload moves the record back to pending on this fresh spool and
         # the worker runs it again. The re-queue runs after the checks above,
