@@ -4,6 +4,7 @@ stays collection-scoped, and no stored key is ever rewritten. The policy
 mirrors the prompt SHA-1/SHA-256 dual identity: legacy forms are recognized
 at every lookup, never minted, never migrated."""
 import json
+import os
 import shutil
 import tempfile
 import uuid
@@ -337,18 +338,12 @@ class ManifestCapTests(TestCase):
             "links": links or {},
         }
 
-    def _fit_limit(self):
-        """The size the fit rounds drive the manifest under: the cap minus
-        the measured cost of the truncation flag they add."""
-        return (imports.MANIFEST_MAX_BYTES
-                - imports._pop_cost(True, key="truncated"))
-
     def _padded_to_over(self, manifest, target_over):
         """Lengthen the skeleton's generated_at until the manifest's
-        excess over the fit limit equals target_over stored bytes; the
-        fixture pins behavior by measurement, so serializer drift cannot
-        flip it."""
-        current = imports._byte_len(manifest) - self._fit_limit()
+        excess over the cap equals target_over stored bytes; the fixture
+        pins behavior by measurement, so serializer drift cannot flip
+        it."""
+        current = imports._byte_len(manifest) - imports.MANIFEST_MAX_BYTES
         pad = (len(manifest.get("generated_at") or "") + target_over
                - current)
         manifest["generated_at"] = "p" * max(pad, 0)
@@ -356,45 +351,99 @@ class ManifestCapTests(TestCase):
 
     def _path_fixture(self, target_over):
         """Paths are the only sizable collection and sit just over the
-        fit limit: every other collection stays tiny, so the test watches
-        the list drop stop where the measured excess says and not
-        escalate."""
-        probe = (imports._byte_len(["", "x"]) - imports._byte_len([""]))
+        cap: every other collection stays tiny, so the test watches the
+        list drop stop where the measured excess says and not escalate.
+        target_over includes the flag's reserved cost, because the fit
+        only runs once the manifest is over the cap."""
+        probe = imports._pop_cost("x")
         base = self._fit_fixture(
             missing=[],
             refused=[f"https://x.example/{i}" for i in range(25)],
             prompts={"0" * 64: {"interpreted": "p"}},
             links={"https://l.example/": {"interpreted": "l"}})
-        count = (self._fit_limit() + target_over
+        count = (imports.MANIFEST_MAX_BYTES + target_over
                  - imports._byte_len(base)) // probe
         base["missing_media"] = ["x"] * count
         self._padded_to_over(base, target_over)
         return base, count
 
+    def _paths_below_the_cap(self, from_cap):
+        """Paths are the only sizable collection and the whole manifest
+        sits below the cap by at least from_cap bytes: the fit must not
+        touch it at all."""
+        probe = imports._pop_cost("x")
+        base = self._fit_fixture(
+            missing=[],
+            refused=[f"https://x.example/{i}" for i in range(25)],
+            prompts={"0" * 64: {"interpreted": "p"}},
+            links={"https://l.example/": {"interpreted": "l"}})
+        count = (imports.MANIFEST_MAX_BYTES - from_cap
+                 - imports._byte_len(base)) // probe
+        base["missing_media"] = ["x"] * count
+        self.assertLess(imports._byte_len(base),
+                        imports.MANIFEST_MAX_BYTES)
+        return base, count
+
     def test_list_drop_stops_at_the_measured_need(self):
-        # A list pop frees its entry plus the ", " separator. The old
-        # one-byte credit under-counted, so the loop popped one path more
-        # than the excess required. Costs are now measured with the same
-        # serializer that stores the manifest.
-        manifest, count = self._path_fixture(9)  # two pops free 10 bytes
+        # A list pop frees its entry plus the ", " separator; the drop
+        # loop pops exactly the measured need (over the cap the flag's
+        # reserved cost is part of the need). The old one-byte credit
+        # under-counted and popped past it.
+        flag_cost = imports._pop_cost(True, key="truncated")
+        probe = imports._pop_cost("x")
+        manifest, count = self._path_fixture(9)
         out = imports._fit_manifest(manifest)
-        self.assertEqual(len(out["missing_media"]), count - 2)
+        self.assertEqual(len(out["missing_media"]),
+                         count - (9 + flag_cost + probe - 1) // probe)
         self.assertEqual(len(out["refused"]), 25)
         self.assertEqual(len(out["links"]), 1)
         self.assertLessEqual(imports._byte_len(out),
                              imports.MANIFEST_MAX_BYTES)
         self.assertTrue(out["truncated"])
 
-    def test_fit_keeps_thousands_of_paths_when_the_excess_is_small(self):
-        # Correct byte counts leave room for thousands of paths; the
-        # dropper must not strip the collection because the excess is
-        # small. (An earlier test pinned the wrong, lossy result.)
-        manifest, count = self._path_fixture(5)  # one pop frees 5 bytes
+    def test_fit_keeps_every_path_when_the_manifest_fits(self):
+        # Correct byte counts leave room for every path: a manifest below
+        # the cap fits, no flag is owed, and the fit must not strip the
+        # collection. (Two earlier tests pinned the wrong, lossy result
+        # because their fixtures sat below the cap while the fit compared
+        # against the reduced limit.)
+        manifest, count = self._paths_below_the_cap(10)
         out = imports._fit_manifest(manifest)
-        self.assertEqual(len(out["missing_media"]), count - 1)
-        self.assertGreaterEqual(len(out["missing_media"]), 90_000)
+        self.assertEqual(len(out["missing_media"]), count)
+        self.assertGreaterEqual(count, 90_000)
+        self.assertNotIn("truncated", out)
         self.assertEqual(len(out["refused"]), 25)
         self.assertEqual(len(out["links"]), 1)
+
+    def test_fit_keeps_both_paths_below_the_cap(self):
+        # The old test's fixture sat 10 bytes below the full cap and still
+        # demanded two fewer paths; the correct result keeps both.
+        base = self._fit_fixture(
+            refused=[f"https://x.example/{i}" for i in range(25)],
+            prompts={"0" * 64: {"interpreted": "p"}},
+            links={"https://l.example/": {"interpreted": "l"}})
+        base["missing_media"] = ["a", "b"]
+        self._padded_to_over(base, -10)  # 10 bytes below the cap
+        out = imports._fit_manifest(base)
+        self.assertEqual(out["missing_media"], ["a", "b"])
+        self.assertNotIn("truncated", out)
+
+    def test_fit_adds_no_flag_when_the_manifest_fits(self):
+        # The flag records dropped entries; a manifest 10 bytes below the
+        # cap that fits keeps its only link and gains no flag. The old fit
+        # compared against the reduced limit first, so a manifest inside
+        # (cap - flag cost, cap) lost its only link.
+        links = {"https://l.example/": {"interpreted": "l" * 250_000}}
+        manifest = self._fit_fixture(links=links)
+        self._padded_to_over(manifest, -10)  # 10 bytes below the cap
+        self.assertLess(imports._byte_len(manifest),
+                        imports.MANIFEST_MAX_BYTES)
+        self.assertGreater(imports._byte_len(manifest),
+                           imports.MANIFEST_MAX_BYTES
+                           - imports._pop_cost(True, key="truncated"))
+        out = imports._fit_manifest(manifest)
+        self.assertEqual(len(out["links"]), 1)
+        self.assertNotIn("truncated", out)
 
     def test_map_drop_stops_at_the_measured_need(self):
         # A map entry frees its key, its value and the ": " pair plus one
@@ -406,13 +455,39 @@ class ManifestCapTests(TestCase):
         manifest = self._fit_fixture(seen={**tiny, **big})
         one_pop = (imports._byte_len({"": 0, "https://a.example/": "x" * 90_000})
                    - imports._byte_len({"": 0}))
-        self._padded_to_over(manifest, one_pop - 1)
+        flag_cost = imports._pop_cost(True, key="truncated")
+        self._padded_to_over(manifest, one_pop - 1 - flag_cost)
         out = imports._fit_manifest(manifest)
         self.assertEqual(len(out["seen"]), 1)
         self.assertIn("https://b.example/", out["seen"])
         self.assertLessEqual(imports._byte_len(out),
                              imports.MANIFEST_MAX_BYTES)
         self.assertTrue(out["truncated"])
+
+    def test_missing_media_dedupe_stays_linear(self):
+        # Deduplicating the missing list scanned every earlier path for
+        # each new one: at the allowed 16,000 distinct paths that is about
+        # 128 million comparisons before the fit even runs. Membership is
+        # set-based now; the probe counts value comparisons through a
+        # normpath stub.
+        class CountingPath(str):
+            hits = 0
+
+            def __eq__(self, other):
+                CountingPath.hits += 1
+                return str.__eq__(self, other)
+
+            def __hash__(self):
+                return str.__hash__(self)
+
+        paths = [f"cache/gone-{i}" for i in range(2500)]
+        with mock.patch.object(os.path, "normpath",
+                               lambda p: CountingPath(str(p))):
+            result = imports._manifest(
+                [], [], {}, [], {"files": {}, "missing": paths}, "test")
+        self.assertLess(CountingPath.hits, 20_000)
+        self.assertEqual(len(result["missing_media"]), 2500)
+        self.assertNotIn("truncated", result)
 
     def test_truncation_flag_fits_inside_the_cap(self):
         # The flag costs about 20 stored bytes; fitting to the cap before

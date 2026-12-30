@@ -745,26 +745,31 @@ def _bound_media(files_record):
     relative path — redundant spellings of one file collapse instead of
     storing twice — and any path past MANIFEST_PATH_MAX is omitted whole,
     never merged, because shortening a key could fuse two files ahead of
-    counts. Returns the bounded copies plus whether anything was omitted
-    or collapsed (the caller records truncated)."""
+    counts. Dedupe runs against sets, never the growing list (16,000
+    distinct paths made the list scan quadratic). Returns the bounded
+    copies plus whether anything was omitted or collapsed (the caller
+    records truncated)."""
     files, missing, bounded = {}, [], False
+    seen_files, seen_missing = set(), set()
     for rel, rec in files_record["files"].items():
         key = os.path.normpath(str(rel))
         if len(key) > MANIFEST_PATH_MAX:
             bounded = True
             continue
-        if key in files:
+        if key in seen_files:
             bounded = True
             continue
+        seen_files.add(key)
         files[key] = rec
     for rel in files_record["missing"]:
         key = os.path.normpath(str(rel))
         if len(key) > MANIFEST_PATH_MAX:
             bounded = True
             continue
-        if key in missing:
+        if key in seen_missing:
             bounded = True
             continue
+        seen_missing.add(key)
         missing.append(key)
     return files, missing, bounded
 
@@ -823,12 +828,17 @@ def _fit_manifest(manifest):
     anything — or one that finds the skeleton alone over the cap —
     records truncated, and the flag's own stored cost is measured and
     reserved before the fit, so the returned manifest never sits over the
-    cap because of it."""
+    cap because of it. A manifest at or under the cap returns untouched."""
+    # The cap is the drop boundary: a manifest that fits under it is
+    # returned untouched — no drops, and no flag, because the flag records
+    # dropped entries. The flag's reserved cost is only owed once the fit
+    # actually runs, so a manifest a few bytes below the cap keeps its
+    # last entries instead of losing them to the reserve.
+    if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
+        return manifest
     flag_cost = _pop_cost(True, key="truncated")
     limit = (MANIFEST_MAX_BYTES if "truncated" in manifest
              else MANIFEST_MAX_BYTES - flag_cost)
-    if _byte_len(manifest) <= limit:
-        return manifest
     steps = (("seen", 0), ("removed", 0), ("missing_media", 0),
              ("media_files", 0), ("refused", MANIFEST_REFUSED_KEEP),
              ("prompts", 0), ("links", 0))

@@ -586,6 +586,10 @@ def prop_manifest_cap(rng):
                 and len(result["prompts"]) == len(prompts)
                 and len(result["links"]) == len(items))
         assert kept or result.get("truncated") is True
+        # A stored copy that kept everything was never truncated, so it
+        # carries no flag (the flag records dropped or omitted entries).
+        if kept:
+            assert "truncated" not in result, result.get("truncated")
 
 
 # ------------------------------------------------- 5. network._assert_public_ip
