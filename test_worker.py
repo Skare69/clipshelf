@@ -1492,9 +1492,9 @@ class ImportDestinationRecheckTests(WorkerMixin, TransactionTestCase):
         models.Membership.objects.create(collection=shared, user=self.user)
         real_stage = imports._stage_items
 
-        def stage_then_revoke(items, cache_dir, staging):
+        def stage_then_revoke(items, cache_dir, staging, **kwargs):
             revoke(shared)
-            return real_stage(items, cache_dir, staging)
+            return real_stage(items, cache_dir, staging, **kwargs)
 
         with override_settings(DATA_DIR=str(self.tmp)), \
                 mock.patch("clipshelf.acquisition.acquire", side_effect=fake_acquire), \

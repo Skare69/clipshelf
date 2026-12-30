@@ -837,6 +837,152 @@ class ImportTests(MigrationMixin, TestCase):
                 entry__collection=self.personal)},
             {"legacy-import"})
 
+    def test_member_upload_replays_cli_import_without_cache_read(self):
+        # CLIP-342 send-back: the same account's upload of a library the
+        # CLI already imported must replay (created False) with the
+        # destination guard intact, and the member's digest must not read
+        # the shared import-cache. A payload without cache-shaped media
+        # references cannot depend on the directory.
+        library = library_dict()
+        del library["links"]["https://github.com/a/b"]["cache"]
+        self.library = library
+        input_bytes = self.write_library()
+        shared = Path(self.tmp) / "import-cache"
+        shared.mkdir()
+        (shared / Path(CACHE_NAME).name).write_bytes(b"<html>decoy</html>")
+        staging_rel = "staging/legacy-library.json"
+        with override_settings(DATA_DIR=str(self.tmp)):
+            (Path(self.tmp) / "staging").mkdir(parents=True, exist_ok=True)
+            (Path(self.tmp) / staging_rel).write_bytes(input_bytes)
+            out = io.StringIO()
+            with mock.patch("clipshelf.acquisition.acquire",
+                            side_effect=fake_acquire):
+                call_command("import_library", "--user", "m1@example.com",
+                             "--input", str(self.library_path),
+                             "--cache", str(shared), stdout=out)
+                self.assertIn("imported:", out.getvalue())
+                record = models.ImportRecord.objects.create(
+                    user=self.user, input_digest=uuid.uuid4().hex,
+                    manifest={"status": "pending", "format": "legacy",
+                              "staging": staging_rel,
+                              "collection_id": str(self.personal.id)})
+                result = imports.run_staged_import(record)
+        self.assertFalse(result["created"],
+                         "member upload must replay the CLI import")
+        cli_record = models.ImportRecord.objects.get(
+            user=self.user, input_digest=result["digest"])
+        self.assertEqual(cli_record.input_digest, result["digest"])
+        # The destination guard survived the digest parity: the same bytes
+        # into another collection raise the replay conflict instead of
+        # importing again.
+        other = models.Collection.objects.create(
+            name="Other", kind="shared", owner=self.user)
+        record2 = models.ImportRecord.objects.create(
+            user=self.user, input_digest=uuid.uuid4().hex,
+            manifest={"status": "pending", "format": "legacy",
+                      "staging": staging_rel,
+                      "collection_id": str(other.id)})
+        with override_settings(DATA_DIR=str(self.tmp)):
+            with self.assertRaises(ValidationError) as raised:
+                imports.run_staged_import(record2)
+        self.assertEqual(raised.exception.code, "conflict")
+        self.assertFalse(models.Entry.objects.filter(collection=other).exists())
+
+    def test_member_import_digest_ignores_import_cache(self):
+        # CLIP-342: the digest domain a member's staged import enters must
+        # not read the shared import-cache. The same payload digests
+        # identically with the referenced file absent, present, or present
+        # with different contents; the directory string itself is public
+        # settings and stays in the digest for CLI replay parity.
+        items = [{"url": u, **e} for u, e in library_dict()["links"].items()
+                 if "cache" in e]
+        digests = []
+        shared = Path(self.tmp) / "import-cache"
+        cache_page = shared / Path(CACHE_NAME).name
+        for state in ("absent", "present", "changed"):
+            if state == "present":
+                shared.mkdir()
+                cache_page.write_bytes(CACHE_BYTES)
+            elif state == "changed":
+                cache_page.write_bytes(b"<html>other page</html>")
+            with override_settings(DATA_DIR=str(self.tmp)):
+                digests.append(imports._input_digest(
+                    items, [], {}, {}, str(shared), resolve_cache=False))
+        self.assertEqual(digests[0], digests[1])
+        self.assertEqual(digests[0], digests[2])
+
+    def test_member_import_digest_reads_cache_bytes_for_admin(self):
+        # The admin's resolution stays content-sensitive: a changed cache
+        # file changes the digest, so a repeat import after a cache refresh
+        # is a new identity, not a silent replay.
+        items = [{"url": u, **e} for u, e in library_dict()["links"].items()
+                 if "cache" in e]
+        shared = Path(self.tmp) / "import-cache"
+        shared.mkdir()
+        cache_page = shared / Path(CACHE_NAME).name
+        with override_settings(DATA_DIR=str(self.tmp)):
+            cache_page.write_bytes(CACHE_BYTES)
+            first = imports._input_digest(
+                items, [], {}, {}, str(shared), resolve_cache=True)
+            cache_page.write_bytes(b"<html>other page</html>")
+            second = imports._input_digest(
+                items, [], {}, {}, str(shared), resolve_cache=True)
+        self.assertNotEqual(first, second)
+
+    def test_member_missing_media_lists_only_accepted_entries(self):
+        # Refused and removed entries never reach staging: their cache
+        # references appear in neither missing_media nor media_files. The
+        # missing list covers accepted entries of a new import only; the
+        # accepted entry's own reference is missing because a member's
+        # import never resolves the shared directory.
+        library = library_dict()
+        library["links"]["https://removed.example/x"]["cache"] = CACHE_NAME
+        library["links"]["ftp://example.com/refused"] = {
+            "title": "R", "cache": CACHE_NAME}
+        self.library = library
+        input_bytes = self.write_library()
+        shared = Path(self.tmp) / "import-cache"
+        shared.mkdir()
+        (shared / Path(CACHE_NAME).name).write_bytes(CACHE_BYTES)
+        staging_rel = "staging/legacy-library.json"
+        with override_settings(DATA_DIR=str(self.tmp)):
+            (Path(self.tmp) / "staging").mkdir(parents=True, exist_ok=True)
+            (Path(self.tmp) / staging_rel).write_bytes(input_bytes)
+            record = models.ImportRecord.objects.create(
+                user=self.user, input_digest=uuid.uuid4().hex,
+                manifest={"status": "pending", "format": "legacy",
+                          "staging": staging_rel,
+                          "collection_id": str(self.personal.id)})
+            with mock.patch("clipshelf.acquisition.acquire",
+                            side_effect=fake_acquire):
+                result = imports.run_staged_import(record)
+        self.assertEqual(result["manifest"]["missing_media"], [CACHE_NAME])
+        self.assertEqual(result["manifest"]["media_files"], {})
+
+    def test_member_import_keeps_url_media(self):
+        # The admin gate limits only the shared import-cache directory:
+        # media from public URLs still imports for members, so neither the
+        # hint nor the report may claim members import without media.
+        buf = io.BytesIO()
+        Image.new("RGB", (1, 1)).save(buf, format="PNG")
+        png = buf.getvalue()
+        staging_rel = "staging/legacy-library.json"
+        payload = json.dumps({"links": {"https://example.com/gallery": {
+            "title": "G",
+            "images": [{"url": "https://img.example/1.png"}]}}}).encode()
+        with override_settings(DATA_DIR=str(self.tmp)):
+            (Path(self.tmp) / "staging").mkdir(parents=True, exist_ok=True)
+            (Path(self.tmp) / staging_rel).write_bytes(payload)
+            record = models.ImportRecord.objects.create(
+                user=self.user, input_digest=uuid.uuid4().hex,
+                manifest={"status": "pending", "format": "legacy",
+                          "staging": staging_rel,
+                          "collection_id": str(self.personal.id)})
+            with mock.patch("clipshelf.network.fetch_public",
+                            return_value={"body": png}):
+                imports.run_staged_import(record)
+        self.assertEqual(models.Asset.objects.count(), 1)
+
     def test_staged_legacy_import_member_cannot_resolve_import_cache(self):
         # CLIP-342: import-cache is one shared directory for the whole
         # server, so a member's staged import must not resolve media from

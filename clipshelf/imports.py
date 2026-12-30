@@ -60,19 +60,19 @@ def run_staged_import(record):
         # installation's cache/ directory there, and only the app admin's
         # import resolves from it. The directory is one shared pool for the
         # whole server, so a member's import would otherwise copy any file it
-        # can name into the member's own collection (CLIP-342). A member's
-        # import comes in without media, and the manifest lists every
-        # reference as missing.
-        cache_dir = None
-        if record.user.is_app_admin:
-            shared = _data("import-cache")
-            cache_dir = str(shared) if shared.is_dir() else None
+        # can name into the member's own collection (CLIP-342). The member's
+        # digest still carries the directory string — a constant, never
+        # read — so a repeat of a CLI import of the same file replays with
+        # the destination guard intact. Unresolved cache references of
+        # accepted entries are recorded in the manifest's missing list;
+        # media from public URLs and embedded data still imports.
         return import_items(
             user=record.user,
             collection_id=manifest.get("collection_id"),
             client_request_id=manifest.get("client_request_id"),
             record=record,
-            cache_dir=cache_dir,
+            cache_dir=str(_data("import-cache")),
+            resolve_cache=record.user.is_app_admin,
             origin="legacy-import",
             **args,
         )
@@ -138,7 +138,8 @@ def _media_refs(item):
     yield "cache", item.get("cache")
 
 
-def _resolve_media(value, cache_dir, staging, files_record, copy=True):
+def _resolve_media(value, cache_dir, staging, files_record, copy=True,
+                   resolve_cache=True):
     """Normalize one media reference to a Sources-accepted spec.
 
     Accepts {"path"|"b64"|"url"} dicts (browser shape), http(s) strings, and
@@ -146,6 +147,9 @@ def _resolve_media(value, cache_dir, staging, files_record, copy=True):
     cache_dir and copied into staging under DATA_DIR. Returns None when a
     referenced file is missing (recorded honestly in files_record). With
     copy=False (dry run) the cache file is only hashed in place.
+    resolve_cache=False records every cache-relative reference as missing
+    without touching the file: the shared import-cache resolves for the app
+    admin only (CLIP-342).
     """
     if value is None or value == "" or value == []:
         return None
@@ -161,6 +165,9 @@ def _resolve_media(value, cache_dir, staging, files_record, copy=True):
     if text.startswith(("http://", "https://")):
         return {"url": text}
     rel = text.replace("\\", "/")
+    if not resolve_cache:
+        files_record["missing"].append(rel)
+        return None
     src = _legacy_media_path(rel, cache_dir)
     if src is None:
         files_record["missing"].append(rel)
@@ -175,7 +182,7 @@ def _resolve_media(value, cache_dir, staging, files_record, copy=True):
     return {"path": str(dest)}
 
 
-def _stage_items(items, cache_dir, staging):
+def _stage_items(items, cache_dir, staging, resolve_cache=True):
     """Resolve legacy cache references into staged absolute-path specs."""
     files_record = {"files": {}, "missing": []}
     staged = []
@@ -183,7 +190,8 @@ def _stage_items(items, cache_dir, staging):
         item = dict(item)
         resolved = {}
         for field, value in _media_refs(item):
-            spec = _resolve_media(value, cache_dir, staging, files_record)
+            spec = _resolve_media(value, cache_dir, staging, files_record,
+                                  resolve_cache=resolve_cache)
             if spec:
                 resolved.setdefault(field, []).append(spec)
         for field, specs in resolved.items():
@@ -486,7 +494,7 @@ def _cli_record_destination(user, digest):
 
 def import_items(*, user, collection_id, items, prompts=None, client_request_id=None,
                  record=None, cache_dir=None, origin="legacy-import",
-                 seen=None, removed=None, dry_run=False):
+                 seen=None, removed=None, dry_run=False, resolve_cache=True):
     """Validate and import legacy/tiktok items into one collection.
 
     All-or-nothing: validation (including media staging and public fetch of
@@ -500,6 +508,9 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
     Links without media are not fetched here: their jobs start pending and
     the job loop fetches them, as for a capture.
     The import skips items with refused URLs and excludes them from its digest.
+    resolve_cache=False records every cache reference as missing without
+    reading the cache directory (CLIP-342); the import_library CLI keeps
+    the operator's own resolution.
     The manifest reports refusals for the current upload, even on replay.
     """
     if not isinstance(items, list):
@@ -530,7 +541,8 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
     else:
         _check_media_cap(items, legacy=False)
 
-    digest = _input_digest(items, prompts, seen, removed, cache_dir)
+    digest = _input_digest(items, prompts, seen, removed, cache_dir,
+                           resolve_cache=resolve_cache)
     existing = (None if dry_run else
                 models.ImportRecord.objects.filter(user=user, input_digest=digest).first())
     if existing is not None:
@@ -559,7 +571,8 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
         files_record = {"files": {}, "missing": []}
         for item in items:  # read-only: hash referenced cache files in place
             for _field, value in _media_refs(item):
-                _resolve_media(value, cache_dir, None, files_record, copy=False)
+                _resolve_media(value, cache_dir, None, files_record, copy=False,
+                               resolve_cache=resolve_cache)
         manifest = _manifest(items, prompts, seen, removed_keys, files_record,
                              origin, refused)
         return {"created": False, "dry_run": True, "digest": digest, "manifest": manifest,
@@ -582,7 +595,8 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
                 {*(manifest.get("retained_media_staging") or []), prior})
         record.update_manifest(updates)
     try:
-        staged, files_record = _stage_items(items, cache_dir, staging)
+        staged, files_record = _stage_items(items, cache_dir, staging,
+                                            resolve_cache=resolve_cache)
         budget = acquisition.ImportBudget()  # total per-import fetch/time/byte bound
         sources = acquisition.import_export(staged, str(staging), budget=budget)
         if len(sources) != len(staged):
@@ -625,8 +639,14 @@ def _dedupe(items, removed_keys):
     return out, refused
 
 
-def _input_digest(items, prompts, seen, removed, cache_dir):
-    """Digest import data and referenced cache bytes for stable deduplication."""
+def _input_digest(items, prompts, seen, removed, cache_dir, resolve_cache=True):
+    """Digest import data and referenced cache bytes for stable deduplication.
+
+    resolve_cache=False (a member's staged import) hashes no cache bytes and
+    never opens the directory, while the directory string stays in the
+    digest, so a member's upload of a file the CLI already imported replays
+    in the same digest domain (CLIP-342).
+    """
     h = hashlib.sha256()
     h.update(b"clipshelf-import-v2\n")
     for value in (items, prompts, seen, removed):
@@ -642,7 +662,8 @@ def _input_digest(items, prompts, seen, removed, cache_dir):
             if (not isinstance(path, str) or not path
                     or path.startswith(("http://", "https://"))):
                 continue
-            source = _legacy_media_path(path.replace("\\", "/"), cache_dir)
+            source = (_legacy_media_path(path.replace("\\", "/"), cache_dir)
+                      if resolve_cache else None)
             h.update(_canonical({
                 "path": path,
                 "sha256": _sha256_file(source) if source else None,
