@@ -3,6 +3,7 @@ entries or tombstones shipped under the old all-lowercase scheme, dedup
 stays collection-scoped, and no stored key is ever rewritten. The policy
 mirrors the prompt SHA-1/SHA-256 dual identity: legacy forms are recognized
 at every lookup, never minted, never migrated."""
+import json
 import shutil
 import tempfile
 import uuid
@@ -247,3 +248,98 @@ class LegacyPayloadTests(TestCase):
                                    {"files": {}, "missing": []})
         self.assertEqual(raised.exception.messages,
                          ["media path must be a relative filename"])
+
+
+class ManifestCapTests(TestCase):
+    """The stored manifest's bounds (CLIP-380 send-backs): the cap measures
+    the JSON text the database column stores, every value is length-checked,
+    keys are never shortened ahead of the counts, and the dropper
+    re-measures between collections."""
+
+    def _items(self, urls):
+        return [{"url": url} for url in urls]
+
+    def test_cap_measures_the_json_the_database_stores(self):
+        # Django stores a JSONField through json.dumps defaults: every
+        # non-ASCII character escapes to six bytes and the separators carry
+        # spaces. A compact UTF-8 measure accepts a manifest the column
+        # stores at ~1.4 MB: 1200 seen values of 200 é each.
+        seen = {f"https://s{i}.example/": "é" * 200 for i in range(1200)}
+        manifest = imports._manifest(
+            [], [], seen, [], {"files": {}, "missing": []}, "test")
+        stored = len(json.dumps(manifest))
+        self.assertLessEqual(stored, imports.MANIFEST_MAX_BYTES + 64)
+
+    def test_number_values_get_the_same_length_check(self):
+        # A 301-digit integer is a 301-character stored value; the numeric
+        # branch of the bound may not skip the length cut.
+        big = 10 ** 300
+        manifest = imports._manifest(
+            [], [], {"https://a.example/": big}, [],
+            {"files": {}, "missing": []}, "test")
+        stored = json.dumps(manifest["seen"]["https://a.example/"])
+        self.assertIsInstance(stored, str)
+        self.assertLessEqual(len(stored), imports.MANIFEST_SEEN_VALUE_MAX + 2)
+
+    def test_long_link_keys_stay_distinct_and_counted(self):
+        # Normalization can lengthen a key past a stored-cut bound (a folded
+        # İ gains a combining dot), so shortening link keys ahead of the
+        # counts merged two links into one and the CLI reported one link.
+        k1 = "https://example.com/" + "a" * 2100
+        k2 = k1 + "b"
+        manifest = imports._manifest(
+            self._items([k1, k2]), [], {}, [],
+            {"files": {}, "missing": []}, "test")
+        self.assertEqual(manifest["counts"]["links"], 2)
+        self.assertEqual(len(manifest["links"]), 2)
+        self.assertIn(k2, manifest["links"])
+
+    def test_fit_remeasures_before_each_collection(self):
+        # Each collection must be measured against the excess its
+        # predecessors left. A stale opening excess over-dropped every
+        # lower-priority collection: history and paths already covered the
+        # excess, yet prompts and links vanished too.
+        manifest = {
+            "generated_at": "t", "origin": "test", "counts": {},
+            "legacy_settings": {},
+            "seen": {f"https://s{i}.example/": "x" * 500
+                     for i in range(1200)},
+            "removed": [f"r{i}" for i in range(500)],
+            "missing_media": [f"cache/gone-{i}" for i in range(500)],
+            "media_files": {f"cache/f{i}": {"sha256": "0" * 64, "size": i}
+                            for i in range(500)},
+            "refused": [f"https://x.example/{i}" for i in range(25)],
+            "prompts": {f"{i:064x}": {"interpreted": "p" * 100_000}
+                        for i in range(6)},
+            "links": {f"https://l{i}.example/": {"interpreted": "l" * 150_000}
+                      for i in range(2)},
+        }
+        out = imports._fit_manifest(manifest)
+        # Pre-fix, the stale opening excess consumed every prompt entry;
+        # measured against the remainder the history drop left, at least
+        # one prompt survives and no link is touched.
+        self.assertGreaterEqual(len(out["prompts"]), 1)
+        self.assertEqual(len(out["links"]), 2)
+        self.assertLessEqual(imports._byte_len(out),
+                             imports.MANIFEST_MAX_BYTES + 64)
+        self.assertTrue(out["truncated"])
+
+    def test_list_drops_count_one_delimiter_not_two(self):
+        # A list pop frees one comma (a map entry frees its colon and its
+        # comma). The phantom second byte made the path collection stop
+        # early and pushed the loss up to prompts and links.
+        manifest = {
+            "generated_at": "t", "origin": "test", "counts": {},
+            "legacy_settings": {},
+            "seen": {}, "removed": {},
+            "missing_media": ["x" for _ in range(100_000)],
+            "media_files": {},
+            "refused": [f"https://x.example/{i}" for i in range(25)],
+            "prompts": {"0" * 64: {"interpreted": "p" * 250_000}},
+            "links": {"https://l.example/": {"interpreted": "l" * 250_000}},
+        }
+        out = imports._fit_manifest(manifest)
+        self.assertEqual(len(out["missing_media"]), 0)
+        self.assertEqual(len(out["links"]), 1)
+        self.assertLessEqual(imports._byte_len(out),
+                             imports.MANIFEST_MAX_BYTES + 64)

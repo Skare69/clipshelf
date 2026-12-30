@@ -692,13 +692,14 @@ def _input_digest(items, prompts, seen, removed, cache_dir, resolve_cache=True):
 # receipt reads only counts and the first refusals — and nothing deletes
 # ImportRecord rows, so verbatim copies let one member grow db.sqlite3 by
 # tens of MB per upload. Every value gets a fixed limit and the whole
-# manifest a byte cap; entries drop lowest-value first until the cap holds
-# and the manifest records the truncation. counts stays truthful about the
+# manifest a byte cap, measured as the JSON text the database column stores
+# (json.dumps defaults: escapes and spaced separators, never the compact
+# canonical form); entries drop lowest-value first until the cap holds and
+# the manifest records the truncation. counts stays truthful about the
 # import, so the CLI summary and the receipt are unchanged.
 MANIFEST_MAX_BYTES = 512 * 1024
 MANIFEST_FOUND_MAX = 200
 MANIFEST_SEEN_VALUE_MAX = 200
-MANIFEST_PATH_MAX = 500
 # views.MAX_IMPORT_RECEIPT_URLS reads the first refusals; dropping keeps
 # at least that many.
 MANIFEST_REFUSED_KEEP = 20
@@ -706,11 +707,15 @@ MANIFEST_REFUSED_KEEP = 20
 
 def _bound_text(value, limit):
     """One bounded stored text: strings cut to the limit, other scalars
-    kept verbatim, containers serialized and cut."""
+    kept verbatim while their JSON stays within the limit, containers
+    serialized and cut."""
     if isinstance(value, str):
         return value[:limit]
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, (int, float)):
+        text = _canonical(value)
+        return value if len(text) <= limit else text[:limit]
     return _canonical(value)[:limit]
 
 
@@ -731,26 +736,27 @@ def _bound_sources(value):
 
 
 def _bound_seen(seen):
-    """Bounded stored history map: every key is kept (a redirect alias is a
-    recorded-seen URL of its own), cut to the URL bound; each informational
-    value is cut to a short string."""
-    return {str(url)[:lib.MAX_URL_LENGTH]:
-            _bound_text(value, MANIFEST_SEEN_VALUE_MAX)
+    """Bounded stored history map: keys stay verbatim — a redirect alias is
+    a recorded-seen URL of its own, and shortening a key could merge two
+    entries ahead of counts.seen (import_items already bounds every key).
+    Each informational value is cut to a short string."""
+    return {url: _bound_text(value, MANIFEST_SEEN_VALUE_MAX)
             for url, value in seen.items()}
 
 
 def _byte_len(value):
-    """Storage size of one value: the canonical form's UTF-8 length, the
-    same measure the database column and the receipt reader pay."""
-    return len(_canonical(value).encode("utf-8"))
+    """Storage size of one value: the length of the JSON text the database
+    column stores — json.dumps defaults (escapes, spaced separators), never
+    the compact canonical form."""
+    return len(json.dumps(value))
 
 
 def _drop_entries(body, floor, over):
     """Pop entries from the end of one collection until roughly `over`
-    canonical bytes are gone or only `floor` entries remain; True when
-    anything dropped. The per-entry cost (canonical entry plus key and
-    delimiters) estimates savings; the caller re-measures exactly after
-    every collection."""
+    stored bytes are gone or only `floor` entries remain; True when
+    anything dropped. The per-entry cost estimates savings: a map entry
+    frees its colon and one comma, a list entry one comma; the caller
+    re-measures exactly after every collection."""
     dropped = 0
     if isinstance(body, dict):
         for key in reversed(list(body)):
@@ -759,7 +765,7 @@ def _drop_entries(body, floor, over):
             dropped += (_byte_len(key) + _byte_len(body.pop(key)) + 2)
     elif isinstance(body, list):
         while len(body) > floor and dropped < over:
-            dropped += _byte_len(body.pop()) + 2
+            dropped += _byte_len(body.pop()) + 1
     return dropped > 0
 
 
@@ -776,13 +782,18 @@ def _fit_manifest(manifest):
              ("media_files", 0), ("refused", MANIFEST_REFUSED_KEEP),
              ("prompts", 0), ("links", 0))
     for _round in range(len(steps) + 1):
-        over = _byte_len(manifest) - MANIFEST_MAX_BYTES
-        if over <= 0:
+        if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
             break
         dropped = False
         for name, floor in steps:
             body = manifest.get(name)
             if isinstance(body, (dict, list)) and len(body) > floor:
+                # Measure this collection against the excess its
+                # predecessors left, not the round's opening excess: a
+                # stale measure over-drops every lower-priority collection.
+                over = _byte_len(manifest) - MANIFEST_MAX_BYTES
+                if over <= 0:
+                    break
                 dropped = _drop_entries(body, floor, over) or dropped
                 if _byte_len(manifest) <= MANIFEST_MAX_BYTES:
                     break
@@ -796,7 +807,10 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin,
               refused=()):
     links = {}
     for item in items:
-        url = str(item["url"])[:lib.MAX_URL_LENGTH]
+        # Keys stay verbatim: shortening a key could merge two links (a
+        # folded İ lengthens a GitHub path) ahead of counts.links;
+        # import_items already bounds every accepted URL.
+        url = str(item["url"])
         fields = {k: v for k, v in item.items()
                   if k not in ("images", "video", "cache", "b64")}
         links[url] = {
@@ -834,14 +848,11 @@ def _manifest(items, prompts, seen, removed_keys, files_record, origin,
             "missing_media": len(files_record["missing"]),
             "refused": len(refused),
         },
-        "media_files": {str(rel)[:MANIFEST_PATH_MAX]: rec
-                        for rel, rec in files_record["files"].items()},
-        "missing_media": [str(m)[:MANIFEST_PATH_MAX]
-                          for m in files_record["missing"]],
+        "media_files": dict(files_record["files"]),
+        "missing_media": list(files_record["missing"]),
         "refused": [str(r)[:MAX_REFUSED_URL_LENGTH] for r in refused or []],
         "seen": _bound_seen(seen),
-        "removed": [str(k)[:lib.MAX_URL_LENGTH]
-                    for k in sorted(removed_keys)],
+        "removed": sorted(removed_keys),
         "legacy_settings": {"interpret_cmd_recorded_only": True},
         "links": links,
         "prompts": prompt_manifest,

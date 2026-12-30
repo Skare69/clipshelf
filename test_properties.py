@@ -499,8 +499,9 @@ def prop_manifest_cap(rng):
     big = imports._manifest([], [], {"https://a.example/": "A" * 30_000_000},
                             [], {"files": {}, "missing": []}, "test")
     assert big["counts"]["seen"] == 1 and big["counts"]["links"] == 0
-    assert len(json.dumps(big, sort_keys=True, ensure_ascii=False,
-                          separators=(",", ":")).encode()) < 1 << 20
+    # Django stores a JSONField through json.dumps defaults; measure the
+    # copy the way the column stores it.
+    assert len(json.dumps(big)) < 1 << 20
     for _ in range(RUNS):
         items = [{"url": f"https://e.example/{i}",
                   **{field: _manifest_noise(rng, 8000)
@@ -526,7 +527,8 @@ def prop_manifest_cap(rng):
                         [True, "yes", _manifest_noise(rng, 8000)])}
                    for i in range(rng.randint(0, 20))]
         seen = {f"https://s.example/{i}" + _manifest_noise(rng, 2400):
-                rng.choice([None, True, 3, _manifest_noise(rng, 2000),
+                rng.choice([None, True, 3, 10 ** rng.randint(80, 400),
+                            _manifest_noise(rng, 2000),
                             {"ts": _manifest_noise(rng, 2000)}])
                 for i in range(rng.randint(0, 400))}
         removed = {f"removed.example/{i}" + _manifest_noise(rng, 2400)
@@ -539,9 +541,10 @@ def prop_manifest_cap(rng):
         refused = [_manifest_noise(rng, 300) for _ in range(rng.randint(0, 200))]
         result = imports._manifest(items, prompts, seen, removed, files,
                                    "test", refused=refused)
-        body = json.dumps(result, sort_keys=True, ensure_ascii=False,
-                          separators=(",", ":")).encode()
-        assert len(body) <= imports.MANIFEST_MAX_BYTES + 32, len(body)
+        # The stored copy is bounded in the encoding the column stores
+        # (json.dumps defaults: escapes, spaced separators).
+        assert len(json.dumps(result)) <= imports.MANIFEST_MAX_BYTES + 64, \
+            len(json.dumps(result))
         counts = result["counts"]
         assert counts["links"] == len(items), counts
         assert counts["prompts"] == len(prompts), counts
