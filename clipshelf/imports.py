@@ -60,18 +60,22 @@ def run_staged_import(record):
         # installation's cache/ directory there, and only the app admin's
         # import resolves from it. The directory is one shared pool for the
         # whole server, so a member's import would otherwise copy any file it
-        # can name into the member's own collection (CLIP-342). The member's
-        # digest still carries the directory string — a constant, never
-        # read — so a repeat of a CLI import of the same file replays with
-        # the destination guard intact. Unresolved cache references of
-        # accepted entries are recorded in the manifest's missing list;
-        # media from public URLs and embedded data still imports.
+        # can name into the member's own collection (CLIP-342). The gate moves
+        # nothing else: every reference still passes the path validation, and
+        # the digest keeps the directory state's own cache_dir value (None
+        # when the directory is absent), so a member's upload still replays a
+        # CLI import of the same state — one made with --cache '' when the
+        # directory is absent — with the destination guard intact, without
+        # reading any cache byte. Unresolved cache references of accepted
+        # entries are recorded in the manifest's missing list; media from
+        # public URLs and embedded data still imports.
+        shared = _data("import-cache")
         return import_items(
             user=record.user,
             collection_id=manifest.get("collection_id"),
             client_request_id=manifest.get("client_request_id"),
             record=record,
-            cache_dir=str(_data("import-cache")),
+            cache_dir=str(shared) if shared.is_dir() else None,
             resolve_cache=record.user.is_app_admin,
             origin="legacy-import",
             **args,
@@ -101,15 +105,23 @@ def _sha256_file(path):
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def _validated_legacy_rel(rel):
+    """Reject references that leave the cache directory, wherever they come
+    from: validation runs before the resolve gate (CLIP-342), so a member's
+    import fails on the same references a resolving import fails on."""
+    relative = PureWindowsPath(rel)
+    if relative.drive or relative.root or ".." in relative.parts:
+        raise ValidationError("legacy media must be relative to the cache directory")
+    return rel
+
+
 def _legacy_media_path(rel, cache_dir):
     """Existing file for a legacy reference, or None.
 
     library.json stores repo-relative paths ("cache/<sha1>.<ext>") while
     --cache points at the cache directory itself, so both spellings resolve.
     """
-    relative = PureWindowsPath(rel)
-    if relative.drive or relative.root or ".." in relative.parts:
-        raise ValidationError("legacy media must be relative to the cache directory")
+    rel = _validated_legacy_rel(rel)
     if not cache_dir:
         return None
     base = Path(cache_dir).resolve()
@@ -147,9 +159,10 @@ def _resolve_media(value, cache_dir, staging, files_record, copy=True,
     cache_dir and copied into staging under DATA_DIR. Returns None when a
     referenced file is missing (recorded honestly in files_record). With
     copy=False (dry run) the cache file is only hashed in place.
-    resolve_cache=False records every cache-relative reference as missing
-    without touching the file: the shared import-cache resolves for the app
-    admin only (CLIP-342).
+    resolve_cache=False records the cache-relative references of accepted
+    entries as missing without touching the file: the shared import-cache
+    resolves for the app admin only (CLIP-342). The path validation runs
+    before the gate, so both paths reject the same references.
     """
     if value is None or value == "" or value == []:
         return None
@@ -165,6 +178,7 @@ def _resolve_media(value, cache_dir, staging, files_record, copy=True,
     if text.startswith(("http://", "https://")):
         return {"url": text}
     rel = text.replace("\\", "/")
+    rel = _validated_legacy_rel(rel)
     if not resolve_cache:
         files_record["missing"].append(rel)
         return None
@@ -508,9 +522,9 @@ def import_items(*, user, collection_id, items, prompts=None, client_request_id=
     Links without media are not fetched here: their jobs start pending and
     the job loop fetches them, as for a capture.
     The import skips items with refused URLs and excludes them from its digest.
-    resolve_cache=False records every cache reference as missing without
-    reading the cache directory (CLIP-342); the import_library CLI keeps
-    the operator's own resolution.
+    resolve_cache=False records the cache references of accepted entries as
+    missing without reading the cache directory (CLIP-342); the
+    import_library CLI keeps the operator's own resolution.
     The manifest reports refusals for the current upload, even on replay.
     """
     if not isinstance(items, list):
@@ -642,10 +656,10 @@ def _dedupe(items, removed_keys):
 def _input_digest(items, prompts, seen, removed, cache_dir, resolve_cache=True):
     """Digest import data and referenced cache bytes for stable deduplication.
 
-    resolve_cache=False (a member's staged import) hashes no cache bytes and
-    never opens the directory, while the directory string stays in the
-    digest, so a member's upload of a file the CLI already imported replays
-    in the same digest domain (CLIP-342).
+    resolve_cache=False hashes no cache bytes and never opens the directory
+    (CLIP-342): the caller picks the cache_dir tail, and run_staged_import
+    passes the directory state's own value, so a member's upload stays in
+    the digest domain of a CLI import of the same state.
     """
     h = hashlib.sha256()
     h.update(b"clipshelf-import-v2\n")
