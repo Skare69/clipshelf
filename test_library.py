@@ -4171,6 +4171,18 @@ class ImportTests(ApiTestCase):
         # location persists across tests in one process.
         cache.clear()
 
+    def _assert_fresh_id_refused(self, user, content, rows):
+        """Debit probe behind every budgeted admission: with the budget
+        spent, a fresh id over the known digest is refused and writes no
+        row. A gate that checks the budget without spending fails here."""
+        probe = self._post_import(
+            self._login(user), content, crid=str(uuid.uuid4()))
+        self.assertEqual(probe.status_code, 429)
+        self.assertEqual(
+            probe.json()["detail"], "too many imports; try again soon")
+        self.assertEqual(
+            ImportRequest.objects.filter(user=user).count(), rows)
+
     def test_import_idempotency_and_conflict(self):
         alice = self._login(self.alice)
         r1 = str(uuid.uuid4())
@@ -5648,6 +5660,9 @@ class ImportTests(ApiTestCase):
             crid = str(uuid.uuid4())
             requeued = self._post_import(alice, content, crid=crid)
             self.assertEqual(requeued.status_code, 201)
+            # Debit probe: the re-queue spent the last count, so a fresh id
+            # is refused and writes no row.
+            self._assert_fresh_id_refused(self.alice, content, rows=2)
             # The re-queue spent the last count; the resend must not need
             # one.
             resend = self._post_import(alice, content, crid=crid)
@@ -5726,23 +5741,28 @@ class ImportReplayConcurrencyTests(TransactionTestCase):
         def fire():
             try:
                 client = self._login(self.alice)
-                with mock.patch.object(services, "bind_import_request",
-                                       side_effect=gated_bind):
-                    response = self._post_import(client, content, crid=crid)
+                response = self._post_import(client, content, crid=crid)
                 statuses.append(response.status_code)
             except Exception as exc:  # surfaced below, never hidden
                 failures.append(exc)
             finally:
                 connection.close()
 
-        threads = [threading.Thread(target=fire) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(60)
+        # One patch for both threads, owned by this thread: a single
+        # enter/exit pair strictly encloses the threads' lifetimes, so no
+        # exit order can double-restore and leave the mock behind.
+        with mock.patch.object(services, "bind_import_request",
+                               side_effect=gated_bind):
+            threads = [threading.Thread(target=fire) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
         for thread in threads:
             self.assertFalse(thread.is_alive())
         self.assertEqual(failures, [])
+        # Postcondition: the module attribute is the real function again.
+        self.assertIs(services.bind_import_request, real_bind)
         return statuses, failures
 
     def test_same_fresh_request_id_at_once_500s_never_and_binds_one_row(self):
