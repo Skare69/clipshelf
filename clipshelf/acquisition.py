@@ -553,9 +553,8 @@ def _acquire_tiktok(url, directory, source, budget=None):
     if not is_tiktok(canonical):
         # A shortlink must not steer the extractor (and its ffmpeg child,
         # which ignores the HTTP proxy for tcp/rtsp URLs) to another host.
-        raise AcquisitionError(
-            "TikTok shortlink resolved to a non-TikTok URL: "
-            f"{str(canonical)[:200]!r}")
+        # The message names no URL: its query or fragment can hold secrets.
+        raise AcquisitionError("TikTok shortlink resolved to a non-TikTok URL")
     source["url"] = norm(canonical) or canonical
     oem = _oembed(canonical, source)
     photo = "/photo/" in urllib.parse.urlsplit(canonical).path

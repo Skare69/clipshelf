@@ -1430,8 +1430,9 @@ def test_tiktok_host_dispatch(tmp):
 def test_tiktok_shortlink_redirect_host_gate(tmp):
     # A shortlink that redirects off tiktok.com is refused before the
     # extractors start: the resolved URL never reaches _run_extractor
-    # (CLIP-394).
-    resolved = "https://attacker.example/target"
+    # (CLIP-394). The saved warning names no URL: its query or fragment
+    # can hold credentials (send-back 1, blocker 1).
+    resolved = "https://attacker.example/target?pw=hunter2#tok"
     with mock.patch.object(net, "fetch_public",
                            return_value={"url": resolved}), \
          mock.patch.object(net, "extractor_egress") as egress, \
@@ -1441,8 +1442,24 @@ def test_tiktok_shortlink_redirect_host_gate(tmp):
     egress.assert_not_called()
     assert source["acquisition"] == "error"
     assert source["url"] == "https://vm.tiktok.com/redirected"
-    assert any(w.startswith("TikTok shortlink resolved to a non-TikTok URL")
-               for w in source["warnings"])
+    assert source["warnings"] == ["TikTok shortlink resolved to a non-TikTok URL"]
+
+
+def test_tiktok_shortlink_resolve_failure_boundary(tmp):
+    # A resolve that fails falls back to the submitted tiktok URL and the
+    # extractor path still runs with it: the gate above covers only
+    # off-site URLs that the resolver returns (send-back 1, blocker 2).
+    with mock.patch.object(net, "fetch_public",
+                           side_effect=net.NetworkError("down")), \
+         mock.patch.object(acq, "_oembed", return_value={"title": "", "author": "",
+                                                         "thumbnail_url": ""}), \
+         mock.patch.object(net, "extractor_egress", return_value=mock.MagicMock()), \
+         mock.patch.object(acq, "_run_extractor", return_value=(1, "")) as extractor:
+        source = acq.acquire("https://vm.tiktok.com/failed-resolve", tmp)
+    assert extractor.call_count == 2
+    for call in extractor.call_args_list:
+        assert call.args[0][-1] == "https://vm.tiktok.com/failed-resolve"
+    assert any(w.startswith("shortlink resolve failed") for w in source["warnings"])
 
 
 def test_profile_listing_bounds(tmp):
@@ -5865,6 +5882,7 @@ def test():
         test_import_staging_probe_linear(tmp)
         test_tiktok_host_dispatch(tmp)
         test_tiktok_shortlink_redirect_host_gate(tmp)
+        test_tiktok_shortlink_resolve_failure_boundary(tmp)
         test_profile_listing_bounds(tmp)
         test_acquisition_mutant_pins(tmp)
         test_video_frame_bounds(tmp)
