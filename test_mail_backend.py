@@ -10,6 +10,7 @@ request against the real production settings module: a DEBUG-off reset POST
 answers 302 and no output stream carries the reset-key path.
 """
 
+import logging
 import os
 import subprocess
 import sys
@@ -29,6 +30,8 @@ print(settings.EMAIL_BACKEND)
 """
 
 _RESET_POST = """\
+import logging
+
 import django
 
 django.setup()
@@ -49,6 +52,9 @@ from django.test import Client
 status = Client().post(
     "/accounts/password/reset/", {"email": "accept@clipshelf.test"}
 ).status_code
+# A marker through the logging framework: the acceptance names the log as
+# its own stream, and this line proves the captured stderr carries it.
+logging.getLogger("clipshelf.mailprobe").warning("MAIL_PROBE_LOG_REACHED_STDERR")
 print("RESET_STATUS", status)
 """
 
@@ -133,8 +139,12 @@ class ProductionResetRequestTests(unittest.TestCase):
     output shows the link."""
 
     def test_reset_post_answers_302_and_leaks_no_link(self):
+        # The acceptance streams of a real process: stdout, stderr and the
+        # log. The log lands in the captured stderr (LOGGING's console
+        # handler); the marker proves that channel is inside this capture.
         proc = _run(_RESET_POST)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("MAIL_PROBE_LOG_REACHED_STDERR", proc.stderr)
         self.assertIn("RESET_STATUS 302", proc.stdout)
         self.assertNotIn("password/reset/key", proc.stdout)
         self.assertNotIn("password/reset/key", proc.stderr)
