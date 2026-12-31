@@ -1427,6 +1427,24 @@ def test_tiktok_host_dispatch(tmp):
         tiktok.assert_called_once()
 
 
+def test_tiktok_shortlink_redirect_host_gate(tmp):
+    # A shortlink that redirects off tiktok.com is refused before the
+    # extractors start: the resolved URL never reaches _run_extractor
+    # (CLIP-394).
+    resolved = "https://attacker.example/target"
+    with mock.patch.object(net, "fetch_public",
+                           return_value={"url": resolved}), \
+         mock.patch.object(net, "extractor_egress") as egress, \
+         mock.patch.object(acq, "_run_extractor") as extractor:
+        source = acq.acquire("https://vm.tiktok.com/redirected", tmp)
+    extractor.assert_not_called()
+    egress.assert_not_called()
+    assert source["acquisition"] == "error"
+    assert source["url"] == "https://vm.tiktok.com/redirected"
+    assert any(w.startswith("TikTok shortlink resolved to a non-TikTok URL")
+               for w in source["warnings"])
+
+
 def test_profile_listing_bounds(tmp):
     """list_profile_posts reads flat-playlist JSON only: ids, http(s)
     URLs and bounded titles, numeric ids newest first, non-numeric ids last.
@@ -5846,6 +5864,7 @@ def test():
         test_acquisition_regressions(tmp)
         test_import_staging_probe_linear(tmp)
         test_tiktok_host_dispatch(tmp)
+        test_tiktok_shortlink_redirect_host_gate(tmp)
         test_profile_listing_bounds(tmp)
         test_acquisition_mutant_pins(tmp)
         test_video_frame_bounds(tmp)
