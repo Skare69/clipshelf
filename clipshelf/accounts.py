@@ -264,15 +264,17 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
         canonical_url(reverse("clipshelf_collection_invite", args=[token]))
     )
     subject = _('clipshelf: you are invited to "%(name)s"') % {"name": collection_name}
-    # The expiry sentence is finished inside the delivery job: a replacement
-    # can inherit a deadline that is already close, so the mail must state
-    # the row's real remaining validity, never the standard TTL.
-    body_top = _(
+    body = _(
         '%(owner)s invited you to the shared collection "%(name)s" on clipshelf.\n\n'
         "Open this link to join:\n%(url)s\n\n"
         "The link works only for the account with this exact email address "
-        "and"
-    ) % {"owner": owner.email, "name": collection_name, "url": url}
+        "and expires after %(days)s days."
+    ) % {
+        "owner": owner.email,
+        "name": collection_name,
+        "url": url,
+        "days": INVITATION_TTL.days,
+    }
 
     def _job():
         target = get_user_model().objects.filter(
@@ -353,25 +355,6 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
             _redact_email(email),
             collection_id,
         )
-        reserved = CollectionInvitation.objects.filter(token_hash=mine).only(
-            "expires_at"
-        ).first()
-        remaining = max(reserved.expires_at - now, timedelta()) if reserved else INVITATION_TTL
-        if remaining >= timedelta(days=1):
-            days = remaining.days + (1 if remaining.seconds else 0)
-            expiry = (
-                _("expires after 1 day")
-                if days == 1
-                else _("expires after %(days)s days") % {"days": days}
-            )
-        else:
-            hours = max(1, (remaining.seconds + 3599) // 3600)
-            expiry = (
-                _("expires within about 1 hour")
-                if hours == 1
-                else _("expires within about %(hours)s hours") % {"hours": hours}
-            )
-        body = f"{body_top} {expiry}."
         try:
             sent = django_send_mail(subject, body, None, [email])
             if not sent:

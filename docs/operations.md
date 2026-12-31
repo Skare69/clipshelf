@@ -281,9 +281,8 @@ The delivery job stamps the invitation row (`mailed_at`,
 clipshelf/accounts.py) before it sends the mail. The stamp reserves the
 row, so two jobs that run at once cannot both send. The stamp also
 starts the 10-minute resend cooldown
-(`COLLECTION_INVITE_MAIL_COOLDOWN`, clipshelf/accounts.py:230). A new
-invite inside that window stays quiet, and the already-mailed token
-stays live.
+(`COLLECTION_INVITE_MAIL_COOLDOWN`). A new invite inside that window
+stays quiet, and the already-mailed token stays live.
 
 A stop of the web process between the stamp and the send leaves the row
 live and stamped, and the invitee never received the link. Nothing
@@ -306,29 +305,21 @@ address.
 
 Two recovery options exist. Wait for the 10-minute cooldown. Then
 invite the mailbox again from the app. The new invite mails a new link.
-Or run the resend command once, scoped to the reporting mailbox:
+Or run the resend command once. It handles exactly one collection and
+mailbox, and it invites the address again, as the owner would:
 
 ```
-python3 clipshelf.py resend_invitations --user <email>
+python3 clipshelf.py resend_invitation --collection <uuid> --email <address>
 ```
 
-`--collection <id>` limits the run to one collection the same way.
-Without `--user` and `--collection` the command re-queues every
-eligible pair. In Docker, name Python explicitly:
+Both options are required, and an empty value is an error. The command
+runs the delivery job in place and prints one line with what the job
+did. A stamp does not prove a delivery, so a mailbox can get a second
+mail. In Docker, name Python explicitly:
 
 ```
-docker compose run --rm --entrypoint python web clipshelf.py resend_invitations
+docker compose run --rm --entrypoint python web clipshelf.py resend_invitation --collection <uuid> --email <address>
 ```
-
-The stamp cannot show whether the send happened, so the command can
-mail a mailbox that already got its invitation. Run it only for
-mailboxes that report no mail. The command re-queues one delivery
-attempt for each collection and mailbox whose stamped, unaccepted
-invitation is older than the 10-minute cooldown, and the replacement
-keeps the original invitation's deadline. It reports pairs that are
-still inside the cooldown, with a rerun time. Each run makes one
-attempt per pair, so run it again only when the invitee still reports
-no mail.
 
 ## Backup and restore
 
