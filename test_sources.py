@@ -939,25 +939,94 @@ def test_import_media_deadline_between_slides(tmp):
     print("import deadline between slides ok")
 
 
+_WEBP_BYTES = 1588        # the benchmark fixture: 8000x5000 lossless WebP
+_PNG_BYTES = 126613       # the benchmark fixture: 8000x5000 single-color PNG
+_MEDIAN_WEBP_S = 0.6305
+_MEDIAN_PNG_S = 0.3779
+_UPLOAD_CAP = 32 * 1024 * 1024
+
+
+def _b64_len(size):
+    return (size + 2) // 3 * 4
+
+
+def _max_upload_files(b64_len):
+    """Largest media-file count one 32 MiB upload of such images carries,
+    derived the way admission sees it: distinct public URLs, 100 images
+    per item (acquisition's per-item cap), bytes at or below
+    CLIPSHELF_MAX_IMPORT_BYTES, files at or below MAX_IMPORT_MEDIA_FILES.
+    parse_upload accepts the shape on a sample; parsing every image dict
+    of the full upload would build 1.5M dicts for no extra information."""
+    from clipshelf import imports as engine
+    import clipshelf.services as services
+    b64 = "A" * b64_len
+
+    def build(files):
+        items, idx = [], 0
+        while idx < files:
+            n = min(100, files - idx)
+            items.append({"url": f"https://a.co/{idx}",
+                          "images": [{"b64": b64}] * n})
+            idx += n
+        return items
+
+    def blob_len(files):
+        return len(json.dumps(build(files), separators=(",", ":")).encode())
+
+    # zero-overhead upper bound: the probes stay near cap size and the
+    # search can reach the true maximum (the +16 guess below it clipped
+    # the WebP count at 15710 when the real maximum is 15742)
+    hi = min(services.MAX_IMPORT_MEDIA_FILES, _UPLOAD_CAP // b64_len + 2)
+    lo = 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if blob_len(mid) <= _UPLOAD_CAP:
+            lo = mid
+        else:
+            hi = mid - 1
+    assert blob_len(lo) <= _UPLOAD_CAP
+    assert (blob_len(lo + 1) > _UPLOAD_CAP
+            or lo == services.MAX_IMPORT_MEDIA_FILES)
+    fmt, args = engine.parse_upload(json.loads(json.dumps(build(min(lo, 300)))))
+    assert sum(len(i.get("images") or []) for i in args["items"]) == min(lo, 300)
+    items = (lo + 99) // 100
+    assert items <= services.MAX_IMPORT_MEDIA_ITEMS
+    assert items <= services.MAX_IMPORT_ITEMS
+    assert 2 * lo + 3 * items <= engine.MAX_IMPORT_ELEMENTS
+    return lo
+
+
 def test_import_decode_record_consistent():
-    # CLIP-398 send-back: the decode record in clipshelf/acquisition.py
-    # must be self-consistent — each product equals its stated median times
-    # its stated count — and must name its decoder version and CPU pinning,
-    # so the recorded claims cannot drift from their operands.
+    # CLIP-398 send-back round 2: internal arithmetic alone accepted a
+    # count no upload could hold, and a line break hid the Pillow version.
+    # The test now pins the benchmark constants and derives the count
+    # through parse_upload's own admission rules; every operand in the
+    # record (median, count, product, CPU pinning, 2 GiB cap) must match
+    # that derivation on whitespace-normalized text.
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "clipshelf", "acquisition.py")
     with open(path, encoding="utf-8") as fh:
-        record = fh.read()
+        stripped = (line.strip().lstrip("#").strip() for line in fh)
+        record = " ".join(part for part in stripped if part)
     assert "Pillow 13.0.0" in record, "decode record lost its Pillow version"
     assert "taskset -c 0" in record, "decode record lost its CPU pinning"
+    assert "ulimit -v" in record and "2 GiB" in record, (
+        "decode record lost its memory cap")
+    webp_files = _max_upload_files(_b64_len(_WEBP_BYTES))
+    png_files = _max_upload_files(_b64_len(_PNG_BYTES))
     webp_median = float(re.search(r"WebP decodes in ([0-9.]+) s", record).group(1))
     webp_count = int(re.search(r"(\d+) such files fit", record).group(1))
     webp_product = int(re.search(r"a product of (\d+) s", record).group(1))
+    assert webp_median == _MEDIAN_WEBP_S, webp_median
+    assert webp_count == webp_files, (webp_count, webp_files)
     assert webp_product == round(webp_median * webp_count), (
         webp_product, webp_median, webp_count)
-    png_median = float(re.search(r"PNG decodes in ([0-9.]+) s", record).group(1))
-    png_count = int(re.search(r"PNG decodes in [0-9.]+ s, (\d+)", record).group(1))
-    png_product = int(re.search(r"files, product (\d+) s", record).group(1))
+    match = re.search(r"PNG: median ([0-9.]+) s, (\d+) files, product (\d+) s",
+                      record)
+    png_median, png_count, png_product = (
+        float(match.group(1)), int(match.group(2)), int(match.group(3)))
+    assert png_median == _MEDIAN_PNG_S, png_median
+    assert png_count == png_files, (png_count, png_files)
     assert png_product == round(png_median * png_count), (
         png_product, png_median, png_count)
     print("import decode record ok")
@@ -967,10 +1036,14 @@ def test_legacy_cache_page_publishes_after_expired_budget(tmp):
     # CLIP-398 send-back boundary pin: the deadline gate covers the
     # acquisition media paths (charge_bytes), not the legacy cached page.
     # An expired budget rejects the item in acquisition, yet _plans still
-    # attaches the staged cache page as an asset and queues the entry for
-    # publication. Document that remainder so the coverage claim cannot
-    # grow past the gated paths.
-    page = os.path.join(tmp, "cached.html")
+    # attaches the staged cache page as an asset, queues the entry, and
+    # the publish step copies the page to its published path. The proof
+    # runs the publish step and reads the copied file, so a future change
+    # that only plans the page, or skips publishing rejected items,
+    # fails here.
+    staging = os.path.join(tmp, "staging")
+    os.makedirs(staging, exist_ok=True)
+    page = os.path.join(staging, "cached.html")
     with open(page, "w", encoding="utf-8") as fh:
         fh.write("<html>cached</html>")
     source = acq.import_export(
@@ -984,6 +1057,11 @@ def test_legacy_cache_page_publishes_after_expired_budget(tmp):
                            "cache": {"path": page}}], [source])[0]
     assert plan["state"] == "queued", plan
     assert [asset["kind"] for asset in plan["source"]["assets"]] == ["page"]
+    engine._publish_plans([plan], staging)
+    published = plan["published"]
+    assert len(published) == 1, published
+    with open(published[0]["path"], "rb") as fh:
+        assert fh.read() == b"<html>cached</html>"
     print("legacy cache page survives expiry (boundary pinned) ok")
 
 
