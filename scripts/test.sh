@@ -19,6 +19,10 @@ $PY clipshelf.py check
 # "delete the test database?" prompt (CLIP-104 merge-turn incident).
 $PY clipshelf.py migrate --noinput
 $PY clipshelf.py test --noinput --verbosity 1
+# CLIP-408: the snippet oracle property must be named in this suite's
+# output, so it also runs by label at verbosity 2; discovery above runs
+# it inside the Django suite as well.
+$PY clipshelf.py test test_library.EntryApiTests.test_snippet_oracle_holds_over_seeded_random_texts --noinput --verbosity 2
 $PY test_clipshelf.py
 $PY test_sources.py
 $PY test_follows.py
