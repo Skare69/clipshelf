@@ -12,9 +12,12 @@ from clipshelf import judgment, lib, models, publication, services
 def merge_findings(user, skill_findings, origin="extracted"):
     """Merge skill findings (the SKILL.md schema: categories/installs are
     objects keyed by repo) into the user's Personal collection with legacy
-    add_extracted semantics (longer text wins, tags/sources union)."""
+    add_extracted semantics (longer text wins, tags/sources union). Each
+    finding with repos, links or installs passes the same TypeSafe findings
+    gate (services.screening_gate) as the worker and the import: a withheld
+    finding merges nothing, entries the screener finds unrelated are dropped."""
     personal = services.personal_collection(user)
-    stats = {"links": 0, "prompts": 0, "updated": 0}
+    stats = {"links": 0, "prompts": 0, "updated": 0, "withheld": 0}
     now = timezone.now()
     # One screening pass for every non-structural link, outside the transaction.
     # Structural tags (github, terminal hosts via lib.tag_for) stay deterministic
@@ -41,8 +44,32 @@ def merge_findings(user, skill_findings, origin="extracted"):
             tag_map = {(fi, li): (r["tag"] if r["keep"] >= judgment.REVIEW_STEER
                                   else "page")
                        for (fi, li, _, _), r in zip(candidates, results)}
+    # TypeSafe findings gate, same as the worker (services.store_findings) and
+    # the import (imports._screen_plans): agent-produced installs and links are
+    # screened before anything is stored, outside the transaction. A withheld
+    # finding merges nothing.
+    gated = {}
+    withheld_fis = set()
+    for fi, finding in enumerate(skill_findings):
+        view = _screening_view(finding)
+        if not (view["repos"] or view["links"] or view["installs"]):
+            continue  # prompts-only finding: nothing to run or visit
+        view, reason = services.screening_gate(
+            services.screening_material(
+                {"title": view["source"], "desc": view["summary"], "text": ""}),
+            view)
+        if reason:
+            stats["withheld"] += 1
+            withheld_fis.add(fi)
+            continue
+        gated[fi] = view
     with transaction.atomic():
         for fi, finding in enumerate(skill_findings):
+            if fi in withheld_fis:
+                continue  # gate verdict: this finding merges nothing
+            view = gated.get(fi)
+            kept_repos = {e["url"] for e in view["repos"]} if view else None
+            kept_links = {e["url"] for e in view["links"]} if view else None
             source = lib.norm(str(finding.get("source", "")))
             cats = finding.get("categories") or {}
             installs = finding.get("installs") or {}
@@ -52,6 +79,8 @@ def merge_findings(user, skill_findings, origin="extracted"):
                                         sources=[source], now=now):
                     stats["updated"] += 1
             for repo in finding.get("repos") or []:
+                if kept_repos is not None and lib.repo_url(repo) not in kept_repos:
+                    continue  # screener dropped this entry as unrelated
                 entry = _merge_entry(personal, user, lib.repo_url(repo))
                 if entry and _merge_own(entry, user, origin,
                                         sources=[source] if source else [],
@@ -60,6 +89,8 @@ def merge_findings(user, skill_findings, origin="extracted"):
                     stats["links"] += 1
             for li, link in enumerate(finding.get("links") or []):
                 url, title, tag = meta[(fi, li)]
+                if kept_links is not None and url not in kept_links:
+                    continue  # screener dropped this entry as unrelated
                 entry = _merge_entry(personal, user, url)
                 if entry and _merge_own(entry, user, origin, title=title,
                                         sources=[source] if source else [],
@@ -76,6 +107,28 @@ def merge_findings(user, skill_findings, origin="extracted"):
                                         sources=[source] if source else [], now=now):
                     stats["prompts"] += 1
     return stats
+
+
+def _screening_view(finding):
+    """Worker findings shape (services.screening_gate input) for one skill
+    finding, with the caps of services._validate_findings so the screener
+    sees what a capture's findings would carry."""
+    return {
+        # lib.norm rejects yield None (never stored); normalize to "" here
+        "source": (lib.norm(str(finding.get("source", "")))
+                   or "")[:lib.MAX_URL_LENGTH],
+        "summary": str(finding.get("summary", ""))[:8000],
+        # caps mirror services._validate_findings: repos 50, links 200,
+        # installs 50 x 2000, urls lib.MAX_URL_LENGTH, titles 500
+        "repos": [{"url": lib.repo_url(str(r))[:lib.MAX_URL_LENGTH]}
+                  for r in (finding.get("repos") or [])[:50]],
+        "links": [{"url": (lib.norm(str(link.get("url", "")))
+                           or "")[:lib.MAX_URL_LENGTH],
+                   "title": str(link.get("title", ""))[:500]}
+                  for link in (finding.get("links") or [])[:200]],
+        "installs": [str(v)[:2000]
+                     for v in (finding.get("installs") or {}).values()][:50],
+    }
 
 
 def _merge_entry(personal, user, url):

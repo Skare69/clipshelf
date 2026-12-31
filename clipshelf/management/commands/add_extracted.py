@@ -59,3 +59,7 @@ class Command(BaseCommand):
             f"merged: {stats['links']} link change(s), "
             f"{stats['prompts']} prompt change(s), "
             f"{stats['updated']} updated for {user.email}"))
+        if stats["withheld"]:
+            self.stdout.write(self.style.WARNING(
+                f"screening withheld {stats['withheld']} finding(s) with "
+                "dangerous installs or links; nothing stored for them"))

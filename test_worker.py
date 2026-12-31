@@ -1662,7 +1662,10 @@ class GuardrailBlockedTests(WorkerMixin, TransactionTestCase):
 
 
 class MergeTaggingTests(WorkerMixin, TransactionTestCase):
-    """merge_findings tags: screened links, deterministic fallbacks."""
+    """merge_findings tags: screened links, deterministic fallbacks. These
+    tests patch judgment.screen_findings to a passing verdict: since the
+    findings gate runs here too (MergeGateTests covers its verdicts), the
+    tagging steer must stay the only judgment seam under test."""
 
     def merge(self, links):
         extracted_merge.merge_findings(self.user, [{"links": links}])
@@ -1676,10 +1679,13 @@ class MergeTaggingTests(WorkerMixin, TransactionTestCase):
         links = [{"url": "https://example.com/tut-1", "title": "Nice Thing"}]
         with mock.patch("clipshelf.services.screening_key", return_value=key), \
                 mock.patch("clipshelf.judgment.available", return_value=True) as available, \
+                mock.patch("clipshelf.judgment.screen_findings",
+                           return_value={"danger": 0.0, "related": {}}), \
                 mock.patch("clipshelf.judgment.tag_links",
                            return_value=[{"keep": 0.9, "tag": "guide"}]) as tag_links:
             self.merge(links)
-        available.assert_called_once_with(key)
+        # both judgment consumers (findings gate, tag steer) get the key
+        self.assertEqual(available.call_args_list, [mock.call(key), mock.call(key)])
         tag_links.assert_called_once()
         self.assertIs(tag_links.call_args.kwargs["api_key"], key)
 
@@ -1687,6 +1693,8 @@ class MergeTaggingTests(WorkerMixin, TransactionTestCase):
         links = [{"url": "https://example.com/tut-1", "title": "Nice Thing"},
                  {"url": "https://example.com/x-2", "title": "Other Thing"}]
         with mock.patch("clipshelf.judgment.available", return_value=True), \
+                mock.patch("clipshelf.judgment.screen_findings",
+                           return_value={"danger": 0.0, "related": {}}), \
                 mock.patch("clipshelf.judgment.tag_links",
                            return_value=[{"keep": 0.9, "tag": "guide"},
                                          {"keep": 0.2, "tag": "docs"}]) as tag_links:
@@ -1705,6 +1713,8 @@ class MergeTaggingTests(WorkerMixin, TransactionTestCase):
 
     def test_structural_github_tag_never_hits_the_api(self):
         with mock.patch("clipshelf.judgment.available", return_value=True), \
+                mock.patch("clipshelf.judgment.screen_findings",
+                           return_value={"danger": 0.0, "related": {}}), \
                 mock.patch("clipshelf.judgment.tag_links",
                            return_value=[{"keep": 0.9, "tag": "guide"}]) as tag_links:
             self.merge([{"url": "https://github.com/owner/repo", "title": "Repo"},
