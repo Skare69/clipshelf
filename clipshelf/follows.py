@@ -169,15 +169,26 @@ def _check_source(source, say):
     settings = services.get_settings()
     # The backfill decision reads pre-success state: the first listing queues
     # only the newest cap posts (the listing arrives newest first) unless the
-    # follow asked for the whole window. Posts an interrupted cycle already
-    # queued count against the cap, so a bound hit never queues more than
-    # the cap in total, even when newer posts pushed them out of the slice.
+    # follow asked for the whole window. Posts an earlier cycle already
+    # queued count against the cap, and the window walks past every post the
+    # ledger holds: shrinking the window by the queued count would spend the
+    # room on the queued prefix itself and drop the unseen post behind it
+    # (left unseen by a bound hit, or by a capture failure to retry).
     if source.backfill_done or source.full_backfill:
         candidates = posts
     else:
         room = settings.follow_backfill_cap - Capture.objects.filter(
             follow=source).count()
-        candidates = posts[:max(room, 0)]
+        candidates = []
+        if room > 0:
+            seen_ids = set(
+                source.seen_posts.values_list("post_id", flat=True))
+            for post in posts:
+                if post["id"] in seen_ids:
+                    continue
+                candidates.append(post)
+                if len(candidates) >= room:
+                    break
     candidate_ids = {post["id"] for post in candidates}
 
     queued = 0

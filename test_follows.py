@@ -247,6 +247,63 @@ class QueueBoundsTests(FollowMixin, TestCase):
         self.assertTrue(source.backfill_done)
         self.assertFalse(source.last_error)
 
+    def test_bound_resume_queues_the_interrupted_post_not_the_prefix(self):
+        # The follow-up cycle spends the remaining room on the newest unseen
+        # post, never on the queued prefix: walking past already-queued posts
+        # is what keeps them from spending the room on themselves.
+        self._set_cap(2)
+        self._saturate(self.alice, self.alice_personal,
+                       services.MAX_PENDING_JOBS - 1)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        # Cycle 1 queues 104 and hits the bound on 103.
+        self.assertEqual(self._check(source, posts("104", "103")), "ok")
+        self.assertEqual(self._queued_ids(source, "104", "103"), {"104"})
+        Job.objects.all().delete()  # the backlog drains
+        self.assertEqual(self._check(source, posts("104", "103")), "ok")
+        self.assertEqual(self._queued_ids(source, "104", "103"),
+                         {"104", "103"})
+        self.assertEqual(Capture.objects.filter(follow=source).count(), 2)
+        self.assertEqual(source.seen_posts.count(), 2)
+        source.refresh_from_db()
+        self.assertTrue(source.backfill_done)
+        self.assertFalse(source.last_error)
+
+    def test_transient_failure_retry_queues_the_failed_post_not_the_prefix(self):
+        # A capture failure after a committed capture rolls only the failed
+        # post's marker back; the retry must select that post again, not the
+        # already-queued one in front of it.
+        self._set_cap(2)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        listing = posts("104", "103")
+        real_accept = services.accept_capture
+        calls = []
+
+        def flaky_accept(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:  # 104 committed; 103 raises
+                raise RuntimeError("transient")
+            return real_accept(*args, **kwargs)
+
+        with mock.patch.object(acquisition, "list_profile_posts",
+                               return_value=listing), \
+             mock.patch.object(services, "accept_capture",
+                               side_effect=flaky_accept):
+            self.assertEqual(follows.check_source(source), "error")
+        source.refresh_from_db()
+        self.assertEqual(source.failures, 1)
+        self.assertEqual(source.last_error, "transient")
+        # 104 committed; 103's marker rolled back with its failed capture.
+        self.assertEqual(self._queued_ids(source, "104", "103"), {"104"})
+        self.assertEqual(source.seen_posts.count(), 1)
+        self.assertEqual(self._check(source, listing), "ok")
+        self.assertEqual(self._queued_ids(source, "104", "103"),
+                         {"104", "103"})
+        self.assertEqual(Capture.objects.filter(follow=source).count(), 2)
+        self.assertEqual(source.seen_posts.count(), 2)
+        source.refresh_from_db()
+        self.assertTrue(source.backfill_done)
+        self.assertFalse(source.last_error)
+
     def test_failed_capture_does_not_consume_the_seen_marker(self):
         source = follows.create_follow(self.alice, PROFILE, "recipes")
         listing = posts("204", "203")
