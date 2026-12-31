@@ -2188,59 +2188,60 @@ class CoordinatorRefillTests(WorkerMixin, TransactionTestCase):
 
 class LongJobClaimTests(WorkerMixin, TransactionTestCase):
     """CLIP-384: a long-running job must not park the claim round. The
-    coordinator's wait on the running futures carries a timeout, so an
-    empty done set loops back to the claims and a new job starts beside
-    the long one instead of behind it. Fails on commit 8a64a77d, whose
-    wait had no timeout."""
+    coordinator's wait on the running futures carries a timeout, so the
+    loop re-claims and a job queued while the long one runs is processed
+    and reaches done beside it, not behind it. Real rows, claims and
+    pipeline; only the network fetch and the model call are fakes. Fails
+    on commit 8a64a77d, whose wait had no timeout."""
 
-    def test_second_job_completes_while_the_first_still_runs(self):
-        started = threading.Event()
+    def test_second_job_reaches_done_before_the_first_is_released(self):
         release = threading.Event()
-        second_done = threading.Event()
-        done_order = []
-        lock = threading.Lock()
-        claimed = {"first": False, "second": False}
+        first_acquiring = threading.Event()
 
-        def fake_claims(limit):
-            if not claimed["first"]:
-                claimed["first"] = True
-                return [_Job("long")]
-            # Job 2 becomes claimable only once job 1 started; claiming it
-            # proves the loop revisits the claims without a future having
-            # completed first.
-            if started.is_set() and not claimed["second"]:
-                claimed["second"] = True
-                return [_Job("second")]
-            return []
-
-        def fake_process(job):
-            if job.tag == "long":
-                started.set()
+        def fake_acquire(url, directory, budget=None, status="complete"):
+            if url == "https://example.com/a":
+                # Job 1: hold its pool slot until the test releases it.
+                first_acquiring.set()
                 release.wait(60)
-            with lock:
-                done_order.append(job.tag)
-            if job.tag == "second":
-                second_done.set()
+            path = Path(directory) / "page.html"
+            path.write_text(f"<html>{url}</html>", encoding="utf-8")
+            return {"url": url, "original_url": url, "title": "t", "desc": "d",
+                    "text": "x", "links": [], "assets": [{"path": str(path),
+                                                          "kind": "page",
+                                                          "content_type": "text/html",
+                                                          "position": 0}],
+                    "acquisition": status, "warnings": [], "metadata": {}}
 
         with override_settings(DATA_DIR=str(self.tmp)), \
-                mock.patch.object(worker, "_concurrency", lambda: 2), \
-                mock.patch.object(worker, "_claim_imports",
-                                  side_effect=lambda limit: []), \
-                mock.patch.object(worker, "_run_import",
-                                  side_effect=AssertionError("no imports")), \
-                mock.patch.object(worker, "_claim_batch", side_effect=fake_claims), \
-                mock.patch.object(worker, "_process", side_effect=fake_process):
+                mock.patch("clipshelf.acquisition.acquire", side_effect=fake_acquire), \
+                mock.patch("clipshelf.interpretation.interpret",
+                           side_effect=lambda source, config, cats, **kw:
+                               {**FINDINGS, "source": source.get("url")}):
+            first = self.make_job()
             t = self.start_worker()
-            # Job 1 starts and blocks its slot; job 2 becomes claimable now.
-            self.assertTrue(started.wait(60))
-            self.assertTrue(second_done.wait(30),
-                            "job 2 never completed while job 1 still ran")
-            self.assertFalse(release.is_set(),
-                             "job 1 was released before job 2 completed")
-            release.set()
-            t.join(60)
+            try:
+                # Job 1 is claimed and blocked in its fetch; only now does
+                # job 2 enter the queue (concurrency is the real default 2).
+                self.assertTrue(first_acquiring.wait(60))
+                second = self.make_job(url="https://example.com/b")
+                deadline = time.monotonic() + 30
+                while True:
+                    state = self.refresh(second).state
+                    if state == "done":
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail(f"job 2 never reached done while job 1 ran "
+                                  f"(state {state})")
+                self.assertFalse(release.is_set(),
+                                 "job 1 was released before job 2 reached done")
+            finally:
+                # Free and drain the coordinator while the fakes are still
+                # patched, so a failed run never reaches the real network.
+                release.set()
+                t.join(60)
             self.assertFalse(t.is_alive())
-        self.assertEqual(done_order, ["second", "long"])
+            self.assertEqual(self.refresh(first).state, "done")
+        self.assertEqual(self.refresh(second).state, "done")
 
 
 def fake_video_acquire(url, directory, budget=None, captions="none", media="video"):
