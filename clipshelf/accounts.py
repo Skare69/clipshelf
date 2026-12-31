@@ -54,7 +54,7 @@ from allauth.core import context as allauth_context
 from allauth.core import ratelimit as account_ratelimit
 from allauth.core.internal import ratelimit
 
-from clipshelf.api import ApiError, json_error, vmessage
+from clipshelf.api import MAX_BODY_BYTES, ApiError, json_error, vmessage
 from clipshelf.models import ApiKey, CollectionInvitation, Invitation, Membership
 
 logger = logging.getLogger(__name__)
@@ -983,6 +983,32 @@ def require_reauth(request, body) -> None:
             )
             return
     raise ApiError(403, detail="reauthentication_required")
+
+
+class HeadlessBodyLimitMiddleware:
+    """Answers 413 for a /_allauth/ body above api.MAX_BODY_BYTES before
+    any view or middleware reads it. allauth's headless restkit parses the
+    full body with json.loads before its own input checks, and one ~32 MiB
+    parse costs ~800 MiB of process memory. DATA_UPLOAD_MAX_MEMORY_SIZE
+    must keep the 32 MiB import ceiling, so the headless prefix carries
+    this earlier cap instead. Waitress frames every delivered body with
+    CONTENT_LENGTH (it de-chunks chunked requests first), and an unframed
+    WSGI body reads as empty through Django's LimitedStream. The header
+    check therefore covers every path where attacker bytes can reach
+    request.body."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if request.path.startswith("/_allauth/"):
+            try:
+                length = int(request.META.get("CONTENT_LENGTH", ""))
+            except ValueError:
+                length = 0
+            if length > MAX_BODY_BYTES:
+                return json_error(413, detail="request body too large")
+        return self.get_response(request)
 
 
 def _csrf_protect_allauth(patterns):
