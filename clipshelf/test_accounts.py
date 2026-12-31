@@ -228,6 +228,60 @@ class LoginFailBudgetScopeTests(TestCase):
         self.assertEqual(allowed.status_code, 200)
 
 
+@override_settings(ROOT_URLCONF="clipshelf.test_accounts", TEMPLATES=TEMPLATES)
+class HeadlessBodyLimitTests(TestCase):
+    """Security audit (headless-json-global-body-limit): allauth's headless
+    restkit parses the full request body with json.loads before its own
+    input checks, and DATA_UPLOAD_MAX_MEMORY_SIZE holds the 32 MiB import
+    ceiling. So an anonymous 32 MiB JSON body cost the web process about
+    800 MiB of memory on the /_allauth/ routes. A body above 64 KiB now
+    answers 413 from middleware, before any view runs."""
+
+    def _oversize_body(self):
+        # A valid JSON object of 65 KiB, so a route that parsed it would
+        # succeed and only the size cap can refuse it.
+        body = json.dumps({
+            "email": "anon@clipshelf.test",
+            "password": "x",
+            "padding": "x" * (65 * 1024),
+        })
+        self.assertGreater(len(body), 64 * 1024)
+        return body
+
+    def test_oversize_bodies_answer_413_before_the_parse(self):
+        for url in (
+            "/_allauth/app/v1/auth/password/request",
+            "/_allauth/app/v1/auth/login",
+        ):
+            with patch(
+                "json.loads", side_effect=AssertionError("headless body parse ran")
+            ):
+                response = self.client.post(
+                    url,
+                    data=self._oversize_body(),
+                    content_type="application/json",
+                )
+            self.assertEqual(response.status_code, 413)
+
+    def test_body_at_the_cap_still_parses_and_logs_in(self):
+        # Exactly 64 KiB is allowed: only a body above the cap answers 413.
+        body = json.dumps({
+            "email": "capped@clipshelf.test",
+            "password": PASSWORD,
+            "padding": "x" * (64 * 1024 - 120),
+        })
+        self.assertLessEqual(len(body), 64 * 1024)
+        make_user("capped@clipshelf.test")
+        with patch("json.loads", wraps=json.loads) as parse:
+            response = self.client.post(
+                "/_allauth/app/v1/auth/login",
+                data=body,
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertGreaterEqual(parse.call_count, 1)
+
+
 class InvitationFlowTests(AccountTestCase):
     def test_invite_then_signup_consumes_invitation_and_requires_verification(self):
         token, invitation = make_invitation("invitee@clipshelf.test", self.admin)

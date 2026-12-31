@@ -4488,6 +4488,22 @@ class ImportTests(ApiTestCase):
             response = self._post_import(alice, content)
         self.assertEqual(response.status_code, 413)
 
+    def test_import_near_the_ceiling_still_works(self):
+        """The headless routes now cap their bodies at 64 KiB, but the
+        import route keeps the 32 MiB ceiling: a near-ceiling export still
+        passes multipart parsing, spooling and admission."""
+        alice = self._login(self.alice)
+        # One real item plus trailing whitespace inside the JSON, so the
+        # file stands close to the default ceiling while the parsed payload
+        # stays small enough for a fast test.
+        content = json.dumps([{"id": "1", "url": "https://example.com/clip"}])
+        content += " " * (31 * 1024 * 1024 + 512 * 1024)
+        self.assertGreater(len(content), 31 * 1024 * 1024)
+        self.assertLess(len(content), 32 * 1024 * 1024)
+        response = self._post_import(alice, content.encode())
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(ImportRecord.objects.exists())
+
     def test_import_requires_writable_collection(self):
         alice_shared = Collection.objects.create(
             name="Alice only", kind="shared", owner=self.alice
