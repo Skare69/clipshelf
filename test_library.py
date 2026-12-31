@@ -3382,37 +3382,23 @@ class EntryApiTests(ApiTestCase):
         self.assertEqual(snippet["field"], "text")
         self.assertEqual(snippet["text"], "y" * 80 + "İ")
 
-    def test_snippet_shows_a_later_occurrence_when_the_first_spans_past_the_cap(self):
-        # the first occurrence spans 241 chars on the original text (its İ
-        # lowers to two chars), so no 240-char window can hold it whole; the
-        # second occurrence fits and the window must show it in full
-        u = "https://e.com/" + "a" * 225 + "İ"
-        self.assertEqual(len(u), 240)
+    def test_snippet_scans_the_hit_once_on_a_long_expanded_text(self):
+        # one expanding char plus a 241-char term: 31,760 overlapping
+        # occurrences, none fitting. A per-occurrence rescan of the span
+        # walks hundreds of millions of chars for one entry; the search
+        # must stay one pass, and the earliest hit is cut at the cap
         entry, _ = self._contribute(
-            self.alice, self.alice_personal, "https://example.com/capped-span")
+            self.alice, self.alice_personal, "https://example.com/expanded-run")
         Contribution.objects.filter(entry=entry, user=self.alice).update(
-            data={"text": "x" * 100 + u.lower() + " " + u}
+            data={"text": "İ" + "a" * 32000}
         )
-        response = self._login(self.alice).get("/api/entries", {"q": u})
+        began = time.perf_counter()
+        response = self._login(self.alice).get("/api/entries", {"q": "a" * 241})
+        took = time.perf_counter() - began
         snippet = response.json()["entries"][0]["snippet"]
         self.assertEqual(snippet["field"], "text")
-        self.assertIn(u, snippet["text"])
-        self.assertLessEqual(len(snippet["text"]), 240)
-
-    def test_snippet_shows_a_fitting_term_when_the_earliest_spans_past_the_cap(self):
-        # the earliest hit is a 241-char run that no window can hold whole;
-        # the later term fits, and the snippet must show that term complete
-        query = "a" * 241 + " needle"
-        entry, _ = self._contribute(
-            self.alice, self.alice_personal, "https://example.com/long-lead")
-        Contribution.objects.filter(entry=entry, user=self.alice).update(
-            data={"text": "x" * 100 + query}
-        )
-        response = self._login(self.alice).get("/api/entries", {"q": query})
-        snippet = response.json()["entries"][0]["snippet"]
-        self.assertEqual(snippet["field"], "text")
-        self.assertIn("needle", snippet["text"])
-        self.assertLessEqual(len(snippet["text"]), 240)
+        self.assertEqual(snippet["text"], "a" * 240)
+        self.assertLess(took, 5.0)
 
     def test_snippet_cuts_an_unshowable_match_at_the_cap(self):
         # no occurrence of a 250-char term fits a 240-char window; the

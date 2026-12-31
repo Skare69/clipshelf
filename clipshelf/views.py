@@ -523,53 +523,51 @@ def _entry_or_404(user, entry_id, api_key=None):
     return entry
 
 
-def _value_span(value, hay, pos, length):
-    # map a match span of the lowered text back onto the original string:
-    # both ends become the original chars that lower into the span
-    if len(hay) == len(value):
-        return pos, pos + length
-    v_start = v_end = len(value)
-    walked = 0
+def _lowered_with_map(value):
+    # the lowered text plus, for each of its chars, the index of the
+    # original char that lowers to it; lowering per char never folds a
+    # word-final sigma, and a literal final sigma folds to sigma, both
+    # one char wide
+    lowered = []
+    index_map = []
     for index, char in enumerate(value):
-        width = len(char.lower())
-        if v_start == len(value) and walked + width > pos:
-            v_start = index
-        if walked >= pos + length:
-            v_end = index
-            break
-        walked += width
-    return v_start, v_end
+        low = char.lower().replace("ς", "σ")
+        lowered.append(low)
+        index_map.extend([index] * len(low))
+    return "".join(lowered), index_map
 
 
 def _match_snippet(item, terms):
-    # snippet window: at most 80 chars before the shown hit, 240 chars max.
-    # The window shows the earliest term occurrence that fits whole in the
-    # 240 chars; when no occurrence fits, it shows the earliest one cut at
-    # the cap. Match spans and edges come from the string that is sliced,
-    # and the edge searches stop at the shown span.
+    # snippet window: at most 80 chars before the hit, 240 chars max. Each
+    # term is searched once and the earliest hit wins; its span maps back
+    # onto the original string when lowering grows the text (U+0130 lowers
+    # to two chars). Edges snap to word bounds without crossing the hit,
+    # and when the hit does not fit the cap, the window moves so the hit
+    # end stays inside. Matching folds word-final sigmas to sigma on both
+    # sides; a window cut that lands at a sigma can still slice it to the
+    # snippet edge, where it lowers differently — accepted (operator rule
+    # 2026-12-29).
     for field in ("title", "desc", "summary", "text", "url"):
         value = str(item.get(field) or "")
-        hay = value.lower()
-        fitting = earliest = None
+        hay = value.lower().replace("ς", "σ")
+        if len(hay) != len(value):
+            hay, index_map = _lowered_with_map(value)
+        else:
+            index_map = None
+        hit = hit_len = -1
         for term in terms:
-            scan = 0
-            while True:
-                pos = hay.find(term, scan)
-                if pos < 0:
-                    break
-                span = _value_span(value, hay, pos, len(term))
-                if earliest is None or span[0] < earliest[0]:
-                    earliest = span
-                if span[1] - span[0] <= 240:
-                    if fitting is None or span[0] < fitting[0]:
-                        fitting = span
-                    break
-                scan = pos + 1
-        chosen = fitting or earliest
-        if chosen is not None:
-            v_start, v_end = chosen
+            pos = hay.find(term)
+            if pos >= 0 and (hit == -1 or pos < hit):
+                hit, hit_len = pos, len(term)
+        if hit >= 0:
+            if index_map is None:
+                v_start, v_end = hit, hit + hit_len
+            else:
+                v_start = index_map[hit]
+                v_end = (index_map[hit + hit_len]
+                         if hit + hit_len < len(hay) else len(value))
             start = max(0, v_start - 80)
-            if v_end - start > 240 and v_end - v_start <= 240:
+            if v_end - start > 240:
                 start = max(0, v_end - 240)
             if start:
                 bound = value.find(" ", start, v_start)
@@ -586,13 +584,13 @@ def _entry_filters(entries, params):
     q = params.get("q", "").strip().lower()
     cat = params.get("cat", "").strip().lower()
     tag = params.get("tag", "").strip().lower()
-    terms = q.split()
+    terms = [term.replace("ς", "σ") for term in q.split()]
     for item in entries:
         item["snippet"] = None
         if terms:
             hay = " ".join(
                 str(item.get(f) or "") for f in ("title", "desc", "summary", "text", "url")
-            ).lower()
+            ).lower().replace("ς", "σ")
             if any(term not in hay for term in terms):
                 continue
             item["snippet"] = _match_snippet(item, terms)
