@@ -46,10 +46,11 @@ PUBLIC = "93.184.216.34"
 
 class FakeSock:
     def __init__(self, fake):
-        self.fake, self.file = fake, None
+        self.fake, self.file, self.ip = fake, None, None
 
     def connect(self, sa):
         self.fake.connected.append(sa[0])
+        self.ip = sa[0]
         head = f"HTTP/1.1 {self.fake.status} X\r\nContent-Type: {self.fake.ctype}\r\n"
         if self.fake.encoding:
             head += f"Content-Encoding: {self.fake.encoding}\r\n"
@@ -71,7 +72,8 @@ class FakeSock:
         pass
 
     def close(self):
-        pass
+        if self.ip is not None:
+            self.fake.closed.append(self.ip)
 
 
 class FakeNet:
@@ -83,7 +85,7 @@ class FakeNet:
 
     def __init__(self, addresses, responses):
         self.addresses, self.responses = addresses, list(responses)
-        self.connected, self.queried, self.sent = [], [], []
+        self.connected, self.queried, self.sent, self.closed = [], [], [], []
 
     def getaddrinfo(self, host, port, *a, **k):
         self.queried.append(host)
@@ -337,15 +339,86 @@ def test_idn_deviation_host_refused():
         except net.NetworkError as exc:
             assert "ς" in str(exc), str(exc)
         assert fake.connected == []
-        # the same refusal guards the raw-host resolver seam (proxy CONNECT)
-        try:
-            net.resolve_public("ς.example", 80)
-            raise AssertionError("deviation host resolved")
-        except net.NetworkError:
-            pass
     finally:
         net.socket = original
     print("idn deviation refused ok")
+
+
+def test_resolver_refuses_lossy_idn_host():
+    # The raw-host resolver seam (proxy CONNECT) must apply the same mapping
+    # check: the fake resolver knows the raw spelling, so only the mapping
+    # guard can stop the resolution. U+1806 is deleted by the IDNA 2003
+    # mapping but absent from the old pinned deviation set, so this failed
+    # until the mapping check ran here (CLIP-386 send-back: the old resolver
+    # assert passed vacuously on a host the fake DNS could not resolve).
+    fake, original = patched({"a\u1806b.example": [PUBLIC]}, [])
+    try:
+        try:
+            net.resolve_public("a\u1806b.example", 80)
+            raise AssertionError("deleted-character host resolved")
+        except net.NetworkError as exc:
+            assert "IDNA 2003" in str(exc), str(exc)
+        assert fake.queried == [], fake.queried   # refused before any lookup
+    finally:
+        net.socket = original
+    print("resolver refuses lossy idn host ok")
+
+
+def test_byte_cap_error_closes_connection():
+    # A bad byte cap raises between connect and the cleanup block: the
+    # connection must close on that path too, never stay open until the
+    # garbage collector (CLIP-386 send-back: the cap call sat outside the
+    # try whose finally closes the connection).
+    fake, original = patched({"example.com": [PUBLIC]}, [http(body=b"ok")])
+    try:
+        try:
+            net.fetch_public("http://example.com/", max_bytes=lambda ctype: 0)
+            raise AssertionError("zero byte cap accepted")
+        except ValueError:
+            pass
+        assert fake.closed == [PUBLIC], fake.closed
+    finally:
+        net.socket = original
+    print("cap error closes connection ok")
+
+
+def test_capital_sigma_host_maps_to_sigma():
+    # urlsplit lowercases the host with Python's final-sigma rule: word-final
+    # Σ becomes ς, and σ/ς encode to the same punycode label. UTS #46 maps
+    # Σ to σ, so the capital-sigma host is valid and must fetch with the σ
+    # Host header (CLIP-386 send-back: the lowercase ran before the mapping
+    # check and refused the valid host).
+    cap_host = "ΟΣ-1.example"
+    assert urllib.parse.urlsplit(f"http://{cap_host}/").hostname != \
+        "".join(ch.lower() for ch in cap_host)      # the lossy lower is real
+    mapped = "οσ-1.example".encode("idna").decode("ascii")
+    fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
+    try:
+        out = net.fetch_public(f"http://{cap_host}/page")
+        assert b"Host: " + mapped.encode("ascii") in fake.sent[0], fake.sent[0]
+        assert fake.connected == [PUBLIC]
+    finally:
+        net.socket = original
+    print("capital sigma maps to sigma ok")
+
+
+def test_nameprep_deleted_character_refused():
+    # U+1806 MONGOLIAN TODO SOFT HYPHEN: the IDNA 2003 mapping deletes it
+    # while UTS #46 rejects the character — encoding such a host would
+    # silently fetch the host the deletion lands on (ab.example here), so
+    # the host must be refused (CLIP-386 send-back: the pinned deviation
+    # set missed it).
+    fake, original = patched({"ab.example": [PUBLIC]}, [http(body=b"ok")])
+    try:
+        try:
+            net.fetch_public("http://a\u1806b.example/")
+            raise AssertionError("deleted-character host accepted")
+        except net.NetworkError as exc:
+            assert "IDNA 2003" in str(exc), str(exc)
+        assert fake.connected == []
+    finally:
+        net.socket = original
+    print("nameprep deleted character refused ok")
 
 
 def test_bounded_read_stops_after_compressed_member():
@@ -5731,6 +5804,10 @@ def test():
     test_fetch_hop_failures_become_network_errors()
     test_byte_cap_callback_stays_value_error()
     test_idn_deviation_host_refused()
+    test_resolver_refuses_lossy_idn_host()
+    test_byte_cap_error_closes_connection()
+    test_capital_sigma_host_maps_to_sigma()
+    test_nameprep_deleted_character_refused()
     test_non_ascii_path_percent_encoded()
     print("non-ascii path ok")
     test_deadline_bounded_reads()
