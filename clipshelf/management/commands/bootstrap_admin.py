@@ -44,9 +44,17 @@ class Command(BaseCommand):
                     session_version=F("session_version") + 1,
                 )
             )
-        # The reset token hashes the stored password: re-read the row so the
-        # link below is made from the post-transition state.
-        user.refresh_from_db()
+            # Re-read INSIDE the transaction: the report below must describe
+            # the row this transition committed, never a later interleaved
+            # write.
+            user.refresh_from_db()
+        if not user.is_active:
+            # The row reads inactive although this transition ran: a
+            # concurrent disable won. No note, no token, no success line may
+            # describe a locked account.
+            raise CommandError(
+                f"{email} is inactive: no recovery is reported for a locked "
+                "account.")
         if reactivated:
             self.stdout.write(self.style.WARNING(
                 f"{email} was disabled; set its password unusable and enabled "

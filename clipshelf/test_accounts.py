@@ -19,11 +19,12 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connection
 from django.db.models import F
 from django.db.migrations.executor import MigrationExecutor
@@ -1102,6 +1103,47 @@ class PasswordSaveScopeTests(AccountTestCase):
         self.assertTrue(row.check_password(PASSWORD))
         self.assertNotEqual(row.password, PASSWORD)
 
+    def test_hash_upgrade_cannot_resurrect_a_replaced_credential(self):
+        # A login that verified the OLD hash can complete Django's transparent
+        # hash upgrade after a recovery replaced the credential (the check and
+        # the upgrade save straddle the recovery). The upgrade must not write
+        # while the verified hash is no longer the stored one.
+        member = make_user("upgrade-race@clipshelf.test")
+        stale = get_user_model().objects.get(pk=member.pk)  # the in-flight login
+        with override_settings(PASSWORD_HASHERS=[
+            "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+            *settings.PASSWORD_HASHERS,
+        ]):
+            # The recovery's credential kill lands between the check and the
+            # upgrade save: the row is replaced under the in-flight login.
+            get_user_model().objects.filter(pk=member.pk).update(
+                password=make_password(None),
+                session_version=F("session_version") + 1,
+            )
+            # The upgrade completes now: it verifies the OLD hash, so its
+            # save must not match the replaced row.
+            self.assertTrue(stale.check_password(PASSWORD))
+        member.refresh_from_db()
+        self.assertFalse(member.check_password(PASSWORD))
+        self.assertFalse(member.has_usable_password())
+
+        # The same upgrade still writes when nothing moved: a hash whose
+        # verified value is still stored gets its replacement. The new
+        # credential is stored under the default hasher first, so the
+        # preferred hasher really has an upgrade to make.
+        row = get_user_model().objects.get(pk=member.pk)
+        row.set_password("active-passphrase-47!")
+        row.save(update_fields=["password", "session_version"])
+        stored = row.password
+        with override_settings(PASSWORD_HASHERS=[
+            "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+            *settings.PASSWORD_HASHERS,
+        ]):
+            self.assertTrue(row.check_password("active-passphrase-47!"))
+        self.assertNotEqual(
+            get_user_model().objects.get(pk=member.pk).password, stored
+        )
+
     def test_browser_password_change_ends_every_session_and_needs_a_new_login(self):
         """The acceptance under the project defaults: the change ends the
         changing browser's session too, and the person signs in again with
@@ -1882,13 +1924,22 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
         real_create = accounts.create_admin
         racer_password = "second recovery staple 333!"
 
+        before = (
+            get_user_model().objects.filter(pk=self.admin.pk)
+            .values_list("session_version", flat=True)
+            .first()
+        )
+
         def racing_create(email, password=None, *, verified=False):
             user, created = real_create(email, password, verified=verified)
+            # The racer lands first and commits its end state: the row is
+            # active again and its reset already set a fresh password (the
+            # counter moved twice: the enable and the credential).
             get_user_model().objects.filter(pk=user.pk, is_active=False).update(
-                is_active=True, session_version=F("session_version") + 1
+                is_active=True,
+                password=make_password(racer_password),
+                session_version=F("session_version") + 2,
             )
-            user.set_password(racer_password)
-            user.save(update_fields=["password", "session_version"])
             return user, created
 
         with patch("clipshelf.accounts.create_admin", racing_create):
@@ -1899,7 +1950,49 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
             self.admin.check_password(racer_password),
             "the delayed reactivation erased the racer's fresh password",
         )
+        # The whole row survives, not only the password: the delayed write
+        # must not restore an older revocation counter (the racer bumped it
+        # twice: its guarded enable and its same-credential password write).
+        self.assertGreaterEqual(
+            self.admin.session_version,
+            before + 2,
+            "the delayed reactivation restored an older revocation counter",
+        )
         self.assertNotIn("was disabled", out)
+
+    def test_report_aborts_when_the_row_reads_inactive(self):
+        # Another administrator can disable the account while this command is
+        # between its write and its read. The command must then refuse to
+        # report: no reactivation note, no token, no success line may
+        # describe a locked account.
+        self.admin.is_active = False
+        self.admin.save(update_fields=["is_active"])
+        User = get_user_model()
+        real_refresh = User.refresh_from_db
+
+        def disabling_refresh(self_user, *args, **kwargs):
+            # Lands exactly where the command reads the row: the account is
+            # inactive again.
+            User.objects.filter(pk=self_user.pk).update(
+                is_active=False, session_version=F("session_version") + 1
+            )
+            return real_refresh(self_user, *args, **kwargs)
+
+        out = StringIO()
+        with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
+            with patch.object(User, "refresh_from_db", disabling_refresh):
+                with self.assertRaises(CommandError) as ctx:
+                    call_command(
+                        "bootstrap_admin", "--email", "admin@clipshelf.test",
+                        stdout=out,
+                    )
+        self.assertIn("inactive", str(ctx.exception))
+        text = out.getvalue()
+        self.assertNotIn("admin ready", text)
+        self.assertNotIn("was disabled", text)
+        self.assertNotIn("/accounts/password/reset/key/", text)
+        self.admin.refresh_from_db()
+        self.assertFalse(self.admin.is_active)
 
     def test_no_origin_prints_a_path_only_link(self):
         out = self._run(CLIPSHELF_ORIGIN="")

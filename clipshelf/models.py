@@ -11,7 +11,7 @@ import uuid
 from datetime import timedelta
 
 from django.conf import settings
-from django.contrib.auth.hashers import check_password, is_password_usable
+from django.contrib.auth.hashers import check_password, is_password_usable, make_password
 from django.contrib.auth.models import AbstractUser
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
@@ -80,6 +80,23 @@ class User(AbstractUser):
             # transparent upgrade never bumps, and its
             # save(update_fields=["password"]) could not carry a bump anyway.
             self.session_version += 1
+
+    def check_password(self, raw_password):
+        """Framework password check. Django's transparent hash upgrade calls
+        the setter with the SAME raw password and saves a replacement hash;
+        that save must never resurrect a credential that a recovery, reset or
+        reactivation replaced meanwhile, so the upgrade writes only while the
+        verified hash is still the stored one."""
+        def setter(raw_password):
+            if self.pk is None:
+                return
+            replacement = make_password(raw_password)
+            replaced = type(self).objects.filter(
+                pk=self.pk, password=self.password
+            ).update(password=replacement)
+            if replaced:
+                self.password = replacement
+        return check_password(raw_password, self.password, setter)
 
     def _session_hash_value(self):
         # Salt covers password AND version: either change invalidates sessions.
