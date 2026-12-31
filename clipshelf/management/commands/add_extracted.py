@@ -63,3 +63,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING(
                 f"screening withheld {stats['withheld']} finding(s) with "
                 "dangerous installs or links; nothing stored for them"))
+        if stats["unscreened"]:
+            self.stdout.write(self.style.WARNING(
+                f"screening unavailable for {stats['unscreened']} finding(s); "
+                "stored without screening"))

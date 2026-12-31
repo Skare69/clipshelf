@@ -12,12 +12,13 @@ from clipshelf import judgment, lib, models, publication, services
 def merge_findings(user, skill_findings, origin="extracted"):
     """Merge skill findings (the SKILL.md schema: categories/installs are
     objects keyed by repo) into the user's Personal collection with legacy
-    add_extracted semantics (longer text wins, tags/sources union). Each
-    finding with repos, links or installs passes the same TypeSafe findings
-    gate (services.screening_gate) as the worker and the import: a withheld
-    finding merges nothing, entries the screener finds unrelated are dropped."""
+    add_extracted semantics (longer text wins, tags/sources union). Every
+    finding passes the same TypeSafe findings gate (services.screening_gate)
+    as the worker and the import: a withheld finding merges nothing, entries
+    the screener finds unrelated are dropped, and a gate failure stores the
+    merge but is counted in stats["unscreened"]."""
     personal = services.personal_collection(user)
-    stats = {"links": 0, "prompts": 0, "updated": 0, "withheld": 0}
+    stats = {"links": 0, "prompts": 0, "updated": 0, "withheld": 0, "unscreened": 0}
     now = timezone.now()
     # One screening pass for every non-structural link, outside the transaction.
     # Structural tags (github, terminal hosts via lib.tag_for) stay deterministic
@@ -45,15 +46,14 @@ def merge_findings(user, skill_findings, origin="extracted"):
                                   else "page")
                        for (fi, li, _, _), r in zip(candidates, results)}
     # TypeSafe findings gate, same as the worker (services.store_findings) and
-    # the import (imports._screen_plans): agent-produced installs and links are
-    # screened before anything is stored, outside the transaction. A withheld
-    # finding merges nothing.
+    # the import (imports._screen_plans): every finding is screened before
+    # anything is stored, outside the transaction. A withheld finding merges
+    # nothing; a gate transport failure stores and is counted in
+    # stats["unscreened"] so the command reports it instead of plain success.
     gated = {}
     withheld_fis = set()
     for fi, finding in enumerate(skill_findings):
         view = _screening_view(finding)
-        if not (view["repos"] or view["links"] or view["installs"]):
-            continue  # prompts-only finding: nothing to run or visit
         view, reason = services.screening_gate(
             services.screening_material(
                 {"title": view["source"], "desc": view["summary"], "text": ""}),
@@ -62,6 +62,9 @@ def merge_findings(user, skill_findings, origin="extracted"):
             stats["withheld"] += 1
             withheld_fis.add(fi)
             continue
+        if any(w.startswith("screening unavailable")
+               for w in view.get("warnings") or []):
+            stats["unscreened"] += 1
         gated[fi] = view
     with transaction.atomic():
         for fi, finding in enumerate(skill_findings):
@@ -111,23 +114,20 @@ def merge_findings(user, skill_findings, origin="extracted"):
 
 def _screening_view(finding):
     """Worker findings shape (services.screening_gate input) for one skill
-    finding, with the caps of services._validate_findings so the screener
-    sees what a capture's findings would carry."""
+    finding, with nothing cut: the gate must see everything the merge can
+    store, so installs, repos and links ride whole. The worker and import
+    keep the same property by capping at validation, before both the gate
+    and storage. lib.norm and lib.repo_url rejects become "" and the merge
+    skips them exactly like the ungated loop below."""
     return {
-        # lib.norm rejects yield None (never stored); normalize to "" here
-        "source": (lib.norm(str(finding.get("source", "")))
-                   or "")[:lib.MAX_URL_LENGTH],
-        "summary": str(finding.get("summary", ""))[:8000],
-        # caps mirror services._validate_findings: repos 50, links 200,
-        # installs 50 x 2000, urls lib.MAX_URL_LENGTH, titles 500
-        "repos": [{"url": lib.repo_url(str(r))[:lib.MAX_URL_LENGTH]}
-                  for r in (finding.get("repos") or [])[:50]],
-        "links": [{"url": (lib.norm(str(link.get("url", "")))
-                           or "")[:lib.MAX_URL_LENGTH],
-                   "title": str(link.get("title", ""))[:500]}
-                  for link in (finding.get("links") or [])[:200]],
-        "installs": [str(v)[:2000]
-                     for v in (finding.get("installs") or {}).values()][:50],
+        "source": lib.norm(str(finding.get("source", ""))) or "",
+        "summary": str(finding.get("summary", "")),
+        "repos": [{"url": lib.repo_url(str(r)) or ""}
+                  for r in finding.get("repos") or []],
+        "links": [{"url": lib.norm(str(link.get("url", ""))) or "",
+                   "title": str(link.get("title", ""))}
+                  for link in finding.get("links") or []],
+        "installs": [str(v) for v in (finding.get("installs") or {}).values()],
     }
 
 
