@@ -37,6 +37,9 @@ EXTRACTOR_TIMEOUT = 900           # per extractor subprocess run, seconds
 VIDEO_MAX_DURATION = 900          # seconds of video we are willing to keep
 IMAGE_MAX_PIXELS = 16384          # per-axis decoded image bound
 IMAGE_AREA_MAX = 40_000_000       # total decoded pixel bound; caps buffer memory
+PROBE_MAX_ALLOC = 256 << 20       # per-allocation ceiling for ffprobe/ffmpeg opens of
+                                  # page-controlled media (CLIP-397: the unbounded
+                                  # probe of a 16000x16000 PNG peaked at 782.8 MiB)
 
 IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
                "webp": "image/webp", "gif": "image/gif", "avif": "image/avif"}
@@ -189,12 +192,15 @@ def validate_video_file(path):
     """ffprobe the local published file; raises ValueError when unplayable.
 
     Returns metadata dict {duration,...}; protocol use is file-only because the
-    path is a local file and ffprobe is invoked with a fixed argument array.
+    path is a local file and ffprobe runs with a fixed argument array under a
+    per-allocation ceiling, so a hostile frame fails the probe instead of
+    being allocated whole.
     """
     probe = shutil.which("ffprobe")
     if not probe:
         raise OSError("ffprobe not installed")
-    cmd = [probe, "-v", "error", "-protocol_whitelist", "file",
+    cmd = [probe, "-v", "error", "-max_alloc", str(PROBE_MAX_ALLOC),
+           "-protocol_whitelist", "file",
            "-show_entries", "format=duration:stream=codec_type,width,height",
            "-of", "json", path]
     proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
@@ -204,10 +210,10 @@ def validate_video_file(path):
     streams = info.get("streams") or []
     if not any(s.get("codec_type") == "video" for s in streams):
         raise ValueError("no video stream")
-    # frame extraction decodes at source size before the scale filter, so a
-    # page-controlled frame must fit the image path's decoded-pixel bound
-    # before ffmpeg ever runs (CLIP-397: a 16000x16000 fixture peaked at
-    # 815 MiB decoder RSS)
+    # the pixel check refuses before frame extraction decodes at source
+    # size; the -max_alloc ceiling already kept the probe child itself from
+    # allocating the full frame (CLIP-397: the unbounded probe peaked at
+    # 782.8 MiB on a 16000x16000 PNG in mov)
     for s in streams:
         width, height = s.get("width"), s.get("height")
         if (s.get("codec_type") == "video" and isinstance(width, int)

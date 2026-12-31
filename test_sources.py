@@ -6,6 +6,7 @@ import json
 import io
 import random
 import re
+import resource
 import socket
 import struct
 import tempfile
@@ -1543,6 +1544,53 @@ def test_video_frame_bounds(tmp):
                     raise AssertionError(f"{w}x{h} accepted")
                 except ValueError as exc:
                     assert str(exc) == f"frame dimensions {w}x{h} exceed bound", str(exc)
+
+
+def test_probe_allocation_bounded(tmp):
+    """CLIP-397 send-back: the pixel check runs after ffprobe, so the probe
+    itself must not decode a hostile frame at full size. The unbounded probe
+    of a 16000x16000 PNG in mov peaked at 782.8 MiB (validation run #CLIP-403
+    measured the same); every ffprobe/ffmpeg open of page-controlled media
+    carries -max_alloc, so the file is still refused by the pixel check but
+    the probe child peak stays near its baseline."""
+    # the scanlines stream through zlib in 48 KiB rows: a full-size
+    # in-memory image would push this process near 1 GiB RSS, and every
+    # child forked afterwards inherits that footprint into ru_maxrss
+    row = b"\x00" + bytes(16000 * 3)
+    comp = zlib.compressobj()
+    idat = b"".join(comp.compress(row) for _ in range(16000)) + comp.flush()
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(
+            ">I", zlib.crc32(tag + data))
+    png = os.path.join(tmp, "cs397-huge.png")
+    with open(png, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n"
+                 + chunk(b"IHDR", struct.pack(">IIBBBBB", 16000, 16000, 8, 2, 0, 0, 0))
+                 + chunk(b"IDAT", idat)
+                 + chunk(b"IEND", b""))
+    mov = os.path.join(tmp, "cs397-huge.mov")
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    # the mux is itself an ffmpeg open of the hostile fixture: without the
+    # same ceiling its stream-info probe decodes the full 768 MiB frame and
+    # poisons this process's child-RSS watermark before validate runs
+    mux = acq.subprocess.run(
+        [ffbin, "-v", "error", "-max_alloc", str(acq.PROBE_MAX_ALLOC),
+         "-i", png, "-c", "copy", mov],
+        capture_output=True, timeout=120, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    try:
+        acq.validate_video_file(mov)
+        raise AssertionError("16000x16000 PNG in mov accepted")
+    except ValueError as exc:
+        assert str(exc) == "frame dimensions 16000x16000 exceed bound", str(exc)
+    # ru_maxrss is the KiB watermark over every child of this process; the
+    # fixture mux and the earlier encodes stay far below it, so the bound
+    # pins the probe itself (pre-fix peak: 801600 KiB; capped probe ~55000
+    # KiB, the whole-suite watermark from the 8192x5120 encode ~357000 KiB)
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    assert peak < 600_000, peak
 
 
 def test_extractor_env_allowlist():
@@ -3108,12 +3156,14 @@ def test_frame_extraction_contract():
         assert len(runs) == 2, runs
         probe_argv, probe_cap, probe_t, probe_check = runs[0]
         assert probe_argv == ["/fakebin/ffprobe", "-v", "error",
+                              "-max_alloc", "268435456",
                               "-protocol_whitelist", "file", "-show_entries",
                               "format=duration", "-of", "json",
                               "C:/nonexistent/v.mp4"], probe_argv
         assert probe_cap is True and probe_t == 60 and probe_check is False
         ffmpeg_argv, ffmpeg_cap, ffmpeg_t, ffmpeg_check = runs[1]
         assert ffmpeg_argv[:-1] == ["/fakebin/ffmpeg", "-v", "error",
+                                    "-max_alloc", "268435456",
                                     "-protocol_whitelist", "file", "-t", "60.0",
                                     "-i", "C:/nonexistent/v.mp4", "-an", "-sn",
                                     "-dn", "-vf",
@@ -5296,6 +5346,7 @@ def test():
         test_profile_listing_bounds(tmp)
         test_acquisition_mutant_pins(tmp)
         test_video_frame_bounds(tmp)
+        test_probe_allocation_bounded(tmp)
         test_interpretation_regressions(tmp)
     test_direct_media_single_fetch()
     print("direct media ok")
