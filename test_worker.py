@@ -32,8 +32,11 @@ django.setup()
 
 from PIL import Image
 
+from allauth.account.models import EmailAddress
+
 from clipshelf import (acquisition, cli, extracted_merge, imports, interpretation, lib, models,
                        network, publication, services, transcription, worker)
+from clipshelf.models import ApiKey
 
 FINDINGS = {"source": "", "summary": "good findings", "repos": [], "prompts": [],
             "links": [], "categories": [], "installs": [], "warnings": []}
@@ -930,6 +933,64 @@ class ClaimOrderTests(WorkerMixin, TestCase):
 
         self.assertEqual([job.id for job in claimed],
                          [first.id, retry.id, second.id, third.id])
+
+
+class RecaptureFailureKeepsContentTests(WorkerMixin, TransactionTestCase):
+    """A failed re-capture of a saved link must keep the stored entry: the
+    failed attempt contributes no content, so its blank fields and empty
+    asset set must not replace the saved title, desc, text and media."""
+
+    def setUp(self):
+        super().setUp()
+        EmailAddress.objects.create(user=self.user, email=self.user.email,
+                                    verified=True, primary=True)
+        secret = ApiKey.new_secret()
+        ApiKey.objects.create(
+            user=self.user, name="agent", key_hash=ApiKey.hash_secret(secret),
+            prefix=secret[:14], bound_session_version=self.user.session_version,
+            access="read", all_collections=True)
+        self.auth = {"HTTP_AUTHORIZATION": f"Bearer {secret}"}
+
+    def _entry_json(self, entry):
+        response = self.client.get(f"/api/entries/{entry.id}", **self.auth)
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_failed_recapture_keeps_title_desc_text_and_assets(self):
+        html = (b'<html><head><title>Good title</title>'
+                b'<meta name="description" content="Good desc"></head>'
+                b'<body><p>Good text</p></body></html>')
+        fetches = []
+
+        def fetch(url, max_bytes=None, timeout=None, user_agent=None):
+            if fetches:
+                raise network.NetworkError("site is down")
+            fetches.append(url)
+            return {"url": url, "body": html, "content_type": "text/html"}
+
+        def run_worker():
+            with override_settings(DATA_DIR=str(self.tmp)), \
+                    mock.patch("clipshelf.network.fetch_public", side_effect=fetch), \
+                    mock.patch("clipshelf.interpretation.interpret",
+                               side_effect=lambda source, config, cats, **kw:
+                                   {**FINDINGS, "source": source.get("url")}):
+                worker.main(once=True)
+
+        job = self.make_job()
+        run_worker()
+        self.assertEqual(self.refresh(job).state, "done")
+        entry = models.Entry.objects.get(
+            collection=self.personal, key=publication.link_key(job.url))
+        before = self._entry_json(entry)
+        self.assertEqual(before["entry"]["title"], "Good title")
+        self.assertEqual(before["entry"]["desc"], "Good desc")
+        self.assertIn("Good text", before["entry"]["text"])
+        self.assertEqual(len(before["assets"]), 1)
+
+        second = self.make_job(url=job.url)  # same link shared again: new job
+        run_worker()
+        self.assertEqual(self.refresh(second).acquisition, "error")
+        self.assertEqual(self._entry_json(entry), before)
 
 
 class ImportQueueTests(WorkerMixin, TransactionTestCase):

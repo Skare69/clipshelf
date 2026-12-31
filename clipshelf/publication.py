@@ -194,19 +194,42 @@ def publish_prompt(*, collection, user, text, data, origin, capture=None, job=No
     return True
 
 
-def contribute_link(*, collection, user, capture, job, key, data):
+def _capture_contribution(collection, user, key):
+    """(entry, contribution) this link identity resolves to for the caller,
+    entry None when no Entry exists yet. Read-only: link_entry creates rows,
+    so the keep-existing check must not write one."""
+    legacy = legacy_link_key(key)
+    entries = Entry.objects.filter(
+        collection=collection, kind=Entry.Kind.LINK, key__in={key, legacy})
+    entry = entries.filter(key=key).first() or entries.filter(key=legacy).first()
+    if entry is None:
+        return None, None
+    return entry, Contribution.objects.filter(
+        entry=entry, user=user, origin="capture").first()
+
+
+def contribute_link(*, collection, user, capture, job, key, data, keep_existing=False):
     """Create or merge the caller's capture contribution. Merge (not replace)
-    so a good earlier `findings` blob survives a later failed reprocess."""
-    entry, _ = link_entry(collection, key)
-    existing = Contribution.objects.filter(
-        entry=entry, user=user, origin="capture"
-    ).first()
+    so a good earlier `findings` blob survives a later failed reprocess.
+    keep_existing marks an acquisition that produced no content (error or
+    blocked): an existing contribution keeps its data and job, so re-sharing
+    a saved link while the site is down cannot erase the stored entry."""
+    entry, existing = _capture_contribution(collection, user, key)
+    if keep_existing and existing is not None:
+        return
+    if entry is None:
+        entry, _ = link_entry(collection, key)
     if existing is None:
         Contribution.objects.create(
             entry=entry, user=user, capture=capture, job=job, data=data)
         return
     merged = dict(existing.data or {})
-    merged.update(data)
+    # A blank incoming field means "not captured this round", never "clear":
+    # only a filled value replaces a stored one (tags and categories are
+    # added by the caller only when present, for the same reason).
+    for field, value in data.items():
+        if value or not merged.get(field):
+            merged[field] = value
     existing.data = merged
     existing.capture = capture
     existing.job = job
