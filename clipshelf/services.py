@@ -964,31 +964,43 @@ def contributions_queryset():
     ).order_by("created_at", "id")
 
 
-# Entries per prefetch chunk: each chunk query binds one SQL variable per
-# entry, and SQLite's build default ceiling is 32766 variables — chunking
-# keeps a request below it no matter how large the selected library is.
+# Entries per fetch batch: each batch query binds one SQL variable per
+# entry, and SQLite's build default ceiling is 32766 variables — batching
+# keeps every request below it no matter how large the window is.
 PREFETCH_CHUNK = 500
 
 
-def prefetch_entry_contributions(entries):
-    """Prefetch serialize_entry's contribution rows for a materialized
-    entry list in chunked queries: each query binds at most PREFETCH_CHUNK
-    entry ids, so the SQLite bind ceiling stays out of reach. Rows land in
-    the same prefetch cache Prefetch("contributions", ...) would fill, so
-    serialize_entry cannot tell the paths apart."""
-    ids = [entry.pk for entry in entries]
+def _attach_contributions(batch):
+    """Load serialize_entry's contribution rows for one batch of entries
+    into their prefetch cache: per entry the same rows in the same order
+    the per-entry query returns."""
+    ids = [entry.pk for entry in batch]
     by_entry = {}
-    for start in range(0, len(ids), PREFETCH_CHUNK):
-        rows = contributions_queryset().filter(
-            entry_id__in=ids[start : start + PREFETCH_CHUNK]
-        )
-        for row in rows:
-            by_entry.setdefault(row.entry_id, []).append(row)
-    for entry in entries:
+    for row in contributions_queryset().filter(entry_id__in=ids):
+        by_entry.setdefault(row.entry_id, []).append(row)
+    for entry in batch:
         cache = getattr(entry, "_prefetched_objects_cache", None)
         if cache is None:
             cache = entry._prefetched_objects_cache = {}
         cache["contributions"] = by_entry.get(entry.pk, [])
+
+
+def iter_entries_with_contributions(entries):
+    """Yield the given entries in order with contributions loaded lazily,
+    one batch of PREFETCH_CHUNK entries per query. Every query's bind count
+    stays flat in the chunk size, and a batch loads only when the consumer
+    reaches it — a consumer that stops early (a feed at its limit) never
+    loads the rest of its window."""
+    batch = []
+    for entry in entries:
+        batch.append(entry)
+        if len(batch) == PREFETCH_CHUNK:
+            _attach_contributions(batch)
+            yield from batch
+            batch = []
+    if batch:
+        _attach_contributions(batch)
+        yield from batch
 
 
 def serialize_entry(entry, user):

@@ -1358,6 +1358,11 @@ class EntryPrefetchBindLimitTests(ApiTestCase):
             response = client.get("/api/entries")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["count"], 5)
+        # A first-batch-only prefetch would still count 5: every returned
+        # entry must carry its contributor, not just the early ones.
+        for item in response.json()["entries"]:
+            emails = [c.get("email") for c in item["contributors"]]
+            self.assertIn("alice@example.com", emails, item["id"])
         queries = self._contribution_queries(captured)
         self.assertTrue(queries)
         for query in queries:
@@ -1376,6 +1381,32 @@ class EntryPrefetchBindLimitTests(ApiTestCase):
         self.assertTrue(queries)
         for query in queries:
             self.assertLessEqual(self._bound_ids(query), 1, query["sql"])
+
+
+    def test_tagged_feed_loads_only_the_batches_the_response_needs(self):
+        # The tag scan keeps its full window, but a batch may load only
+        # when the loop reaches it: with limit=1 and a matching newest
+        # entry, no contribution beyond the first batch may bind.
+        self._populate(6)
+        Contribution.objects.update(data={"tags": ["news"]})
+        client = self._login(self.alice)
+        since = (timezone.now() - timedelta(hours=1)).isoformat()
+        client.get("/api/feed", {"since": since, "tag": "news", "limit": 1})  # warm
+        with mock.patch.object(services, "PREFETCH_CHUNK", 2), \
+                CaptureQueriesContext(connection) as captured:
+            response = client.get(
+                "/api/feed", {"since": since, "tag": "news", "limit": 1}
+            )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["count"], 1)
+        self.assertEqual(body["entries"][0]["tags"], ["news"])
+        emails = [c.get("email") for c in body["entries"][0]["contributors"]]
+        self.assertIn("alice@example.com", emails)
+        bound = sum(
+            self._bound_ids(query) for query in self._contribution_queries(captured)
+        )
+        self.assertEqual(bound, 2)
 
 
 class ContributorEmailPrivacyTests(ApiTestCase):

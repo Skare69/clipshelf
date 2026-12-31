@@ -591,14 +591,14 @@ def api_entries(request):
         qs = qs.filter(collection=collection)
     # ponytail: serialize-then-filter is O(collection) per request; fine at
     # personal-library scale, move filtering into core services if it grows.
-    # The chunked prefetch keeps the query budget flat in the entry count
-    # and each query's bind count flat in the chunk size: serialize_entry
-    # reads the prefetched lists, not a per-entry query.
-    entries = list(qs.select_related("collection"))
-    services.prefetch_entry_contributions(entries)
+    # Contributions load lazily through the chunked iterator: the query
+    # budget is flat in the entry count, every query's bind count is flat
+    # in the chunk size, and serialize_entry reads the prefetched lists.
     pairs = [
         (entry, services.serialize_entry(entry, user))
-        for entry in entries
+        for entry in services.iter_entries_with_contributions(
+            qs.select_related("collection")
+        )
     ]
     sort = request.GET.get("sort", "new")
     if sort not in ("az", "new"):
@@ -1174,17 +1174,17 @@ def api_feed(request):
     accessible = services.accessible_collections(user)
     # With a tag the loop can reject many entries before the response
     # fills, so the scan keeps its full window; without a tag the response
-    # limit bounds the read — the prefetch then loads only entries the
-    # response can carry. The chunked prefetch keeps every query's bind
-    # count flat in the chunk size either way.
+    # limit bounds the read. Contributions load lazily through the chunked
+    # iterator: batches load only as the loop reaches them, so the loop
+    # never loads past the entry that fills the response, and every
+    # query's bind count stays flat in the chunk size.
     scan_max = FEED_SCAN_MAX if tag else limit
-    entries = list(
+    entries = (
         Entry.objects.filter(collection__in=accessible, created_at__gte=since)
         .select_related("collection").order_by("-created_at")[:scan_max]
     )
-    services.prefetch_entry_contributions(entries)
     out = []
-    for entry in entries:
+    for entry in services.iter_entries_with_contributions(entries):
         item = services.serialize_entry(entry, user)
         if tag and not any(t.lower() == tag for t in item.get("tags") or []):
             continue
