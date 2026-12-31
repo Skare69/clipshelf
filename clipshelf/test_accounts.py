@@ -2102,6 +2102,18 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
             ).exists()
         ]
 
+    def _v0131_remove(self, user, *, primary):
+        """Remove `user` the way v0.13.1 did: delete the membership and
+        burn only the live rows mailed to their current primary address."""
+        Membership.objects.filter(collection=self.shared, user=user).delete()
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy.get_model("clipshelf", "CollectionInvitation").objects.filter(
+            collection_id=self.shared.id,
+            email__iexact=primary,
+            accepted_by__isnull=True,
+            expires_at__gt=timezone.now(),
+        ).update(expires_at=timezone.now())
+
     def test_upgrade_expires_link_of_member_removed_before_upgrade(self):
         """v0.13.1 burned only the primary address's rows on removal, so the
         row mailed to the member's other verified address survived; 0010
@@ -2184,6 +2196,304 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(self._is_member())
         self.assertContains(response, "no longer valid")
+
+    def test_upgrade_preserves_delivered_link_of_a_reinvited_removed_member(self):
+        """Inside the mail cooldown v0.13.1 sent no mail for the owner's
+        re-invite, so the delivered stale row is the only link that reached
+        the member and the upgrade must keep it."""
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy_invitation = legacy.get_model("clipshelf", "CollectionInvitation")
+        t0 = timezone.now()
+        # created_at is auto_now_add, so the choreography pins every time
+        # through update() after the insert.
+        token = secrets.token_urlsafe(32)
+        stale = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(token),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=60),
+        )
+        legacy_invitation.objects.filter(pk=stale.pk).update(
+            created_at=t0 - timedelta(minutes=60)
+        )
+        # The 0009-era redemption recorded the member's acceptance here.
+        accepted = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-b@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=30),
+            accepted_by_id=self.member.id,
+            accepted_at=t0 - timedelta(minutes=20),
+        )
+        legacy_invitation.objects.filter(pk=accepted.pk).update(
+            created_at=t0 - timedelta(minutes=30)
+        )
+        # The owner re-invited address A after the acceptance; the
+        # re-invite inside the cooldown never mailed.
+        reinvite = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=None,
+        )
+        legacy_invitation.objects.filter(pk=reinvite.pk).update(
+            created_at=t0 - timedelta(minutes=10)
+        )
+        Membership(collection=self.shared, user=self.member).save()
+        self._v0131_remove(self.member, primary="member-b@clipshelf.test")
+        MigrationExecutor(connection).migrate(
+            [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        )
+        stale_row = CollectionInvitation.objects.get(pk=stale.pk)
+        self.assertEqual(stale_row.mailed_to_id, self.member.id)
+        self.assertGreater(stale_row.expires_at, timezone.now())
+        reinvite_row = CollectionInvitation.objects.get(pk=reinvite.pk)
+        self.assertEqual(reinvite_row.mailed_to_id, self.member.id)
+        self.assertGreater(reinvite_row.expires_at, timezone.now())
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        stale_row.refresh_from_db()
+        self.assertGreater(stale_row.expires_at, timezone.now())
+        reinvite_row.refresh_from_db()
+        self.assertGreater(reinvite_row.expires_at, timezone.now())
+        self._make_primary("member-a@clipshelf.test")
+        response = self.member_client.get(
+            reverse("clipshelf_collection_invite", args=[token])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "You joined")
+        self.assertTrue(self._is_member())
+
+    def test_upgrade_keeps_a_new_link_issued_after_the_last_acceptance(self):
+        """A link issued after the member's last acceptance must survive the
+        upgrade; only an acceptance after the row's creation makes a row
+        stale."""
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy_invitation = legacy.get_model("clipshelf", "CollectionInvitation")
+        t0 = timezone.now()
+        stale = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=60),
+        )
+        legacy_invitation.objects.filter(pk=stale.pk).update(
+            created_at=t0 - timedelta(minutes=60)
+        )
+        # The 0009-era redemption recorded the member's acceptance here.
+        accepted = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-b@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=30),
+            accepted_by_id=self.member.id,
+            accepted_at=t0 - timedelta(minutes=20),
+        )
+        legacy_invitation.objects.filter(pk=accepted.pk).update(
+            created_at=t0 - timedelta(minutes=30)
+        )
+        # The owner re-invited after the acceptance and this mail went out.
+        reinvite = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=10),
+        )
+        legacy_invitation.objects.filter(pk=reinvite.pk).update(
+            created_at=t0 - timedelta(minutes=10)
+        )
+        Membership(collection=self.shared, user=self.member).save()
+        self._v0131_remove(self.member, primary="member-b@clipshelf.test")
+        MigrationExecutor(connection).migrate(
+            [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        reinvite_row = CollectionInvitation.objects.get(pk=reinvite.pk)
+        self.assertGreater(reinvite_row.expires_at, timezone.now())
+        stale_row = CollectionInvitation.objects.get(pk=stale.pk)
+        self.assertLessEqual(stale_row.expires_at, timezone.now())
+        self.assertFalse(self._is_member())
+
+    def test_upgrade_keeps_a_pending_link_when_the_acceptance_was_in_another_collection(self):
+        """An acceptance in one collection must not expire a pending row in
+        another."""
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy_invitation = legacy.get_model("clipshelf", "CollectionInvitation")
+        t0 = timezone.now()
+        stale = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=60),
+        )
+        legacy_invitation.objects.filter(pk=stale.pk).update(
+            created_at=t0 - timedelta(minutes=60)
+        )
+        # The 0009-era redemption recorded the member's acceptance here.
+        accepted = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-b@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=30),
+            accepted_by_id=self.member.id,
+            accepted_at=t0 - timedelta(minutes=20),
+        )
+        legacy_invitation.objects.filter(pk=accepted.pk).update(
+            created_at=t0 - timedelta(minutes=30)
+        )
+        # The same account holds a pending link in another collection.
+        other = Collection.objects.create(
+            name="Side finds", kind="shared", owner=self.owner
+        )
+        cross = legacy_invitation.objects.create(
+            collection_id=other.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=50),
+        )
+        legacy_invitation.objects.filter(pk=cross.pk).update(
+            created_at=t0 - timedelta(minutes=50)
+        )
+        Membership(collection=self.shared, user=self.member).save()
+        self._v0131_remove(self.member, primary="member-b@clipshelf.test")
+        MigrationExecutor(connection).migrate(
+            [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        cross_row = CollectionInvitation.objects.get(pk=cross.pk)
+        self.assertGreater(cross_row.expires_at, timezone.now())
+        stale_row = CollectionInvitation.objects.get(pk=stale.pk)
+        self.assertLessEqual(stale_row.expires_at, timezone.now())
+
+    def test_upgrade_keeps_a_link_of_an_account_that_never_accepted(self):
+        """One account's acceptance must not expire another account's
+        pending row."""
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy_invitation = legacy.get_model("clipshelf", "CollectionInvitation")
+        t0 = timezone.now()
+        stale = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=60),
+        )
+        legacy_invitation.objects.filter(pk=stale.pk).update(
+            created_at=t0 - timedelta(minutes=60)
+        )
+        # The 0009-era redemption recorded the member's acceptance here.
+        accepted = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-b@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=30),
+            accepted_by_id=self.member.id,
+            accepted_at=t0 - timedelta(minutes=20),
+        )
+        legacy_invitation.objects.filter(pk=accepted.pk).update(
+            created_at=t0 - timedelta(minutes=30)
+        )
+        # Another account holds a pending link of its own and never
+        # accepted anything.
+        pending_user = make_user("member-d@clipshelf.test")
+        pending = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-d@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=50),
+        )
+        legacy_invitation.objects.filter(pk=pending.pk).update(
+            created_at=t0 - timedelta(minutes=50)
+        )
+        Membership(collection=self.shared, user=self.member).save()
+        self._v0131_remove(self.member, primary="member-b@clipshelf.test")
+        MigrationExecutor(connection).migrate(
+            [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        )
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        pending_row = CollectionInvitation.objects.get(pk=pending.pk)
+        self.assertEqual(pending_row.mailed_to_id, pending_user.id)
+        self.assertGreater(pending_row.expires_at, timezone.now())
+        stale_row = CollectionInvitation.objects.get(pk=stale.pk)
+        self.assertLessEqual(stale_row.expires_at, timezone.now())
+        self.assertFalse(
+            Membership.objects.filter(
+                collection=self.shared, user=pending_user
+            ).exists()
+        )
+
+    def test_upgrade_expires_an_unmailed_link_of_a_removed_member(self):
+        """0010 binds unmailed rows too (a failed SMTP send cleared
+        mailed_at, the message may still have reached the mailbox), so 0014
+        must expire an unmailed stale row as well."""
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy_invitation = legacy.get_model("clipshelf", "CollectionInvitation")
+        t0 = timezone.now()
+        # The send failed and cleared mailed_at, but the message arrived.
+        stale = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=None,
+        )
+        legacy_invitation.objects.filter(pk=stale.pk).update(
+            created_at=t0 - timedelta(minutes=60)
+        )
+        # The 0009-era redemption recorded the member's acceptance here.
+        accepted = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-b@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=t0 + timedelta(days=7),
+            mailed_at=t0 - timedelta(minutes=30),
+            accepted_by_id=self.member.id,
+            accepted_at=t0 - timedelta(minutes=20),
+        )
+        legacy_invitation.objects.filter(pk=accepted.pk).update(
+            created_at=t0 - timedelta(minutes=30)
+        )
+        Membership(collection=self.shared, user=self.member).save()
+        self._v0131_remove(self.member, primary="member-b@clipshelf.test")
+        MigrationExecutor(connection).migrate(
+            [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        )
+        row = CollectionInvitation.objects.get(email__iexact="member-a@clipshelf.test")
+        self.assertEqual(row.mailed_to_id, self.member.id)
+        self.assertGreater(row.expires_at, timezone.now())
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        row.refresh_from_db()
+        self.assertLessEqual(row.expires_at, timezone.now())
+        self.assertEqual(self._stale_removed_links(), [])
 
     def test_upgrade_binds_legacy_link_to_a_secondary_address(self):
         self._upgrade_then_rejoin(
