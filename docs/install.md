@@ -60,9 +60,16 @@ the host arrives from the compose network gateway, for example `172.18.0.1`;
 read it with
 `docker network inspect clipshelf_default --format '{{(index .IPAM.Config 0).Gateway}}'`.
 Docker assigns the gateway when it creates the network, so the address can
-change when the network is created again. A proxy on another machine arrives
-from that machine's own LAN address: Docker forwards those packets with the
-real source address kept, not with the gateway. A proxy container on the same
+change when the network is created again. When the proxy runs on the same
+computer as compose, also set `CLIPSHELF_PORT=127.0.0.1:8000` in `.env`.
+compose puts that value in front of the container port, so Docker binds the
+published port to host loopback only. No other machine then reaches the port
+directly. Without the binding, a direct client that Docker shows with the
+gateway address counts as the trusted proxy. It can then set
+`X-Forwarded-For` and `X-Forwarded-Proto`, choose its address for the
+per-address limits, and skip the https redirect. A proxy on another machine
+arrives from that machine's own LAN address: Docker forwards those packets with
+the real source address kept, not with the gateway. A proxy container on the same
 compose network connects from its own network address. `127.0.0.1` applies
 only when the app runs outside a container and the proxy forwards to host
 loopback. The app then honors `X-Forwarded-Proto` from that one peer, so
