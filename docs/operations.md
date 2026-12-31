@@ -289,28 +289,32 @@ A stop of the web process between the stamp and the send leaves the row
 live and stamped, and the invitee never received the link. Nothing
 re-sends that invitation on its own.
 
-The server logs each delivery at INFO level. The address appears in the
-shape `d***@example.com`, never in full:
+The invitation log lines shape the address as `d***@example.com`. A
+failed send logs its exception traceback, which can contain the full
+address that the mail server refused:
 
 ```
 collection invitation to d***@example.com stamped for delivery (collection <id>)
 collection invitation mail handed to the smtp mail backend for d***@example.com
 ```
 
-A stamp line without a handoff line for the same collection is a hint,
-not proof. The process can also stop after the mail server accepted the
-message but before the handoff line. Treat the pair as a reason to ask
-the invitee, or to run the resend command once.
+The logs cannot show whether a stamp's mail reached the invitee. A
+stamp line without a handoff line can mean a lost send, or a stop after
+the mail server already accepted the message. A handoff line for one
+collection says nothing about another collection's mail to the same
+address.
 
 Two recovery options exist. Wait for the 10-minute cooldown. Then
 invite the mailbox again from the app. The new invite mails a new link.
-Or run the resend command once:
+Or run the resend command once, scoped to the reporting mailbox:
 
 ```
-python3 clipshelf.py resend_invitations
+python3 clipshelf.py resend_invitations --user <email>
 ```
 
-In Docker, name Python explicitly:
+`--collection <id>` limits the run to one collection the same way.
+Without `--user` and `--collection` the command re-queues every
+eligible pair. In Docker, name Python explicitly:
 
 ```
 docker compose run --rm --entrypoint python web clipshelf.py resend_invitations
