@@ -304,6 +304,111 @@ class QueueBoundsTests(FollowMixin, TestCase):
         self.assertTrue(source.backfill_done)
         self.assertFalse(source.last_error)
 
+    def test_seen_unqueued_post_keeps_the_window_at_cap_positions(self):
+        # 104 fails admission (control bytes) and is seen without a capture;
+        # 103's capture fails transiently. The retry must queue 103 only:
+        # the window stays at the newest cap positions, and 102 outside them
+        # is never pulled into the backfill.
+        self._set_cap(2)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        bad = ("https://www.tiktok.com/@creator/video/104"
+               "#\x1b]52;c;SGVsbG8=\x07")
+        listing = [{"id": "104", "url": bad}, *posts("103", "102")]
+        real_accept = services.accept_capture
+        calls = []
+
+        def flaky_accept(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:  # 103 raises on the first cycle
+                raise RuntimeError("transient")
+            return real_accept(*args, **kwargs)
+
+        with mock.patch.object(acquisition, "list_profile_posts",
+                               return_value=listing), \
+             mock.patch.object(services, "accept_capture",
+                               side_effect=flaky_accept):
+            self.assertEqual(follows.check_source(source), "error")
+        source.refresh_from_db()
+        self.assertEqual(source.seen_posts.count(), 1)
+        self.assertEqual(self._queued_ids(source, "104", "103", "102"), set())
+        self.assertEqual(self._check(source, listing), "ok")
+        self.assertEqual(self._queued_ids(source, "104", "103", "102"),
+                         {"103"})
+        self.assertEqual(Capture.objects.filter(follow=source).count(), 1)
+        self.assertEqual(source.seen_posts.count(), 3)
+        source.refresh_from_db()
+        self.assertTrue(source.backfill_done)
+        self.assertFalse(source.last_error)
+
+    def test_duplicate_listing_ids_share_one_backfill_slot(self):
+        # The listing parser can return one post id twice. The second copy
+        # must not spend a second room slot: the retry with a repeated 103
+        # still queues 102.
+        self._set_cap(3)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        real_accept = services.accept_capture
+        calls = []
+
+        def flaky_accept(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:  # 104 queued; 103 raises
+                raise RuntimeError("transient")
+            return real_accept(*args, **kwargs)
+
+        with mock.patch.object(acquisition, "list_profile_posts",
+                               return_value=posts("104", "103", "102")), \
+             mock.patch.object(services, "accept_capture",
+                               side_effect=flaky_accept):
+            self.assertEqual(follows.check_source(source), "error")
+        source.refresh_from_db()
+        self.assertEqual(self._queued_ids(source, "104", "103", "102"),
+                         {"104"})
+        self.assertEqual(source.seen_posts.count(), 1)
+        # 104 left the window; the retry listing repeats 103.
+        self.assertEqual(self._check(source, posts("103", "103", "102")), "ok")
+        self.assertEqual(self._queued_ids(source, "104", "103", "102"),
+                         {"104", "103", "102"})
+        self.assertEqual(Capture.objects.filter(follow=source).count(), 3)
+        self.assertEqual(source.seen_posts.count(), 3)
+        source.refresh_from_db()
+        self.assertTrue(source.backfill_done)
+        self.assertFalse(source.last_error)
+
+    def test_newer_posts_take_the_room_before_the_interrupted_post(self):
+        # The room left under the cap goes to the newest unseen posts in the
+        # window: with one slot left and a newer post ahead of it, the post
+        # an interrupted cycle left unseen is marked seen without a capture.
+        # The retry holds only while the interrupted post still falls within
+        # the room the cap leaves; it never widens the window.
+        self._set_cap(2)
+        source = follows.create_follow(self.alice, PROFILE, "recipes")
+        real_accept = services.accept_capture
+        calls = []
+
+        def flaky_accept(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:  # 103 queued; 102 raises
+                raise RuntimeError("transient")
+            return real_accept(*args, **kwargs)
+
+        with mock.patch.object(acquisition, "list_profile_posts",
+                               return_value=posts("103", "102", "101")), \
+             mock.patch.object(services, "accept_capture",
+                               side_effect=flaky_accept):
+            self.assertEqual(follows.check_source(source), "error")
+        self.assertEqual(self._queued_ids(source, "103", "102", "101"),
+                         {"103"})
+        # A newer post arrives; the single remaining slot goes to it.
+        self.assertEqual(
+            self._check(source, posts("104", "103", "102", "101")), "ok")
+        self.assertEqual(self._queued_ids(source, "103", "102", "104"),
+                         {"103", "104"})
+        self.assertEqual(Capture.objects.filter(follow=source).count(), 2)
+        self.assertEqual(source.seen_posts.count(), 4)
+        source.refresh_from_db()
+        self.assertTrue(source.backfill_done)
+        self.assertFalse(source.last_error)
+
     def test_failed_capture_does_not_consume_the_seen_marker(self):
         source = follows.create_follow(self.alice, PROFILE, "recipes")
         listing = posts("204", "203")

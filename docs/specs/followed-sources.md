@@ -98,12 +98,14 @@ to 409).
    untouched, and return the status string. Never raise.
 2. On success: decide the queue candidates — all posts when the backfill is
    done or `full_backfill` is set; otherwise the newest not-yet-seen posts
-   that still fit under `follow_backfill_cap` after the posts earlier
-   interrupted cycles of this backfill already queued (they count against
-   the cap; the window walks past seen posts, so a queued prefix never
-   spends the room on itself — a bound hit or a transient capture failure
-   leaves the post unseen, and the next cycle retries it). Mark **every**
-   listed post seen, then queue each unseen candidate
+   among the first `follow_backfill_cap` listing positions, one per post
+   id, within the room the cap leaves after the posts earlier cycles of
+   this backfill already queued. The selection never leaves those
+   positions: seen-but-unqueued posts and repeated ids never spend a slot
+   outside the window, and a post an interrupted cycle left unseen is
+   retried only while it still falls within the room — newer posts take
+   the room first. Mark **every** listed post seen, then queue each unseen
+   candidate
    through `services.accept_capture(user, crid, post_url, None, follow=source)`.
    The capture lands in the user's default destination (existing
    `destination_for` fallback). `crid = uuid5(NAMESPACE_URL, f"{source.id}:{post_id}")`,

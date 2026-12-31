@@ -1592,6 +1592,48 @@ def prop_video_frame_bounds(rng):
                 assert got is None, (payload, got)
 
 
+def prop_follow_backfill_candidates(rng):
+    """follows._backfill_candidates: candidates are the newest room
+    not-yet-seen members of the first cap positions, each id once — the
+    window never expands past those positions, seen ids and duplicate ids
+    never take a slot, and the total never exceeds the room."""
+    # Review-found counterexamples first (CLIP-388 send-backs): a
+    # seen-but-unqueued post must not pull 102 into a cap-2 window; a
+    # repeated id must not spend a second slot; with one slot left the
+    # newest unseen post takes it.
+    explicit = [
+        ([{"id": "104"}, {"id": "103"}, {"id": "102"}], 2, 2, {"104"},
+         ["103"]),
+        ([{"id": "103"}, {"id": "103"}, {"id": "102"}], 3, 2, set(),
+         ["103", "102"]),
+        ([{"id": "104"}, {"id": "103"}, {"id": "102"}, {"id": "101"}], 2, 1,
+         {"103"}, ["104"]),
+    ]
+    for listing_posts, cap, room, seen, expected in explicit:
+        got = [p["id"] for p in
+               follows._backfill_candidates(listing_posts, cap, room, seen)]
+        assert got == expected, (listing_posts, cap, room, sorted(seen), got)
+    for _ in range(RUNS):
+        ids = [f"p{rng.randint(0, 6)}" for _ in range(rng.randint(0, 12))]
+        listing_posts = [{"id": pid} for pid in ids]
+        cap = rng.randint(1, 8)
+        room = rng.randint(0, 5)
+        seen = {f"p{rng.randint(0, 6)}" for _ in range(rng.randint(0, 4))}
+        got = [p["id"] for p in
+               follows._backfill_candidates(listing_posts, cap, room, seen)]
+        # Independent reference: dedupe the window, drop seen ids, keep the
+        # first room of them.
+        expected = []
+        for pid in dict.fromkeys(ids[:cap]):
+            if len(expected) >= room:
+                break
+            if pid not in seen:
+                expected.append(pid)
+        assert got == expected, (ids, cap, room, sorted(seen), got)
+        assert len(got) <= room and set(got) <= set(ids[:cap])
+        assert not (set(got) & seen)
+
+
 PROPERTIES = [
     ("norm", prop_norm),
     ("legacy_media_path", prop_legacy_media_path),
@@ -1618,6 +1660,7 @@ PROPERTIES = [
     ("bearer_header", prop_bearer_header),
     ("bounded_read", prop_bounded_read),
     ("video_frame_bounds", prop_video_frame_bounds),
+    ("follow_backfill_candidates", prop_follow_backfill_candidates),
 ]
 
 
