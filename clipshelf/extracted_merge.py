@@ -128,7 +128,12 @@ def _gate_view(finding):
 
 
 def _gate_text(source, text):
-    """One stats["gate"] line: the finding's source in front of the text."""
+    """One stats["gate"] line: the finding's source in front of the text,
+    with control codes stripped (lib.strip_controls, like every terminal
+    report): the source is untrusted finding text, and an escape that
+    survives lib.norm must never reach the operator's terminal."""
+    source = lib.strip_controls(source)
+    text = lib.strip_controls(text)
     return f"{source}: {text}" if source else text
 
 

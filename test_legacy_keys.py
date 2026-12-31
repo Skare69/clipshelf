@@ -334,6 +334,31 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
             models.Contribution.objects.filter(entry__key=LEGACY,
                                                user=self.user).exists())
 
+    def test_gate_message_strips_terminal_controls(self):
+        # an OSC 52 clipboard write rides the source url through lib.norm;
+        # the gate message must reach the terminal without control codes
+        source = "https://example.com/\x1b]52;c;cHdu\x07/page"
+        finding = {"source": source, "summary": "s", "repos": [], "links": [],
+                   "prompts": []}
+        with mock.patch.object(services.judgment, "screen_findings",
+                               return_value=self._withhold()):
+            stats = self._merge(finding)
+        self.assertEqual(len(stats["gate"]), 1)
+        self.assertIn("findings withheld", stats["gate"][0])
+        self.assertIn("https://example.com/", stats["gate"][0])
+        self.assertNotIn("\x1b", stats["gate"][0], "escape must not ride stats")
+        self.assertNotIn("\x07", stats["gate"][0], "bell must not ride stats")
+        path = Path(self.tmp) / "findings.json"
+        path.write_text(json.dumps(finding), encoding="utf-8")
+        out_io = StringIO()
+        with mock.patch.object(services.judgment, "available", return_value=True), \
+                mock.patch.object(services.judgment, "screen_findings",
+                                  return_value=self._withhold()):
+            call_command("add_extracted", "--user", self.user.email,
+                         str(path), stdout=out_io)
+        self.assertNotIn("\x1b", out_io.getvalue(),
+                         "escape must not reach the terminal")
+
     def test_no_live_screening_with_inherited_key(self):
         finding = {"source": "https://example.com/s", "summary": "desc lands",
                    "repos": [], "links": [], "prompts": []}
