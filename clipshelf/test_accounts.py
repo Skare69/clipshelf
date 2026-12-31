@@ -2278,18 +2278,20 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
         reinvite_row = CollectionInvitation.objects.get(pk=reinvite.pk)
         self.assertGreater(reinvite_row.expires_at, timezone.now())
         self.assertFalse(self._is_member())
-        # The recovery: no live stamp holds the mail cooldown any more, so
-        # the fresh invite mails, and re-admission runs through a link the
-        # app really delivered. The job mails only a primary address, so
-        # the fresh invite goes to the member's current one.
-        self._invite("member-b@clipshelf.test")
+        # The recovery probes the same mailbox the expired stamp belongs
+        # to: the job mails only a primary address, so the member makes A
+        # primary first. No live stamp holds the cooldown — an expired
+        # stamp (A's, 8 minutes old) does not count — so the fresh invite
+        # mails, and re-admission runs through a link the app delivered.
+        self._make_primary("member-a@clipshelf.test")
+        self._invite("member-a@clipshelf.test")
         self.assertTrue(
             any(
-                message.to == ["member-b@clipshelf.test"]
+                message.to == ["member-a@clipshelf.test"]
                 for message in mail.outbox
             )
         )
-        link = self._link("member-b@clipshelf.test")
+        link = self._link("member-a@clipshelf.test")
         response = self.member_client.get(link)
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "You joined")
@@ -2370,10 +2372,10 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
             token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
             created_by_id=self.owner.id,
             expires_at=t0 + timedelta(days=7),
-            mailed_at=t0 - timedelta(minutes=60),
+            mailed_at=t0 - timedelta(minutes=18),
         )
         legacy_invitation.objects.filter(pk=stale.pk).update(
-            created_at=t0 - timedelta(minutes=60)
+            created_at=t0 - timedelta(minutes=25)
         )
         # The 0009-era redemption recorded the member's acceptance here.
         accepted = legacy_invitation.objects.create(
@@ -2388,7 +2390,8 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
         legacy_invitation.objects.filter(pk=accepted.pk).update(
             created_at=t0 - timedelta(minutes=30)
         )
-        # The account's other mailbox holds a stale link of its own.
+        # The account's other mailbox holds a stale link of its own; its
+        # last mail is 7 minutes old, also inside the cooldown window.
         EmailAddress.objects.create(
             user=self.member, email="member-c2@clipshelf.test", verified=True
         )
@@ -2398,13 +2401,14 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
             token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
             created_by_id=self.owner.id,
             expires_at=t0 + timedelta(days=7),
-            mailed_at=t0 - timedelta(minutes=50),
+            mailed_at=t0 - timedelta(minutes=17),
         )
         legacy_invitation.objects.filter(pk=other_mailbox.pk).update(
-            created_at=t0 - timedelta(minutes=50)
+            created_at=t0 - timedelta(minutes=22)
         )
         # The owner re-invited mailbox A after the acceptance; the request
-        # landed inside the cooldown, so the row never mailed.
+        # landed 8 minutes after A's last mail, inside the 10-minute
+        # cooldown, so the row never mailed.
         reinvite = legacy_invitation.objects.create(
             collection_id=self.shared.id,
             email="member-a@clipshelf.test",
