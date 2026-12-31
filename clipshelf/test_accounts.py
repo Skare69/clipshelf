@@ -235,18 +235,20 @@ class HeadlessBodyLimitTests(TestCase):
     input checks, and DATA_UPLOAD_MAX_MEMORY_SIZE holds the 32 MiB import
     ceiling. So an anonymous 32 MiB JSON body cost the web process about
     800 MiB of memory on the /_allauth/ routes. A body above 64 KiB now
-    answers 413 from middleware, before any view runs."""
+    answers 413 from middleware, directly after SecurityMiddleware so the
+    HTTPS policy keeps applying, and before any view or later middleware
+    reads the body."""
 
-    def _oversize_body(self):
-        # A valid JSON object of 65 KiB, so a route that parsed it would
-        # succeed and only the size cap can refuse it.
-        body = json.dumps({
-            "email": "anon@clipshelf.test",
-            "password": "x",
-            "padding": "x" * (65 * 1024),
-        })
-        self.assertGreater(len(body), 64 * 1024)
-        return body
+    def _json_body_of_length(self, length, *, email="anon@clipshelf.test",
+                             password="x"):
+        # A valid JSON login object of exactly `length` bytes: boundary
+        # probes with no slack, so a cap off by one byte fails here.
+        body = {"email": email, "password": password, "padding": ""}
+        text = json.dumps(body)
+        body["padding"] = "x" * (length - len(text))
+        text = json.dumps(body)
+        self.assertEqual(len(text), length)
+        return text
 
     def test_oversize_bodies_answer_413_before_the_parse(self):
         for url in (
@@ -258,19 +260,47 @@ class HeadlessBodyLimitTests(TestCase):
             ):
                 response = self.client.post(
                     url,
-                    data=self._oversize_body(),
+                    # One byte past the cap: the smallest refused body.
+                    data=self._json_body_of_length(64 * 1024 + 1),
                     content_type="application/json",
                 )
             self.assertEqual(response.status_code, 413)
 
+    def test_plain_http_oversize_body_still_gets_the_https_redirect(self):
+        # SecurityMiddleware runs first: with an HTTPS origin, a plain-HTTP
+        # request gets the 301 redirect, not the 413 refusal.
+        with override_settings(SECURE_SSL_REDIRECT=True):
+            client = Client()
+            response = client.post(
+                "/_allauth/app/v1/auth/login",
+                data=self._json_body_of_length(64 * 1024 + 1),
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 301)
+        self.assertEqual(
+            response["Location"], "https://testserver/_allauth/app/v1/auth/login"
+        )
+
+    def test_https_413_carries_the_hsts_header(self):
+        # The refusal leaves through SecurityMiddleware, so it carries the
+        # HSTS policy like every other response.
+        with override_settings(SECURE_HSTS_SECONDS=60):
+            client = Client()
+            response = client.post(
+                "/_allauth/app/v1/auth/login",
+                data=self._json_body_of_length(64 * 1024 + 1),
+                content_type="application/json",
+                secure=True,
+            )
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response["Strict-Transport-Security"], "max-age=60")
+
     def test_body_at_the_cap_still_parses_and_logs_in(self):
-        # Exactly 64 KiB is allowed: only a body above the cap answers 413.
-        body = json.dumps({
-            "email": "capped@clipshelf.test",
-            "password": PASSWORD,
-            "padding": "x" * (64 * 1024 - 120),
-        })
-        self.assertLessEqual(len(body), 64 * 1024)
+        # A body of exactly 64 KiB is allowed: only a body above the cap
+        # answers 413, so a cap that refuses the boundary fails here too.
+        body = self._json_body_of_length(
+            64 * 1024, email="capped@clipshelf.test", password=PASSWORD
+        )
         make_user("capped@clipshelf.test")
         with patch("json.loads", wraps=json.loads) as parse:
             response = self.client.post(
