@@ -258,7 +258,9 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
     cooldown, so the owner can simply resend. The link comes from
     CLIPSHELF_ORIGIN or stays path-only; it never carries a Host header.
     The deliver argument replaces the mail pool for a caller that runs one
-    job in place, like the resend_invitations command.
+    job in place, like the resend_invitation command. The in-place caller
+    gets the job's outcome back: "handed", "suppressed", "failed" or
+    "gone". The queue path discards it.
     """
     url = mail_url(
         canonical_url(reverse("clipshelf_collection_invite", args=[token]))
@@ -281,9 +283,9 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
             email__iexact=email, is_active=True
         ).first()
         if target is None or target.pk == owner.pk:
-            return  # no invitable account: nothing to reveal, the row expires
+            return "gone"  # no invitable account: nothing to reveal, the row expires
         if Membership.objects.filter(collection_id=collection_id, user=target).exists():
-            return  # already a member: nothing to invite
+            return "gone"  # already a member: nothing to invite
         mine = invitation_token_hash(token)
         with transaction.atomic():
             # One IMMEDIATE transaction decides everything before SMTP: the
@@ -308,7 +310,7 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
                 created_by=F("collection__owner"),
                 created_by__is_active=True,
             ).exists():
-                return
+                return "gone"
             # The cooldown counts only live rows: a redeemed or burned
             # mailed row must not hold the resend window.
             mailed = CollectionInvitation.objects.filter(
@@ -326,8 +328,8 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
                     _redact_email(email),
                     minutes,
                 )
-                return  # this collection just mailed this mailbox: stay
-                # quiet, the mailed token is the live invitation
+                return "suppressed"  # this collection just mailed this
+                # mailbox: stay quiet, the mailed token is the live invitation
             CollectionInvitation.objects.filter(
                 collection_id=collection_id,
                 email__iexact=email,
@@ -348,8 +350,8 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
                 created_by=F("collection__owner"),
                 created_by__is_active=True,
             ).update(mailed_at=now, mailed_to=target):
-                return  # own row accepted, expired or superseded: nothing
-                # live left to mail
+                return "gone"  # own row accepted, expired or superseded:
+                # nothing live left to mail
         logger.info(
             "collection invitation to %s stamped for delivery (collection %s)",
             _redact_email(email),
@@ -369,6 +371,7 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
                 mail_backend_name(),
                 _redact_email(email),
             )
+            return "handed"
         except Exception:
             logger.exception(
                 "collection invitation mail to %s failed", _redact_email(email)
@@ -381,9 +384,9 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
             CollectionInvitation.objects.filter(
                 token_hash=mine, accepted_by__isnull=True
             ).update(mailed_at=None)
-            return
+            return "failed"
 
-    (deliver or deliver_async)(_job)
+    return (deliver or deliver_async)(_job)
 
 
 class AccountAdapter(DefaultAccountAdapter):

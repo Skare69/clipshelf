@@ -36,15 +36,19 @@ class Command(BaseCommand):
                 raise CommandError(f"--{name} requires a non-empty value")
 
         def _inline(fn):
-            fn()
+            return fn()
 
-        now = timezone.now()
-        # The owner decides who may be invited, so the locked read takes only
-        # a live, unaccepted invitation that the collection's active owner
-        # made, and the replacement is an owner invite again: one fresh
-        # invitation with the normal TTL.
+        # The owner decides who may be invited, so the locked read asks only
+        # for a live, unaccepted invitation that the collection's active
+        # owner made, and the replacement is an owner invite again: one
+        # fresh invitation with the normal TTL. Every matching row is
+        # equivalent, so the read needs no row selection.
         with transaction.atomic():
-            original = (
+            # The expiry cutoff is read under the lock: a revoke that lands
+            # while this command waits stamps its rows with a later time than
+            # any cutoff taken before the wait.
+            now = timezone.now()
+            stored_email = (
                 models.CollectionInvitation.objects.select_for_update()
                 .filter(
                     collection_id=collection_id,
@@ -54,60 +58,55 @@ class Command(BaseCommand):
                     created_by=F("collection__owner"),
                     created_by__is_active=True,
                 )
-                .select_related("collection")
-                .order_by("-id")
+                .values_list("email", flat=True)
                 .first()
             )
-            if original is None:
+            if stored_email is None:
                 self.stdout.write(
                     f"{email} (collection {collection_id}): no live unaccepted "
                     "invitation by the collection's active owner"
                 )
                 return
+            collection = models.Collection.objects.get(pk=collection_id)
             token = secrets.token_urlsafe(32)
-            invitation = models.CollectionInvitation.objects.create(
-                collection=original.collection,
-                email=original.email,
+            models.CollectionInvitation.objects.create(
+                collection=collection,
+                email=stored_email,
                 token_hash=accounts.invitation_token_hash(token),
-                created_by=original.created_by,
+                created_by=collection.owner,
                 expires_at=now + accounts.INVITATION_TTL,
             )
-        accounts.queue_collection_invitation_mail(
-            original.email,
+        # The job reports its own outcome; the command prints it without
+        # deriving it from row state.
+        outcome = accounts.queue_collection_invitation_mail(
+            stored_email,
             token,
-            original.collection_id,
-            original.collection.name,
-            original.created_by,
+            collection_id,
+            collection.name,
+            collection.owner,
             deliver=_inline,
         )
-        invitation.refresh_from_db(fields=["mailed_at"])
-        if invitation.mailed_at:
+        if outcome == "handed":
             backend = accounts.mail_backend_name()
             suffix = ""
             if backend != "smtp" and not os.environ.get("CLIPSHELF_SMTP_HOST"):
                 suffix = "; no SMTP host is configured"
             self.stdout.write(
-                f"{original.email} (collection {original.collection_id}): "
-                f"handed to the {backend} mail backend{suffix}"
+                f"{stored_email} (collection {collection_id}): handed to the "
+                f"{backend} mail backend{suffix}"
             )
-            return
-        # A null stamp means the job suppressed the resend or the send failed:
-        # a stamp inside the cooldown window is the suppression, otherwise the
-        # send failed and the delivery job logged its decision.
-        in_cooldown = models.CollectionInvitation.objects.filter(
-            collection_id=original.collection_id,
-            email__iexact=original.email,
-            accepted_by__isnull=True,
-            mailed_at__gt=now - accounts.COLLECTION_INVITE_MAIL_COOLDOWN,
-            expires_at__gt=timezone.now(),
-        ).exists()
-        if in_cooldown:
+        elif outcome == "suppressed":
             self.stdout.write(
-                f"{original.email} (collection {original.collection_id}): "
-                "inside the 10-minute resend cooldown"
+                f"{stored_email} (collection {collection_id}): inside the "
+                "10-minute resend cooldown"
+            )
+        elif outcome == "failed":
+            self.stdout.write(
+                f"{stored_email} (collection {collection_id}): failed, see "
+                "the server log for the delivery job's decision"
             )
         else:
             self.stdout.write(
-                f"{original.email} (collection {original.collection_id}): "
-                "failed, see the server log for the delivery job's decision"
+                f"{stored_email} (collection {collection_id}): not delivered, "
+                "see the server log for the delivery job's decision"
             )

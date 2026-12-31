@@ -2547,8 +2547,9 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertIn("expires after 7 days", mail.outbox[0].body)
 
     def test_resend_invitation_collection_option_scopes_the_send(self):
-        """The command handles exactly one pair: only the requested pair
-        gets a replacement and a delivery attempt."""
+        """--collection scopes the existence check: a live invitation in
+        another collection cannot satisfy the requested collection's pair,
+        and with both pairs live only the requested one requeues."""
         first = self._shared()
         response = self.alice_client.post(
             "/api/collections",
@@ -2558,16 +2559,31 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertEqual(response.status_code, 201)
         second = Collection.objects.get(id=response.json()["collection"]["id"])
         invitee = self._user("dana@example.com")
-        other = self._user("erin@example.com")
-        for collection, person in ((first, invitee), (second, other)):
-            with mock.patch.object(accounts, "deliver_async", lambda fn: None):
-                self._invite(self.alice_client, collection, person.email)
-            row = CollectionInvitation.objects.get(
-                collection=collection, email=person.email, accepted_by__isnull=True
-            )
-            CollectionInvitation.objects.filter(pk=row.pk).update(
-                mailed_at=timezone.now() - timedelta(minutes=11), mailed_to=person
-            )
+        # Part A: the requested pair has no invitation at all, another
+        # collection's live invitation for the same mailbox exists.
+        with mock.patch.object(accounts, "deliver_async", lambda fn: None):
+            self._invite(self.alice_client, second, invitee.email)
+        mail.outbox.clear()
+        buf = StringIO()
+        call_command(
+            "resend_invitation",
+            "--collection", str(first.id),
+            "--email", invitee.email,
+            stdout=buf,
+        )
+        out = buf.getvalue()
+        self.assertIn("no live unaccepted invitation", out)
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(
+            CollectionInvitation.objects.filter(collection=first).count(), 0
+        )
+        self.assertEqual(
+            CollectionInvitation.objects.filter(collection=second).count(), 1
+        )
+        # Part B: with both pairs live, only the requested collection's pair
+        # gets a replacement and a delivery attempt.
+        with mock.patch.object(accounts, "deliver_async", lambda fn: None):
+            self._invite(self.alice_client, first, invitee.email)
         mail.outbox.clear()
         buf = StringIO()
         call_command(
@@ -2581,7 +2597,13 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, [invitee.email])
         self.assertEqual(
-            CollectionInvitation.objects.filter(email=other.email).count(), 1
+            CollectionInvitation.objects.filter(collection=second).count(), 1
+        )
+        self.assertEqual(
+            CollectionInvitation.objects.filter(
+                collection=first, mailed_at__isnull=False
+            ).count(),
+            1,
         )
 
     def test_resend_invitation_reports_failure_when_the_send_fails(self):
@@ -2723,10 +2745,10 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertIn("handed to the locmem mail backend", out)
         self.assertNotIn("no SMTP host is configured", out)
 
-    def test_resend_invitation_uses_the_newest_live_row_of_the_pair(self):
-        """The locked read takes the newest live unaccepted row of the pair:
-        two stamped rows with distinct stamps still produce exactly one
-        replacement made by the active owner."""
+    def test_resend_invitation_needs_only_one_live_row_of_the_pair(self):
+        """Any live unaccepted invitation by the active owner satisfies the
+        pair: two stamped rows with distinct stamps still produce exactly
+        one replacement made by the active owner, never two."""
         shared = self._shared()
         invitee = self._user("dana@example.com")
         self._invite(self.alice_client, shared, invitee.email)
@@ -2767,6 +2789,92 @@ class CollectionMembershipTests(ApiTestCase):
         ).exclude(pk__in=[older.pk, newer.pk])
         self.assertEqual(replacements.count(), 1)
         self.assertEqual(replacements.get().created_by_id, shared.owner_id)
+
+    def test_resend_invitation_does_not_infer_the_job_decision(self):
+        """The command prints the job's own outcome instead of deriving it
+        from row state: an invitee whose account went inactive stops the job
+        before any cooldown decision, so a recent stamp must not produce a
+        cooldown line."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        self._invite(self.alice_client, shared, invitee.email)
+        row = CollectionInvitation.objects.get(
+            collection=shared, email=invitee.email, accepted_by__isnull=True
+        )
+        CollectionInvitation.objects.filter(pk=row.pk).update(
+            mailed_at=timezone.now() - timedelta(minutes=5), mailed_to=invitee
+        )
+        User.objects.filter(pk=invitee.pk).update(is_active=False)
+        mail.outbox.clear()
+        buf = StringIO()
+        call_command(
+            "resend_invitation",
+            "--collection", str(shared.id),
+            "--email", invitee.email,
+            stdout=buf,
+        )
+        out = buf.getvalue()
+        self.assertIn("not delivered, see the server log", out)
+        self.assertNotIn("inside the 10-minute resend cooldown", out)
+        self.assertNotIn("failed, see the server log", out)
+        self.assertEqual(mail.outbox, [])
+
+    def test_resend_invitation_reports_a_pair_revoked_while_it_waits(self):
+        """The expiry cutoff is read under the lock: a revoke that lands
+        while the command waits stamps its rows with a later time than any
+        cutoff taken before the wait, so the command must report the pair
+        gone instead of issuing a fresh link."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        with mock.patch.object(accounts, "deliver_async", lambda fn: None):
+            self._invite(self.alice_client, shared, invitee.email)
+        row = CollectionInvitation.objects.get(
+            collection=shared, email=invitee.email, accepted_by__isnull=True
+        )
+        t0 = timezone.now()
+        later = t0 + timedelta(minutes=10)
+        clock = {"now": t0}
+
+        def fake_now():
+            return clock["now"]
+
+        real_atomic = transaction.atomic
+        real_filter = CollectionInvitation.objects.filter
+
+        class RevokeOnEnter:
+            """Advances the clock and revokes the row at lock time, the way
+            an owner revoke that waited for the lock would land."""
+
+            def __init__(self, *args, **kwargs):
+                self._inner = real_atomic(*args, **kwargs)
+
+            def __enter__(self):
+                clock["now"] = later
+                real_filter(pk=row.pk).update(expires_at=later)
+                return self._inner.__enter__()
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        buf = StringIO()
+        with mock.patch.object(
+            transaction, "atomic", RevokeOnEnter
+        ), mock.patch.object(timezone, "now", fake_now):
+            call_command(
+                "resend_invitation",
+                "--collection", str(shared.id),
+                "--email", invitee.email,
+                stdout=buf,
+            )
+        out = buf.getvalue()
+        self.assertIn("no live unaccepted invitation", out)
+        self.assertEqual(
+            CollectionInvitation.objects.filter(
+                collection=shared, email=invitee.email
+            ).count(),
+            1,
+        )
+        self.assertEqual(mail.outbox, [])
 
     def test_resend_invitation_help_states_the_stamp_caveat(self):
         """The help says that a stamp does not prove a delivery and that a
