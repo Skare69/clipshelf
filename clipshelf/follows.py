@@ -20,7 +20,7 @@ from django.utils import timezone
 
 from clipshelf import acquisition, interpretation, lib, services
 from clipshelf.lib import MAX_URL_LENGTH
-from clipshelf.models import Contribution, FollowedSource, Job, SeenPost
+from clipshelf.models import Capture, Contribution, FollowedSource, Job, SeenPost
 
 # Stable duplicate marker; views map it to 409.
 DUPLICATE = "duplicate follow"
@@ -169,9 +169,15 @@ def _check_source(source, say):
     settings = services.get_settings()
     # The backfill decision reads pre-success state: the first listing queues
     # only the newest cap posts (the listing arrives newest first) unless the
-    # follow asked for the whole window.
-    candidates = posts if (source.backfill_done or source.full_backfill) \
-        else posts[:settings.follow_backfill_cap]
+    # follow asked for the whole window. Posts an interrupted cycle already
+    # queued count against the cap, so a bound hit never queues more than
+    # the cap in total, even when newer posts pushed them out of the slice.
+    if source.backfill_done or source.full_backfill:
+        candidates = posts
+    else:
+        room = settings.follow_backfill_cap - Capture.objects.filter(
+            follow=source).count()
+        candidates = posts[:max(room, 0)]
     candidate_ids = {post["id"] for post in candidates}
 
     queued = 0
@@ -230,8 +236,11 @@ def _check_source(source, say):
         return "error"
 
     now = timezone.now()
+    # A pending-job bound interrupted the backfill: it stays open, so the
+    # next cycle re-applies the cap instead of queueing the whole listing.
     updated = FollowedSource.objects.filter(pk=source.pk).update(
-        last_check=now, last_error="", failures=0, backfill_done=True,
+        last_check=now, last_error="", failures=0,
+        backfill_done=source.backfill_done or not bound_hit,
         next_check=now + timedelta(seconds=settings.follow_poll_seconds))
     if not updated:
         return "missing"  # unfollowed mid-check: nothing left to update

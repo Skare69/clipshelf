@@ -104,6 +104,9 @@ class QueueBoundsTests(FollowMixin, TestCase):
     double queues, and a failed capture never consumes the seen marker."""
 
     def _check(self, source, listing):
+        # The worker claims a fresh row for each check; refresh here so a
+        # second cycle reads the first cycle's writes (backfill_done, ledger).
+        source.refresh_from_db()
         with mock.patch.object(acquisition, "list_profile_posts",
                                return_value=listing):
             return follows.check_source(source)
@@ -215,6 +218,7 @@ class QueueBoundsTests(FollowMixin, TestCase):
             services.MAX_PENDING_JOBS)
 
     def test_pending_job_bound_stops_the_listing_mid_backfill(self):
+        self._set_cap(2)
         self._saturate(self.alice, self.alice_personal,
                        services.MAX_PENDING_JOBS - 1)
         source = follows.create_follow(self.alice, PROFILE, "recipes")
@@ -223,6 +227,24 @@ class QueueBoundsTests(FollowMixin, TestCase):
         # refuses and stays unseen for a later cycle.
         self.assertEqual(self._queued_ids(source, "101", "102"), {"101"})
         self.assertEqual(source.seen_posts.count(), 1)
+        self.assertFalse(source.last_error)
+        # The interrupted cycle must not close the backfill: otherwise the
+        # next cycle queues the whole listing with no cap. The follow-up
+        # cycle keeps the cap, and the post queued before the bound counts
+        # against it: 2 captures in total, and every listed post seen.
+        source.refresh_from_db()
+        self.assertFalse(source.backfill_done)
+        Job.objects.all().delete()  # the backlog drains
+        self.assertEqual(self._check(source, posts("104", "103", "102", "101")),
+                         "ok")
+        self.assertEqual(self._queued_ids(source, "101", "102", "103", "104"),
+                         {"101", "104"})
+        self.assertEqual(source.seen_posts.count(), 4)
+        self.assertEqual(Capture.objects.filter(follow=source).count(), 2)
+        self.assertLessEqual(Capture.objects.filter(follow=source).count(),
+                             services.get_settings().follow_backfill_cap)
+        source.refresh_from_db()
+        self.assertTrue(source.backfill_done)
         self.assertFalse(source.last_error)
 
     def test_failed_capture_does_not_consume_the_seen_marker(self):
