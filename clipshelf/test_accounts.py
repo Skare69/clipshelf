@@ -2036,7 +2036,9 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
     """A live link issued before migration 0010 (no mailed_to yet) must not
     re-admit the member after its address leaves the account and comes back.
     This holds for a link to a verified secondary address and for a link
-    whose SMTP send failed (mailed_at cleared) but whose message arrived."""
+    whose SMTP send failed (mailed_at cleared) but whose message arrived.
+    It also holds for a link that survived a v0.13.1-era removal, which
+    burned only the primary address's rows."""
 
     BEFORE = [("clipshelf", "0009_job_tokens_serversettings_llm_output_tokens")]
 
@@ -2077,6 +2079,111 @@ class MemberRemovalUpgradeTests(MemberRemovalFlow, TransactionTestCase):
             dropped=dropped,
             kept=kept,
         )
+
+    def _stale_removed_links(self):
+        """Live rows whose account accepted a later invitation to the same
+        collection and holds no membership: the removed-member leak the
+        upgrade must close."""
+        return [
+            row.pk
+            for row in CollectionInvitation.objects.filter(
+                mailed_to__isnull=False,
+                accepted_by__isnull=True,
+                expires_at__gt=timezone.now(),
+            )
+            if CollectionInvitation.objects.filter(
+                collection_id=row.collection_id,
+                accepted_by_id=row.mailed_to_id,
+                accepted_at__gt=row.created_at,
+            ).exists()
+            and not Membership.objects.filter(
+                collection_id=row.collection_id,
+                user_id=row.mailed_to_id,
+            ).exists()
+        ]
+
+    def test_upgrade_expires_link_of_member_removed_before_upgrade(self):
+        """v0.13.1 burned only the primary address's rows on removal, so the
+        row mailed to the member's other verified address survived; 0010
+        binds it to the removed account, and the upgrade must expire it
+        instead of keeping the re-admission door open. A present member's
+        bound row stays live."""
+        legacy = MigrationExecutor(connection).loader.project_state(self.BEFORE).apps
+        legacy_invitation = legacy.get_model("clipshelf", "CollectionInvitation")
+        now = timezone.now()
+        token = secrets.token_urlsafe(32)
+        legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-a@clipshelf.test",
+            token_hash=invitation_token_hash(token),
+            created_by_id=self.owner.id,
+            expires_at=now + timedelta(days=7),
+            mailed_at=now,
+        )
+        accepted = legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-b@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=now + timedelta(days=7),
+            mailed_at=now,
+        )
+        # The 0009-era redemption recorded the member's acceptance here;
+        # one second forward keeps it strictly later than the created_at
+        # clock reads above.
+        accepted.accepted_by_id = self.member.id
+        accepted.accepted_at = now + timedelta(seconds=1)
+        accepted.save()
+        Membership(collection=self.shared, user=self.member).save()
+        # A present member with a live bound link of their own.
+        control = make_user("member-c@clipshelf.test")
+        Membership(collection=self.shared, user=control).save()
+        legacy_invitation.objects.create(
+            collection_id=self.shared.id,
+            email="member-c@clipshelf.test",
+            token_hash=invitation_token_hash(secrets.token_urlsafe(32)),
+            created_by_id=self.owner.id,
+            expires_at=now + timedelta(days=7),
+            mailed_at=now,
+        )
+        # v0.13.1 api_collection_member removed the member and burned only
+        # the rows mailed to their current primary address B, so the link
+        # mailed to A survives.
+        Membership.objects.filter(
+            collection=self.shared, user=self.member
+        ).delete()
+        legacy_invitation.objects.filter(
+            collection_id=self.shared.id,
+            email__iexact="member-b@clipshelf.test",
+            accepted_by__isnull=True,
+            expires_at__gt=timezone.now(),
+        ).update(expires_at=timezone.now())
+        MigrationExecutor(connection).migrate(
+            [("clipshelf", "0010_collectioninvitation_mailed_to")]
+        )
+        row = CollectionInvitation.objects.get(email__iexact="member-a@clipshelf.test")
+        # The upgrade keeps the stale link live and binds it to the account
+        # that holds its address: the recorded pre-fix state.
+        self.assertEqual(row.mailed_to_id, self.member.id)
+        self.assertGreater(row.expires_at, timezone.now())
+        self.assertEqual(len(self._stale_removed_links()), 1)
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
+        row.refresh_from_db()
+        self.assertLessEqual(row.expires_at, timezone.now())
+        self.assertEqual(self._stale_removed_links(), [])
+        control_row = CollectionInvitation.objects.get(
+            email__iexact="member-c@clipshelf.test"
+        )
+        self.assertEqual(control_row.mailed_to_id, control.id)
+        self.assertGreater(control_row.expires_at, timezone.now())
+        self._make_primary("member-a@clipshelf.test")
+        response = self.member_client.get(
+            reverse("clipshelf_collection_invite", args=[token])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self._is_member())
+        self.assertContains(response, "no longer valid")
 
     def test_upgrade_binds_legacy_link_to_a_secondary_address(self):
         self._upgrade_then_rejoin(
