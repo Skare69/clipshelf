@@ -67,9 +67,13 @@ compose network connects from its own network address. `127.0.0.1` applies
 only when the app runs outside a container and the proxy forwards to host
 loopback. The app then honors `X-Forwarded-Proto` from that one peer, so
 requests through the proxy keep their https scheme. A request from a peer
-that the variable does not name redirects forever; the log then shows one
-warning per peer address, with the address the app saw, so the operator can
-correct the variable. With an https origin and no trusted proxy,
+that the variable does not name redirects forever. The log then shows one
+warning per peer address, with the address the app saw, up to a cap of 256
+addresses. Check a warned address against the proxy addresses in the list
+above before you change the variable. Set the variable to the proxy's own
+address only. Never set it to a visitor's address. A named visitor could
+then set the request scheme, and the real proxy would loop. With an https
+origin and no trusted proxy,
 `clipshelf.py serve` refuses to start instead of answering every page with a
 redirect to itself.
 `docker compose --profile ops run --rm verify` optionally re-checks the SQLite

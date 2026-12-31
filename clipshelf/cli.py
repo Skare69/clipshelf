@@ -94,6 +94,9 @@ _FORWARDED_HEADERS = (
     "HTTP_X_FORWARDED_BY",
     "HTTP_FORWARDED",
 )
+# One entry per warned peer. The cap bounds the set and the warning log when
+# many distinct peers forge X-Forwarded-Proto: https.
+_WARNED_UNTRUSTED_PEERS_MAX = 256
 _warned_untrusted_peers: set[str] = set()
 
 
@@ -102,11 +105,17 @@ def _forwarded_scheme_app(application):
 
     The same trust rule as waitress's own clearing: only CLIPSHELF_TRUSTED_PROXY
     may set the request scheme and the client address, and no forwarded header
-    reaches Django from any other peer. When the https redirect is on, a peer
-    that announces https and still loops names itself once in the log, with
-    its address and the variable, so the operator can set
-    CLIPSHELF_TRUSTED_PROXY to the address the app really sees
-    (docs/install.md "Deploy on the NAS").
+    reaches Django from any other peer. Waitress applies that rule before
+    this wrapper runs. It rewrites REMOTE_ADDR to the trusted proxy's
+    X-Forwarded-For client and sets wsgi.url_scheme from the proxy's
+    X-Forwarded-Proto. A trusted peer therefore reaches this wrapper as the
+    variable's address, or as that client behind a wsgi.url_scheme of https.
+    When the https redirect is on, a peer whose https announcement waitress
+    did not honor still loops. The log names it once, with its address and
+    the variable, so the operator can set CLIPSHELF_TRUSTED_PROXY to the
+    address the app really sees (docs/install.md "Deploy on the NAS"). The
+    once-per-peer set stops at _WARNED_UNTRUSTED_PEERS_MAX entries, so a
+    flood of forged announcements cannot grow the set or the log.
     """
 
     def app(environ, start_response):
@@ -114,7 +123,12 @@ def _forwarded_scheme_app(application):
 
         trusted = settings.CLIPSHELF_TRUSTED_PROXY
         peer = environ.get("REMOTE_ADDR", "")
-        if peer == trusted:
+        # Waitress honored the forwarded headers of the variable's peer only.
+        # It rewrote REMOTE_ADDR to that peer's X-Forwarded-For client and set
+        # wsgi.url_scheme from its X-Forwarded-Proto before this wrapper ran.
+        # A peer behind an https scheme is therefore the trusted proxy's
+        # client, not a peer that bypasses the proxy.
+        if peer == trusted or environ.get("wsgi.url_scheme") == "https":
             # The trusted proxy keeps its X-Forwarded-Proto (waitress already
             # set the scheme from it) and its X-Forwarded-For (waitress already
             # set REMOTE_ADDR from its rightmost entry); every other forwarded
@@ -127,6 +141,7 @@ def _forwarded_scheme_app(application):
                 environ.get("HTTP_X_FORWARDED_PROTO", "").lower() == "https"
                 and getattr(settings, "SECURE_SSL_REDIRECT", False)
                 and peer not in _warned_untrusted_peers
+                and len(_warned_untrusted_peers) < _WARNED_UNTRUSTED_PEERS_MAX
             ):
                 _warned_untrusted_peers.add(peer)
                 log.warning(

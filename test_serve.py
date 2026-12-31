@@ -102,7 +102,7 @@ class ForwardedSchemeAppTest(SimpleTestCase):
     that it can warn first: only the trusted peer keeps its X-Forwarded-Proto,
     and no forwarded header reaches the app from any other peer."""
 
-    def _run_guard(self, peer, trusted, redirect=False, proto="https"):
+    def _run_guard(self, peer, trusted, redirect=False, proto="https", scheme=None):
         seen = {}
 
         def app(environ, start_response):
@@ -114,6 +114,8 @@ class ForwardedSchemeAppTest(SimpleTestCase):
             "HTTP_X_FORWARDED_FOR": "192.0.2.9",
             "HTTP_FORWARDED": "for=192.0.2.9",
         }
+        if scheme:
+            environ["wsgi.url_scheme"] = scheme
         guard = cli._forwarded_scheme_app(app)
         with override_settings(
             CLIPSHELF_TRUSTED_PROXY=trusted, SECURE_SSL_REDIRECT=redirect
@@ -146,6 +148,44 @@ class ForwardedSchemeAppTest(SimpleTestCase):
         self._run_guard(peer="10.0.0.2", trusted="10.0.0.1", redirect=True,
                         proto="HTTPS")
         self.assertIn("10.0.0.2", cli._warned_untrusted_peers)
+
+    def test_https_scheme_signals_the_trusted_proxy(self):
+        # Waitress rewrote REMOTE_ADDR to the trusted proxy's forwarded
+        # client; only the variable's peer can carry the https scheme, so the
+        # guard keeps that peer's forwarded headers and never warns.
+        cli._warned_untrusted_peers.clear()
+        self.addCleanup(cli._warned_untrusted_peers.clear)
+        seen = self._run_guard(
+            peer="203.0.113.7", trusted="127.0.0.1", scheme="https"
+        )
+        self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], "https")
+        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], "192.0.2.9")
+        self.assertNotIn("HTTP_FORWARDED", seen)
+        self.assertNotIn("203.0.113.7", cli._warned_untrusted_peers)
+
+    def test_warned_peer_set_stops_at_the_cap(self):
+        cli._warned_untrusted_peers.clear()
+        self.addCleanup(cli._warned_untrusted_peers.clear)
+        guard = cli._forwarded_scheme_app(lambda environ, respond: None)
+        base = {
+            "HTTP_X_FORWARDED_PROTO": "https",
+            "HTTP_X_FORWARDED_FOR": "192.0.2.9",
+            "HTTP_FORWARDED": "for=192.0.2.9",
+        }
+        with override_settings(
+            CLIPSHELF_TRUSTED_PROXY="10.0.0.1", SECURE_SSL_REDIRECT=True
+        ):
+            with self.assertLogs("clipshelf.cli", level="WARNING"):
+                for i in range(cli._WARNED_UNTRUSTED_PEERS_MAX):
+                    peer = f"10.9.{i // 256}.{i % 256}"
+                    guard(dict(base, REMOTE_ADDR=peer), lambda *a, **k: None)
+            # Full set: a new peer stays silent, and the set stops growing.
+            with self.assertNoLogs("clipshelf.cli", level="WARNING"):
+                guard(dict(base, REMOTE_ADDR="10.9.9.9"), lambda *a, **k: None)
+        self.assertEqual(
+            len(cli._warned_untrusted_peers), cli._WARNED_UNTRUSTED_PEERS_MAX
+        )
+        self.assertNotIn("10.9.9.9", cli._warned_untrusted_peers)
 
 
 class TrustedProxyDocsTest(SimpleTestCase):
@@ -189,10 +229,12 @@ class ServeForwardedSchemeTest(TransactionTestCase):
     middleware chain; the rebuilt one carries the production https settings.
     """
 
-    def _get(self, port, source, proto):
+    def _get(self, port, source, proto, xff=None):
         headers = {"Host": "nas.example"}
         if proto:
             headers["X-Forwarded-Proto"] = "https"
+        if xff:
+            headers["X-Forwarded-For"] = xff
         conn = http.client.HTTPConnection(
             "127.0.0.1", port, source_address=(source, 0), timeout=10
         )
@@ -239,6 +281,17 @@ class ServeForwardedSchemeTest(TransactionTestCase):
                 with self.assertNoLogs("clipshelf.cli", level="WARNING"):
                     status, location = self._get(port, "127.0.0.1", proto=True)
                 self.assertEqual(status, 200, f"Location: {location}")
+                # The same proxy forwards its client. Waitress moves that
+                # client into REMOTE_ADDR (trusted_proxy_count=1), so the
+                # guard's peer is 203.0.113.7, not the proxy's 127.0.0.1. The
+                # https scheme is the trust signal: still 200, still silent,
+                # and the warned set stays empty.
+                with self.assertNoLogs("clipshelf.cli", level="WARNING"):
+                    status, location = self._get(
+                        port, "127.0.0.1", proto=True, xff="203.0.113.7"
+                    )
+                self.assertEqual(status, 200, f"Location: {location}")
+                self.assertEqual(cli._warned_untrusted_peers, set())
                 # The same peer without the header still redirects to https.
                 status, location = self._get(port, "127.0.0.1", proto=False)
                 self.assertEqual(
