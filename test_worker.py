@@ -2186,6 +2186,63 @@ class CoordinatorRefillTests(WorkerMixin, TransactionTestCase):
         self.assertEqual(claims["n"], 3)
 
 
+class LongJobClaimTests(WorkerMixin, TransactionTestCase):
+    """CLIP-384: a long-running job must not park the claim round. The
+    coordinator's wait on the running futures carries a timeout, so an
+    empty done set loops back to the claims and a new job starts beside
+    the long one instead of behind it. Fails on commit 8a64a77d, whose
+    wait had no timeout."""
+
+    def test_second_job_completes_while_the_first_still_runs(self):
+        started = threading.Event()
+        release = threading.Event()
+        second_done = threading.Event()
+        done_order = []
+        lock = threading.Lock()
+        claimed = {"first": False, "second": False}
+
+        def fake_claims(limit):
+            if not claimed["first"]:
+                claimed["first"] = True
+                return [_Job("long")]
+            # Job 2 becomes claimable only once job 1 started; claiming it
+            # proves the loop revisits the claims without a future having
+            # completed first.
+            if started.is_set() and not claimed["second"]:
+                claimed["second"] = True
+                return [_Job("second")]
+            return []
+
+        def fake_process(job):
+            if job.tag == "long":
+                started.set()
+                release.wait(60)
+            with lock:
+                done_order.append(job.tag)
+            if job.tag == "second":
+                second_done.set()
+
+        with override_settings(DATA_DIR=str(self.tmp)), \
+                mock.patch.object(worker, "_concurrency", lambda: 2), \
+                mock.patch.object(worker, "_claim_imports",
+                                  side_effect=lambda limit: []), \
+                mock.patch.object(worker, "_run_import",
+                                  side_effect=AssertionError("no imports")), \
+                mock.patch.object(worker, "_claim_batch", side_effect=fake_claims), \
+                mock.patch.object(worker, "_process", side_effect=fake_process):
+            t = self.start_worker()
+            # Job 1 starts and blocks its slot; job 2 becomes claimable now.
+            self.assertTrue(started.wait(60))
+            self.assertTrue(second_done.wait(30),
+                            "job 2 never completed while job 1 still ran")
+            self.assertFalse(release.is_set(),
+                             "job 1 was released before job 2 completed")
+            release.set()
+            t.join(60)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(done_order, ["second", "long"])
+
+
 def fake_video_acquire(url, directory, budget=None, captions="none", media="video"):
     """A TikTok-shaped video source: no text, captions as given, and the
     no-captions warning acquisition adds for a caption-less video."""

@@ -129,7 +129,11 @@ def main(once=False, stdout=None):
                         break
                     time.sleep(POLL_SECONDS)
                     continue
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                # The timeout keeps the loop live: an empty done set goes
+                # back to the claim round above, so claimable work starts
+                # beside a running job instead of waiting for it (CLIP-384).
+                done, _ = wait(pending, timeout=POLL_SECONDS,
+                               return_when=FIRST_COMPLETED)
                 pending.difference_update(done)
                 import_futures -= done
                 for f in done:
