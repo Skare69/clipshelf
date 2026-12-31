@@ -9,6 +9,7 @@ import re
 import resource
 import socket
 import struct
+import sys
 import tempfile
 import urllib.parse
 import os
@@ -1514,15 +1515,23 @@ def test_video_frame_bounds(tmp):
     assert probe_reply({"streams": [{"codec_type": "video", "width": 5000,
                                      "height": 8000}],
                         "format": {"duration": "1.0"}}) == {"duration": 1.0}
-    assert probe_reply({"streams": [{"codec_type": "video"}],
-                        "format": {"duration": "2.5"}}) == {"duration": 2.5}
-    assert probe_reply({"streams": [{"codec_type": "video", "width": "8192",
-                                     "height": "5120"}],
-                        "format": {"duration": "1.0"}}) == {"duration": 1.0}
+
+    # fail-closed dimension proof (CLIP-397 send-back 2): a stream without
+    # positive integer dimensions carries no proof, so the file is refused
+    for payload in ({"codec_type": "video"},
+                    {"codec_type": "video", "width": 0, "height": 1080},
+                    {"codec_type": "video", "width": "8192", "height": "5120"},
+                    {"codec_type": "video", "width": True, "height": True}):
+        try:
+            probe_reply({"streams": [payload], "format": {"duration": "1.0"}})
+            raise AssertionError(f"unproved dimensions accepted: {payload}")
+        except ValueError as exc:
+            assert str(exc) == "video stream without frame dimensions", str(exc)
 
     # real fixtures: one-frame mp4s through the installed ffmpeg; the
-    # refusal names the dimensions, so it lands before any frame-extraction
-    # decode (ffmpeg is a runtime requirement, absence must fail loudly)
+    # decoder itself refuses the over-bound frame at the open, so the
+    # refusal lands before any frame-extraction decode (ffmpeg is a runtime
+    # requirement, absence must fail loudly)
     ffbin = acq.shutil.which("ffmpeg")
     assert ffbin, "ffmpeg must be installed for the video validation fixtures"
     for (w, h), ok in (((1280, 720), True), ((8192, 5120), False)):
@@ -1543,7 +1552,46 @@ def test_video_frame_bounds(tmp):
                     acq.validate_video_file(path)
                     raise AssertionError(f"{w}x{h} accepted")
                 except ValueError as exc:
-                    assert str(exc) == f"frame dimensions {w}x{h} exceed bound", str(exc)
+                    assert "8192x5120" in str(exc), str(exc)
+
+
+def _hand_png(path, width, height, depth, colortype, pxbytes):
+    """A real single-frame PNG whose scanlines stream through zlib in
+    row-sized chunks, so this process never holds a full-size frame in
+    memory (a forked child inherits that footprint into ru_maxrss)."""
+    row = b"\x00" + bytes(width * pxbytes)
+    comp = zlib.compressobj()
+    idat = b"".join(comp.compress(row) for _ in range(height)) + comp.flush()
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(
+            ">I", zlib.crc32(tag + data))
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n"
+                 + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth,
+                                              colortype, 0, 0, 0))
+                 + chunk(b"IDAT", idat)
+                 + chunk(b"IEND", b""))
+
+
+def _child_measures(tmp, body, *args):
+    """Run a fresh python child so ru_maxrss(CHILDREN) covers only the media
+    children the body spawns, never this process's earlier ones."""
+    runner = os.path.join(tmp, "measure-child.py")
+    with open(runner, "w", encoding="utf-8") as fh:
+        fh.write("import os\n"
+                 "os.environ.setdefault('DJANGO_SETTINGS_MODULE',\n"
+                 "                    'clipshelf.project.settings')\n"
+                 "import django\n"
+                 "django.setup()\n"
+                 "import json, resource, shutil, sys\n"
+                 + body + "\nprint(json.dumps(out))\n")
+    repo = os.path.dirname(os.path.dirname(acq.__file__))
+    proc = acq.subprocess.run([sys.executable, runner, *args],
+                              capture_output=True, timeout=600, check=False,
+                              env={**os.environ, "PYTHONPATH": repo})
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")[-400:]
+    return json.loads(proc.stdout.decode().strip().splitlines()[-1])
 
 
 def test_probe_allocation_bounded(tmp):
@@ -1553,22 +1601,11 @@ def test_probe_allocation_bounded(tmp):
     measured the same); every ffprobe/ffmpeg open of page-controlled media
     carries -max_alloc, so the file is still refused by the pixel check but
     the probe child peak stays near its baseline."""
-    # the scanlines stream through zlib in 48 KiB rows: a full-size
-    # in-memory image would push this process near 1 GiB RSS, and every
-    # child forked afterwards inherits that footprint into ru_maxrss
-    row = b"\x00" + bytes(16000 * 3)
-    comp = zlib.compressobj()
-    idat = b"".join(comp.compress(row) for _ in range(16000)) + comp.flush()
-
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(
-            ">I", zlib.crc32(tag + data))
+    # a full-size in-memory image would push this process near 1 GiB RSS,
+    # and every child forked afterwards inherits that footprint; the helper
+    # streams the scanlines through zlib in row-sized chunks
     png = os.path.join(tmp, "cs397-huge.png")
-    with open(png, "wb") as fh:
-        fh.write(b"\x89PNG\r\n\x1a\n"
-                 + chunk(b"IHDR", struct.pack(">IIBBBBB", 16000, 16000, 8, 2, 0, 0, 0))
-                 + chunk(b"IDAT", idat)
-                 + chunk(b"IEND", b""))
+    _hand_png(png, 16000, 16000, 8, 2, 3)
     mov = os.path.join(tmp, "cs397-huge.mov")
     ffbin = acq.shutil.which("ffmpeg")
     assert ffbin, "ffmpeg must be installed for the video validation fixtures"
@@ -1584,13 +1621,158 @@ def test_probe_allocation_bounded(tmp):
         acq.validate_video_file(mov)
         raise AssertionError("16000x16000 PNG in mov accepted")
     except ValueError as exc:
-        assert str(exc) == "frame dimensions 16000x16000 exceed bound", str(exc)
+        # the decoder-side bound either leaves the header dimensions for the
+        # pixel check or no dimension proof at all; both refuse the file
+        message = str(exc)
+        assert ("16000x16000" in message
+                or message == "video stream without frame dimensions"), message
     # ru_maxrss is the KiB watermark over every child of this process; the
     # fixture mux and the earlier encodes stay far below it, so the bound
     # pins the probe itself (pre-fix peak: 801600 KiB; capped probe ~55000
     # KiB, the whole-suite watermark from the 8192x5120 encode ~357000 KiB)
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     assert peak < 600_000, peak
+
+
+def test_probe_refuses_before_decode(tmp):
+    """CLIP-397 send-back 2: -max_alloc alone lets the probe decode any frame
+    that fits one allocation, so ffprobe decoded an 8192x5120 frame (about
+    60 MiB at 4:2:0) before Python checked its dimensions. With -max_pixels
+    the decoder refuses the frame at the open: the probe of a 16000x16000
+    PNG in mov stays near its baseline RSS and the file is still refused."""
+    png = os.path.join(tmp, "gray.png")
+    _hand_png(png, 16000, 16000, 8, 0, 1)
+    mov = os.path.join(tmp, "gray.mov")
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    mux = acq.subprocess.run(
+        [ffbin, "-v", "error", "-i", png, "-c", "copy", mov],
+        capture_output=True, timeout=120, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    out = _child_measures(tmp, """
+import clipshelf.acquisition as acq
+out = {}
+try:
+    acq.validate_video_file(sys.argv[1])
+    out['verdict'] = 'accepted'
+except ValueError as exc:
+    out['verdict'] = 'refused'
+    out['message'] = str(exc)
+out['rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+""", mov)
+    assert out["verdict"] == "refused", out
+    assert out["rss_kib"] < 150_000, out
+
+
+def test_extractor_ffmpeg_pixel_bound(tmp):
+    """CLIP-397 send-back 2: yt-dlp's own ffmpeg opens (the format merger
+    and ffmpeg-based downloads) probe-decode the downloaded bytes — even
+    stream copy decodes during input probing, as the fixture mux shows. The
+    extractor argv hands the same decoder-side pixel bound to those opens
+    as fixed constants."""
+    url = "https://www.tiktok.com/@u/video/7400000000000000042"
+    argv = acq._extractor_argv("ytdlp", "http://127.0.0.1:9", tmp, url)
+    assert f"ffmpeg:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
+    assert f"merger:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
+
+
+def test_legacy_frame_extraction_bounded(tmp):
+    """CLIP-397 send-back 2: a stored video from before the frame bound never
+    revalidates on retry, so the frame pipeline must refuse it at the open.
+    The decoder-side max_pixels bound stops the duration probe and the
+    extractor from decoding the frame; the run yields no frames and an
+    honest warning instead of a silent source-size decode."""
+    png = os.path.join(tmp, "gray.png")
+    _hand_png(png, 16000, 16000, 8, 0, 1)
+    mov = os.path.join(tmp, "gray.mov")
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    mux = acq.subprocess.run(
+        [ffbin, "-v", "error", "-i", png, "-c", "copy", mov],
+        capture_output=True, timeout=120, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    warnings = []
+    parts = interp._frame_parts({"assets": [{"kind": "video", "path": mov}]},
+                                warnings, interp.FRAMES_MAX)
+    assert parts == [], parts
+    assert any(w.startswith("video frames skipped") for w in warnings), warnings
+
+
+def test_admitted_heavy_frame_still_decodes(tmp):
+    """CLIP-397 send-back 2: an 8192x4608 16-bit RGBA frame meets the pixel
+    bound (37.7M pixels) but needs a ~288 MiB decode buffer. The allocation
+    ceiling now equals one admitted frame buffer (IMAGE_AREA_MAX * 8), so
+    the frame still decodes: the probe accepts the file and the extractor
+    returns frames. A failing ffmpeg run is surfaced as a warning, never as
+    silent frame loss."""
+    mov = os.path.join(tmp, "rgba16.mov")
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    # two half-second frames: the fps sampler only emits ticks the input
+    # span covers, so a one-frame fixture would yield no samples by design
+    mux = acq.subprocess.run(
+        [ffbin, "-v", "error", "-f", "lavfi",
+         "-i", "color=c=black:s=8192x4608:r=2:d=1", "-pix_fmt", "rgba64be",
+         "-frames:v", "2", "-c:v", "png", mov],
+        capture_output=True, timeout=300, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    meta = acq.validate_video_file(mov)
+    assert isinstance(meta, dict) and 0 <= meta["duration"] <= 900, meta
+    warnings = []
+    parts = interp._frame_parts({"assets": [{"kind": "video", "path": mov}]},
+                                warnings, interp.FRAMES_MAX)
+    assert len(parts) >= 1, (warnings, parts)
+    assert warnings == [], warnings
+    # and a failing ffmpeg run can never be silent frame loss again
+    with mock.patch.object(interp.shutil, "which",
+                           lambda name: "/fakebin/ffmpeg"), \
+         mock.patch.object(interp.subprocess, "run",
+                           lambda argv, capture_output, timeout, check:
+                           interp.subprocess.CompletedProcess(
+                               argv, 1, stdout=b"", stderr=b"decode boom")):
+        warnings = []
+        parts = interp._frame_parts({"assets": [{"kind": "video", "path": mov}]},
+                                    warnings, interp.FRAMES_MAX)
+        assert parts == [], parts
+        assert any("ffmpeg decode failed" in w for w in warnings), warnings
+
+
+def test_transcription_decode_pixel_bound(tmp):
+    """CLIP-397 send-back 2: the audio decode opens the whole file, and
+    ffmpeg decodes video during input probing before -map selects audio —
+    on a stored video from before the bound that decode is unbounded. With
+    the decoder-side pixel bound the video frame is refused at the open
+    while the audio stream still decodes."""
+    png = os.path.join(tmp, "gray.png")
+    _hand_png(png, 16000, 16000, 8, 0, 1)
+    mov = os.path.join(tmp, "gray.mov")
+    av = os.path.join(tmp, "av.mov")
+    pcm = os.path.join(tmp, "out.f32")
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    mux = acq.subprocess.run(
+        [ffbin, "-v", "error", "-max_alloc", "268435456", "-i", png,
+         "-c", "copy", mov],
+        capture_output=True, timeout=120, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    mux = acq.subprocess.run(
+        [ffbin, "-v", "error", "-i", mov, "-f", "lavfi",
+         "-i", "sine=frequency=1000:duration=1", "-map", "0:v", "-map", "1:a",
+         "-c:v", "copy", "-c:a", "pcm_s16le", av],
+        capture_output=True, timeout=120, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    out = _child_measures(tmp, """
+import clipshelf.transcription as tr
+out = {}
+try:
+    tr._decode(shutil.which('ffmpeg'), sys.argv[1], sys.argv[2])
+    out['verdict'] = 'decoded'
+except tr.TranscriptionError as exc:
+    out['verdict'] = f'error: {exc}'
+out['rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+""", av, pcm)
+    assert out["verdict"] == "decoded", out
+    assert out["rss_kib"] < 150_000, out
 
 
 def test_extractor_env_allowlist():
@@ -3156,14 +3338,16 @@ def test_frame_extraction_contract():
         assert len(runs) == 2, runs
         probe_argv, probe_cap, probe_t, probe_check = runs[0]
         assert probe_argv == ["/fakebin/ffprobe", "-v", "error",
-                              "-max_alloc", "268435456",
+                              "-max_alloc", "320000000", "-max_pixels",
+                              "40000000",
                               "-protocol_whitelist", "file", "-show_entries",
                               "format=duration", "-of", "json",
                               "C:/nonexistent/v.mp4"], probe_argv
         assert probe_cap is True and probe_t == 60 and probe_check is False
         ffmpeg_argv, ffmpeg_cap, ffmpeg_t, ffmpeg_check = runs[1]
         assert ffmpeg_argv[:-1] == ["/fakebin/ffmpeg", "-v", "error",
-                                    "-max_alloc", "268435456",
+                                    "-max_alloc", "320000000", "-max_pixels",
+                                    "40000000",
                                     "-protocol_whitelist", "file", "-t", "60.0",
                                     "-i", "C:/nonexistent/v.mp4", "-an", "-sn",
                                     "-dn", "-vf",
@@ -4996,8 +5180,11 @@ def test_video_duration_warning_wording_is_pinned():
         warnings = []
         parts = interp._frame_parts(source, warnings, interp.FRAMES_MAX)
     assert parts == [], parts
+    # CLIP-397 send-back 2: an extraction that yields no frames warns; the
+    # empty-parts outcome can never be silent again
     assert warnings == [f"video duration 2000s exceeds bound; "
-                        f"frames sampled from first {interp.FRAME_WINDOW}s"], warnings
+                        f"frames sampled from first {interp.FRAME_WINDOW}s",
+                        "video frames skipped: ffmpeg produced no frames"], warnings
     print("video duration warning ok")
 
 
@@ -5347,6 +5534,11 @@ def test():
         test_acquisition_mutant_pins(tmp)
         test_video_frame_bounds(tmp)
         test_probe_allocation_bounded(tmp)
+        test_probe_refuses_before_decode(tmp)
+        test_extractor_ffmpeg_pixel_bound(tmp)
+        test_legacy_frame_extraction_bounded(tmp)
+        test_admitted_heavy_frame_still_decodes(tmp)
+        test_transcription_decode_pixel_bound(tmp)
         test_interpretation_regressions(tmp)
     test_direct_media_single_fetch()
     print("direct media ok")

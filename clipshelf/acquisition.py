@@ -37,9 +37,10 @@ EXTRACTOR_TIMEOUT = 900           # per extractor subprocess run, seconds
 VIDEO_MAX_DURATION = 900          # seconds of video we are willing to keep
 IMAGE_MAX_PIXELS = 16384          # per-axis decoded image bound
 IMAGE_AREA_MAX = 40_000_000       # total decoded pixel bound; caps buffer memory
-PROBE_MAX_ALLOC = 256 << 20       # per-allocation ceiling for ffprobe/ffmpeg opens of
-                                  # page-controlled media (CLIP-397: the unbounded
-                                  # probe of a 16000x16000 PNG peaked at 782.8 MiB)
+PROBE_MAX_ALLOC = IMAGE_AREA_MAX * 8  # one admitted frame buffer at 8 bytes/pixel;
+                                      # a larger single allocation cannot meet the
+                                      # pixel bound (CLIP-397: an unbounded probe of
+                                      # a 16000x16000 PNG peaked at 782.8 MiB)
 
 IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
                "webp": "image/webp", "gif": "image/gif", "avif": "image/avif"}
@@ -188,18 +189,27 @@ def validate_image(data):
         im.load()
         return _IMAGE_FORMAT_TYPE.get(im.format, f"image/{(im.format or 'unknown').lower()}")
 
+def bounded_media_args():
+    """Fixed options for every ffprobe/ffmpeg open of page-controlled media:
+    max_pixels makes the decoder itself refuse frames beyond IMAGE_AREA_MAX
+    at the open, before any frame buffer is allocated (the bound sits at the
+    operation, not at a later inspection), and no single allocation may
+    exceed one admitted frame buffer (CLIP-397)."""
+    return ["-max_alloc", str(PROBE_MAX_ALLOC), "-max_pixels", str(IMAGE_AREA_MAX)]
+
 def validate_video_file(path):
     """ffprobe the local published file; raises ValueError when unplayable.
 
     Returns metadata dict {duration,...}; protocol use is file-only because the
-    path is a local file and ffprobe runs with a fixed argument array under a
-    per-allocation ceiling, so a hostile frame fails the probe instead of
-    being allocated whole.
+    path is a local file and ffprobe runs with a fixed argument array under
+    bounded_media_args(): the decoder refuses frames beyond the pixel bound
+    before allocating them, and every video stream must carry a dimension
+    proof within that bound or the file is refused (fail-closed, CLIP-397).
     """
     probe = shutil.which("ffprobe")
     if not probe:
         raise OSError("ffprobe not installed")
-    cmd = [probe, "-v", "error", "-max_alloc", str(PROBE_MAX_ALLOC),
+    cmd = [probe, "-v", "error", *bounded_media_args(),
            "-protocol_whitelist", "file",
            "-show_entries", "format=duration:stream=codec_type,width,height",
            "-of", "json", path]
@@ -210,15 +220,19 @@ def validate_video_file(path):
     streams = info.get("streams") or []
     if not any(s.get("codec_type") == "video" for s in streams):
         raise ValueError("no video stream")
-    # the pixel check refuses before frame extraction decodes at source
-    # size; the -max_alloc ceiling already kept the probe child itself from
-    # allocating the full frame (CLIP-397: the unbounded probe peaked at
-    # 782.8 MiB on a 16000x16000 PNG in mov)
+    # fail-closed frame proof (CLIP-397): the decoder already refused any
+    # frame beyond the pixel bound at the open (max_pixels), so the check
+    # below never races a decode; a video stream without positive integer
+    # dimensions carries no proof and refuses the file
     for s in streams:
+        if s.get("codec_type") != "video":
+            continue
         width, height = s.get("width"), s.get("height")
-        if (s.get("codec_type") == "video" and isinstance(width, int)
-                and isinstance(height, int) and width > 0 and height > 0
-                and width * height > IMAGE_AREA_MAX):
+        if (not isinstance(width, int) or isinstance(width, bool)
+                or not isinstance(height, int) or isinstance(height, bool)
+                or width <= 0 or height <= 0):
+            raise ValueError("video stream without frame dimensions")
+        if width * height > IMAGE_AREA_MAX:
             raise ValueError(f"frame dimensions {width}x{height} exceed bound")
     duration = float((info.get("format") or {}).get("duration") or 0)
     if duration > VIDEO_MAX_DURATION:
@@ -369,7 +383,12 @@ def _extractor_argv(tool, proxy, outdir, url):
                 "--paths", outdir, "-o", "%(id)s.%(ext)s"]
         if ffmpeg:
             argv += ["--ffmpeg-location", ffmpeg]
-        return argv + [url]
+        # yt-dlp's own ffmpeg opens (format merger, ffmpeg-based downloads)
+        # probe-decode the downloaded bytes, so they carry the same
+        # decoder-side pixel bound as fixed constants (CLIP-397)
+        return argv + ["--downloader-args", f"ffmpeg:-max_pixels {IMAGE_AREA_MAX}",
+                       "--postprocessor-args", f"merger:-max_pixels {IMAGE_AREA_MAX}",
+                       url]
     return [sys.executable, "-m", "gallery_dl", "--ignore-config", "--proxy", proxy,
             "-d", outdir, "--write-metadata", "-o", "retries=2",
             "-o", "filesize-max=200M", url]

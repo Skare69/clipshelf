@@ -18,7 +18,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from clipshelf.acquisition import PROBE_MAX_ALLOC
+from clipshelf.acquisition import bounded_media_args
 
 MODEL_ENV = "CLIPSHELF_WHISPER_MODEL"
 TRANSCRIBE_SLOTS = 1
@@ -57,7 +57,7 @@ def transcribe(video_path, timeout=TRANSCRIBE_TIMEOUT):
 
 
 def _decode(ffmpeg, video_path, pcm):
-    argv = [ffmpeg, "-nostdin", "-v", "error", "-max_alloc", str(PROBE_MAX_ALLOC),
+    argv = [ffmpeg, "-nostdin", "-v", "error", *bounded_media_args(),
             "-protocol_whitelist", "file",
             "-i", video_path, "-map", "0:a:0", "-vn", "-sn", "-dn",
             "-ac", "1", "-ar", "16000", "-t", str(AUDIO_MAX_SECONDS),

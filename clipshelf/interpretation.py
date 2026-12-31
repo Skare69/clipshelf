@@ -27,7 +27,7 @@ from PIL import Image, ImageOps
 from clipshelf.lib import MAX_URL_LENGTH, has_controls, norm, repo_url
 from clipshelf import network
 from clipshelf import judgment
-from clipshelf.acquisition import IMAGE_AREA_MAX, PROBE_MAX_ALLOC
+from clipshelf.acquisition import IMAGE_AREA_MAX, bounded_media_args
 
 __all__ = ["InterpretationError", "ConfigurationError", "GuardrailBlocked",
            "interpret", "check_connection", "list_models", "is_category_label",
@@ -366,7 +366,7 @@ def _frame_parts(source, warnings, budget):
     path = videos[0]["path"]
     try:
         proc = subprocess.run(
-            [ffprobe, "-v", "error", "-max_alloc", str(PROBE_MAX_ALLOC),
+            [ffprobe, "-v", "error", *bounded_media_args(),
              "-protocol_whitelist", "file",
              "-show_entries", "format=duration", "-of", "json", path],
             capture_output=True, timeout=60, check=False)
@@ -381,14 +381,18 @@ def _frame_parts(source, warnings, budget):
     fps = f"{FRAMES_MAX}/{max(1, int(window))}"
     with tempfile.TemporaryDirectory(prefix="cs-frames-") as workdir:
         try:
-            subprocess.run(
-                [ffmpeg, "-v", "error", "-max_alloc", str(PROBE_MAX_ALLOC),
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", *bounded_media_args(),
                  "-protocol_whitelist", "file",
                  "-t", str(window), "-i", path, "-an", "-sn", "-dn",
                  "-vf", f"fps={fps},scale=1280:1280:force_original_aspect_ratio=decrease",
                  "-frames:v", str(FRAMES_MAX), "-q:v", "5",
                  os.path.join(workdir, "f%02d.jpg")],
                 capture_output=True, timeout=180, check=False)
+            if proc.returncode != 0:
+                detail = proc.stderr.decode(errors="replace").strip()[-200:]
+                warnings.append(
+                    f"video frames skipped: ffmpeg decode failed: {detail}")
         except subprocess.TimeoutExpired:
             warnings.append("video frame extraction exceeded time bound")
         parts = []
@@ -401,6 +405,9 @@ def _frame_parts(source, warnings, budget):
             url = _data_url(data, warnings, name)
             if url:
                 parts.append({"type": "image_url", "image_url": {"url": url}})
+        if not parts and not any(w.startswith("video frames skipped")
+                                 for w in warnings):
+            warnings.append("video frames skipped: ffmpeg produced no frames")
         return parts
 
 

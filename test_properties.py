@@ -1503,19 +1503,22 @@ def prop_foreign_labels(rng):
 
 def prop_video_frame_bounds(rng):
     """validate_video_file admits an ffprobe report exactly when a video
-    stream exists, no video stream carries positive integer dimensions whose
-    product exceeds the decoded-pixel bound, and the duration parses and
-    stays within the duration bound; everything else is an honest
-    ValueError, never another exception (CLIP-397). Width/height values
-    outside the ffprobe shape (strings, floats, null, containers) are
-    ignored, not crashes."""
-    def over(w, h):
-        return (isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0
-                and w * h > acquisition.IMAGE_AREA_MAX)
+    stream exists, every video stream carries a positive integer dimension
+    proof whose product stays within the decoded-pixel bound, and the
+    duration parses and stays within the duration bound; everything else is
+    an honest ValueError, never another exception (CLIP-397, send-back 2:
+    a stream without a dimension proof refuses the file). Width/height
+    values outside the ffprobe shape (strings, floats, nulls, containers)
+    are no proof either, and never a crash."""
+    def provable(s):
+        w, h = s.get("width"), s.get("height")
+        return (isinstance(w, int) and not isinstance(w, bool)
+                and isinstance(h, int) and not isinstance(h, bool)
+                and w > 0 and h > 0 and w * h <= acquisition.IMAGE_AREA_MAX)
 
     def pick_dim():
         return rng.choice([8192, 5120, 16000, 1280, 720, 5000, 8000, 5001,
-                           640, 0, -4, rng.randint(-10, 20000),
+                           640, 0, -4, rng.randint(-10, 20000), True,
                            "8192", 8192.5, None, [8192], {"w": 8192}, ""])
 
     with tempfile.TemporaryDirectory(prefix="cs-prop-video-") as tmp:
@@ -1550,7 +1553,9 @@ def prop_video_frame_bounds(rng):
             ({"streams": [{"codec_type": "video", "width": 5001, "height": 8000}],
               "format": {"duration": "1.0"}}, None),
             ({"streams": [{"codec_type": "video"}],
-              "format": {"duration": "1.0"}}, 1.0),
+              "format": {"duration": "1.0"}}, None),
+            ({"streams": [{"codec_type": "video", "width": True, "height": True}],
+              "format": {"duration": "1.0"}}, None),
             ({"streams": [], "format": {"duration": "1.0"}}, None),
         ]
         for payload, expected in examples:
@@ -1578,9 +1583,7 @@ def prop_video_frame_bounds(rng):
             except ValueError:
                 dur = None
             videos = [s for s in streams if s.get("codec_type") == "video"]
-            ok = (bool(videos)
-                  and not any(over(s.get("width"), s.get("height"))
-                              for s in videos)
+            ok = (bool(videos) and all(provable(s) for s in videos)
                   and dur is not None and dur <= acquisition.VIDEO_MAX_DURATION)
             got = run(payload)
             if ok:
