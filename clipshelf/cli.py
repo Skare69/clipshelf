@@ -13,6 +13,7 @@ check/test run unlocked.
 """
 import logging
 import os
+import threading
 import time
 from contextlib import nullcontext
 
@@ -95,9 +96,13 @@ _FORWARDED_HEADERS = (
     "HTTP_FORWARDED",
 )
 # One entry per warned peer. The cap bounds the set and the warning log when
-# many distinct peers forge X-Forwarded-Proto: https.
+# many distinct peers forge X-Forwarded-Proto: https. Waitress serves each
+# request on its own worker thread, so the size check and the add sit under
+# one lock: two threads can otherwise both pass a set one slot short of the
+# cap and push it past the bound.
 _WARNED_UNTRUSTED_PEERS_MAX = 256
 _warned_untrusted_peers: set[str] = set()
+_warned_untrusted_peers_lock = threading.Lock()
 
 
 def _forwarded_scheme_app(application):
@@ -108,8 +113,11 @@ def _forwarded_scheme_app(application):
     reaches Django from any other peer. Waitress applies that rule before
     this wrapper runs. It rewrites REMOTE_ADDR to the trusted proxy's
     X-Forwarded-For client and sets wsgi.url_scheme from the proxy's
-    X-Forwarded-Proto. A trusted peer therefore reaches this wrapper as the
-    variable's address, or as that client behind a wsgi.url_scheme of https.
+    X-Forwarded-Proto, and the wrapper stores that scheme in the raw
+    X-Forwarded-Proto as well, because Django compares the raw header value
+    with "https" exactly. A trusted peer therefore reaches this wrapper as
+    the variable's address, or as that client behind a wsgi.url_scheme of
+    https.
     When the https redirect is on, a peer whose https announcement waitress
     did not honor still loops. The log names it once, with its address and
     the variable, so the operator can set CLIPSHELF_TRUSTED_PROXY to the
@@ -136,23 +144,42 @@ def _forwarded_scheme_app(application):
             for name in _FORWARDED_HEADERS:
                 if name not in ("HTTP_X_FORWARDED_PROTO", "HTTP_X_FORWARDED_FOR"):
                     environ.pop(name, None)
+            # Waitress honored this header and normalized only its own
+            # wsgi.url_scheme verdict; the raw value keeps the proxy's case
+            # ("HTTPS" stays "HTTPS"). Django's SECURE_PROXY_SSL_HEADER
+            # compares the raw value with "https" exactly, so the raw value
+            # would read as plain http and redirect the request to itself.
+            # Store the scheme waitress computed instead of the raw value.
+            if "HTTP_X_FORWARDED_PROTO" in environ:
+                environ["HTTP_X_FORWARDED_PROTO"] = environ.get(
+                    "wsgi.url_scheme", environ["HTTP_X_FORWARDED_PROTO"]
+                ).lower()
         else:
             if (
                 environ.get("HTTP_X_FORWARDED_PROTO", "").lower() == "https"
                 and getattr(settings, "SECURE_SSL_REDIRECT", False)
-                and peer not in _warned_untrusted_peers
-                and len(_warned_untrusted_peers) < _WARNED_UNTRUSTED_PEERS_MAX
             ):
-                _warned_untrusted_peers.add(peer)
-                log.warning(
-                    "Request from untrusted peer %s announces X-Forwarded-Proto: "
-                    "https, but CLIPSHELF_TRUSTED_PROXY names %s, so the request "
-                    "stays plain http for Django and the https redirect loops. "
-                    "Set CLIPSHELF_TRUSTED_PROXY to the address the app sees for "
-                    "the proxy (docs/install.md).",
-                    peer,
-                    trusted or "(unset)",
-                )
+                # The membership, size and add checks share one lock: each
+                # request runs on its own waitress worker thread, and two of
+                # them can otherwise both pass a set one slot short of the
+                # cap. The log call stays outside the lock.
+                with _warned_untrusted_peers_lock:
+                    new_peer = (
+                        peer not in _warned_untrusted_peers
+                        and len(_warned_untrusted_peers) < _WARNED_UNTRUSTED_PEERS_MAX
+                    )
+                    if new_peer:
+                        _warned_untrusted_peers.add(peer)
+                if new_peer:
+                    log.warning(
+                        "Request from untrusted peer %s announces X-Forwarded-Proto: "
+                        "https, but CLIPSHELF_TRUSTED_PROXY names %s, so the request "
+                        "stays plain http for Django and the https redirect loops. "
+                        "Set CLIPSHELF_TRUSTED_PROXY to the address the app sees for "
+                        "the proxy (docs/install.md).",
+                        peer,
+                        trusted or "(unset)",
+                    )
             for name in _FORWARDED_HEADERS:
                 environ.pop(name, None)
         return application(environ, start_response)

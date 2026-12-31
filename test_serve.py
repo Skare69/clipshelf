@@ -7,6 +7,7 @@ test discovery, like test_worker.py.
 import http.client
 import os
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -32,6 +33,17 @@ HTTPS_OVERRIDES = {
     "SECURE_REDIRECT_EXEMPT": [r"^healthz$"],
     "CLIPSHELF_TRUSTED_PROXY": "127.0.0.1",
 }
+
+
+class _SlowLenSet(set):
+    """Set stand-in that plants a preemption inside the guard's check-then-
+    add window: every __len__ call reads the size, then sleeps before it
+    returns, so every concurrent caller acts on the size it read at entry."""
+
+    def __len__(self):
+        size = super().__len__()
+        time.sleep(0.05)
+        return size
 
 
 class ServeBodyCapTest(SimpleTestCase):
@@ -163,6 +175,59 @@ class ForwardedSchemeAppTest(SimpleTestCase):
         self.assertNotIn("HTTP_FORWARDED", seen)
         self.assertNotIn("203.0.113.7", cli._warned_untrusted_peers)
 
+    def test_trusted_branch_normalizes_a_case_shifted_proto(self):
+        # Django compares the raw header with "https" exactly, and waitress
+        # normalized only its own wsgi.url_scheme verdict, never the raw
+        # value. Both entry paths into the trusted branch must store the
+        # computed scheme: a raw "HTTPS" would read as plain http.
+        cli._warned_untrusted_peers.clear()
+        self.addCleanup(cli._warned_untrusted_peers.clear)
+        seen = self._run_guard(
+            peer="203.0.113.7", trusted="127.0.0.1", scheme="https", proto="HTTPS"
+        )
+        self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], "https")
+        seen = self._run_guard(peer="10.0.0.1", trusted="10.0.0.1", proto="HTTPS")
+        self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], "https")
+
+    def test_warned_peer_cap_holds_under_concurrent_adds(self):
+        cli._warned_untrusted_peers.clear()
+        self.addCleanup(cli._warned_untrusted_peers.clear)
+        guard = cli._forwarded_scheme_app(lambda environ, respond: None)
+        base = {
+            "HTTP_X_FORWARDED_PROTO": "https",
+            "HTTP_X_FORWARDED_FOR": "192.0.2.9",
+            "HTTP_FORWARDED": "for=192.0.2.9",
+        }
+        # One slot left: every thread that reads the size before any add
+        # lands sees 255 and believes it may add its own distinct peer.
+        sleepy = _SlowLenSet(cli._warned_untrusted_peers)
+        sleepy.update(
+            f"10.8.{i // 256}.{i % 256}"
+            for i in range(cli._WARNED_UNTRUSTED_PEERS_MAX - 1)
+        )
+        workers = 8
+        start = threading.Barrier(workers)
+        peers = [f"10.9.0.{i}" for i in range(workers)]
+
+        def attack(peer):
+            start.wait()
+            guard(dict(base, REMOTE_ADDR=peer), lambda *a, **k: None)
+
+        with override_settings(
+            CLIPSHELF_TRUSTED_PROXY="10.0.0.1", SECURE_SSL_REDIRECT=True
+        ), mock.patch.object(cli, "_warned_untrusted_peers", sleepy):
+            with self.assertLogs("clipshelf.cli", level="WARNING"):
+                threads = [
+                    threading.Thread(target=attack, args=(peer,)) for peer in peers
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30)
+            self.assertTrue(all(not t.is_alive() for t in threads))
+        self.assertEqual(len(sleepy), cli._WARNED_UNTRUSTED_PEERS_MAX)
+        self.assertEqual(sum(peer in sleepy for peer in peers), 1)
+
     def test_warned_peer_set_stops_at_the_cap(self):
         cli._warned_untrusted_peers.clear()
         self.addCleanup(cli._warned_untrusted_peers.clear)
@@ -229,10 +294,10 @@ class ServeForwardedSchemeTest(TransactionTestCase):
     middleware chain; the rebuilt one carries the production https settings.
     """
 
-    def _get(self, port, source, proto, xff=None):
+    def _get(self, port, source, proto, xff=None, proto_value="https"):
         headers = {"Host": "nas.example"}
         if proto:
-            headers["X-Forwarded-Proto"] = "https"
+            headers["X-Forwarded-Proto"] = proto_value
         if xff:
             headers["X-Forwarded-For"] = xff
         conn = http.client.HTTPConnection(
@@ -302,6 +367,29 @@ class ServeForwardedSchemeTest(TransactionTestCase):
                 self.assertEqual(
                     (status, location), (301, "https://nas.example/setup")
                 )
+            finally:
+                srv.close()
+                thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+
+    def test_case_shifted_proto_from_the_trusted_proxy_does_not_loop(self):
+        with override_settings(**HTTPS_OVERRIDES):
+            srv, thread = self._srv()
+            try:
+                port = srv.effective_port
+                # The proxy announces the scheme as "HTTPS". Waitress honors
+                # it and normalizes only wsgi.url_scheme; Django compares the
+                # raw header with "https" exactly and would read plain http,
+                # answering a 301 back to this same URL forever.
+                with self.assertNoLogs("clipshelf.cli", level="WARNING"):
+                    status, location = self._get(
+                        port,
+                        "127.0.0.1",
+                        proto=True,
+                        xff="203.0.113.7",
+                        proto_value="HTTPS",
+                    )
+                self.assertEqual((status, location), (200, None))
             finally:
                 srv.close()
                 thread.join(timeout=10)
