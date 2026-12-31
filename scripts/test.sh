@@ -18,11 +18,11 @@ $PY clipshelf.py check
 # --noinput: a leftover test-db.sqlite3 must never hang the run on Django's
 # "delete the test database?" prompt (CLIP-104 merge-turn incident).
 $PY clipshelf.py migrate --noinput
-$PY clipshelf.py test --noinput --verbosity 1
-# CLIP-408: the snippet oracle property must be named in this suite's
-# output, so it also runs by label at verbosity 2; discovery above runs
-# it inside the Django suite as well.
-$PY clipshelf.py test test_library.EntryApiTests.test_snippet_oracle_holds_over_seeded_random_texts --noinput --verbosity 2
+# Suite-list pins: the Django suite must run exactly once and at
+# verbosity 2, so no check executes twice and the output names each
+# test, the snippet oracle property among them (CLIP-408).
+$PY test_suite_single_run.py
+$PY clipshelf.py test --noinput --verbosity 2
 $PY test_clipshelf.py
 $PY test_sources.py
 $PY test_follows.py
