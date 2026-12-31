@@ -35,6 +35,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+      # The media-fixture tests build real one-frame videos and probe them
+      # with the installed ffmpeg/ffprobe (CLIP-397). The Ottr workers ship
+      # ffmpeg, so CI installs it here to run the same suite the same way;
+      # the tests refuse to pass silently without it.
+      - name: Install ffmpeg for the media fixture tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       # Hash-locked install: CI tests and audits exactly the resolution the
       # published image ships (requirements.lock covers the full closure).
       - run: pip install --require-hashes -r requirements.lock
