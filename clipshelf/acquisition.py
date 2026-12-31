@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -37,10 +38,10 @@ EXTRACTOR_TIMEOUT = 900           # per extractor subprocess run, seconds
 VIDEO_MAX_DURATION = 900          # seconds of video we are willing to keep
 IMAGE_MAX_PIXELS = 16384          # per-axis decoded image bound
 IMAGE_AREA_MAX = 40_000_000       # total decoded pixel bound; caps buffer memory
-PROBE_MAX_ALLOC = IMAGE_AREA_MAX * 8  # one admitted frame buffer at 8 bytes/pixel;
-                                      # a larger single allocation cannot meet the
-                                      # pixel bound (CLIP-397: an unbounded probe of
-                                      # a 16000x16000 PNG peaked at 782.8 MiB)
+# one admitted frame buffer at 8 bytes/pixel plus decoder padding headroom:
+# an exact-bound RGBA64 frame uses the whole pixel budget before ffmpeg adds
+# buffer padding, so the ceiling sits above it (CLIP-397)
+PROBE_MAX_ALLOC = IMAGE_AREA_MAX * 8 + (64 << 20)
 
 IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
                "webp": "image/webp", "gif": "image/gif", "avif": "image/avif"}
@@ -196,6 +197,32 @@ def bounded_media_args():
     operation, not at a later inspection), and no single allocation may
     exceed one admitted frame buffer (CLIP-397)."""
     return ["-max_alloc", str(PROBE_MAX_ALLOC), "-max_pixels", str(IMAGE_AREA_MAX)]
+
+def extractor_tool_wrappers(outdir):
+    """ffmpeg/ffprobe sh wrappers for extractor children (POSIX only).
+
+    yt-dlp spawns its own ffmpeg/ffprobe for format probing, downloads and
+    merges before clipshelf validates the files, and its option syntax cannot
+    bound every such open (bare ffprobe probes take no placement prefix), so
+    the wrappers inject bounded_media_args() before every argument: whichever
+    position yt-dlp chooses, the decoder-side bound sits before the inputs.
+    Returns the wrapper directory, or None where a sh script cannot exec."""
+    if os.name == "nt":
+        return None
+    bindir = os.path.join(outdir, "media-tools")
+    os.makedirs(bindir, exist_ok=True)
+    options = " ".join(shlex.quote(part) for part in bounded_media_args())
+    written = 0
+    for name in ("ffmpeg", "ffprobe"):
+        real = shutil.which(name)
+        if not real:
+            continue
+        script = os.path.join(bindir, name)
+        with open(script, "w", encoding="ascii") as fh:
+            fh.write(f"#! /bin/sh\nexec {shlex.quote(real)} {options} \"$@\"\n")
+        os.chmod(script, 0o755)
+        written += 1
+    return bindir if written else None
 
 def validate_video_file(path):
     """ffprobe the local published file; raises ValueError when unplayable.
@@ -381,14 +408,25 @@ def _extractor_argv(tool, proxy, outdir, url):
                 "--sub-format", "srt/vtt/best", "--write-info-json",
                 "--max-filesize", str(IMPORT_MEDIA_MAX_BYTES),
                 "--paths", outdir, "-o", "%(id)s.%(ext)s"]
-        if ffmpeg:
-            argv += ["--ffmpeg-location", ffmpeg]
-        # yt-dlp's own ffmpeg opens (format merger, ffmpeg-based downloads)
-        # probe-decode the downloaded bytes, so they carry the same
-        # decoder-side pixel bound as fixed constants (CLIP-397)
-        return argv + ["--downloader-args", f"ffmpeg:-max_pixels {IMAGE_AREA_MAX}",
-                       "--postprocessor-args", f"merger:-max_pixels {IMAGE_AREA_MAX}",
-                       url]
+        if not ffmpeg:
+            return argv + [url]
+        bindir = extractor_tool_wrappers(outdir)
+        if bindir:
+            # yt-dlp probes, downloads and merges with its own ffmpeg/ffprobe
+            # before clipshelf validates the files; the wrappers carry the
+            # decoder-side bound into every one of those opens (CLIP-397)
+            argv += ["--ffmpeg-location", bindir]
+            return argv + [url]
+        # no sh exec (Windows): bound the ffmpeg inputs through the
+        # documented _i placement prefixes instead; bare ffprobe probes
+        # stay unbounded there
+        argv += ["--ffmpeg-location", ffmpeg,
+                 "--downloader-args", f"ffmpeg_i:-max_pixels {IMAGE_AREA_MAX}",
+                 "--postprocessor-args",
+                 f"Merger+ffmpeg_i1:-max_pixels {IMAGE_AREA_MAX}",
+                 "--postprocessor-args",
+                 f"Merger+ffmpeg_i2:-max_pixels {IMAGE_AREA_MAX}"]
+        return argv + [url]
     return [sys.executable, "-m", "gallery_dl", "--ignore-config", "--proxy", proxy,
             "-d", outdir, "--write-metadata", "-o", "retries=2",
             "-o", "filesize-max=200M", url]

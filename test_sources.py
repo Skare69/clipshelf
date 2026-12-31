@@ -1664,16 +1664,78 @@ out['rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     assert out["rss_kib"] < 150_000, out
 
 
-def test_extractor_ffmpeg_pixel_bound(tmp):
-    """CLIP-397 send-back 2: yt-dlp's own ffmpeg opens (the format merger
-    and ffmpeg-based downloads) probe-decode the downloaded bytes — even
-    stream copy decodes during input probing, as the fixture mux shows. The
-    extractor argv hands the same decoder-side pixel bound to those opens
-    as fixed constants."""
+def test_extractor_children_bounded_at_open(tmp):
+    """CLIP-397 send-back 3: TikTok acquisition starts yt-dlp before it
+    validates the files, and yt-dlp's own ffmpeg/ffprobe opens (download,
+    merger, probes) decode during input probing even in stream-copy mode —
+    the round-2 'ffmpeg:'/\"merger:\" strings landed after the inputs, so
+    the probe ran unbounded (replayed at HEAD: exit 0, rss_kib 301824). The
+    extractor now hands yt-dlp a wrapper directory whose ffmpeg/ffprobe
+    inject the decoder-side bound before every argument, and the fragile
+    placement strings are gone."""
     url = "https://www.tiktok.com/@u/video/7400000000000000042"
     argv = acq._extractor_argv("ytdlp", "http://127.0.0.1:9", tmp, url)
-    assert f"ffmpeg:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
-    assert f"merger:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
+    bindir = os.path.join(tmp, "media-tools")
+    assert argv[-1] == url and "--ffmpeg-location" in argv, argv
+    assert argv[argv.index("--ffmpeg-location") + 1] == bindir, argv
+    assert not any(flag in argv for flag in
+                   ("--downloader-args", "--postprocessor-args")), argv
+    for name in ("ffmpeg", "ffprobe"):
+        assert os.access(os.path.join(bindir, name), os.X_OK), bindir
+    # the wrapper bound sits at the open: a merger-shaped stream-copy run
+    # through the wrapper refuses the hostile frame; the same open decoded
+    # the whole frame when the bound sat after the input
+    png = os.path.join(tmp, "gray.png")
+    _hand_png(png, 16000, 16000, 8, 0, 1)
+    mov = os.path.join(tmp, "gray.mov")
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    mux = acq.subprocess.run([ffbin, "-v", "error", "-i", png, "-c", "copy", mov],
+                             capture_output=True, timeout=120, check=False)
+    assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
+    out = _child_measures(tmp, """
+import subprocess, sys
+proc = subprocess.run([sys.argv[1], '-v', 'error', '-i', sys.argv[2],
+                       '-c', 'copy', sys.argv[3]], capture_output=True,
+                      timeout=120)
+out = {'exit': proc.returncode,
+       'rss_kib': resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+       'pixel_refusal': b'max pixel count' in proc.stderr}
+""", os.path.join(bindir, "ffmpeg"), mov, os.path.join(tmp, "out.mov"))
+    assert out["exit"] != 0 and out["pixel_refusal"], out
+    assert out["rss_kib"] < 150_000, out
+
+
+def test_extractor_wrapper_places_bound_before_inputs(tmp):
+    """CLIP-397 send-back 3: the yt-dlp option syntax places forwarded args
+    after the ffmpeg inputs, so the wrapper itself must inject the bound
+    before any input token. A recording stub proves the wrapper's argv
+    order; the Windows fallback (no sh exec) uses the documented _i
+    placement prefixes for the downloader and both merger inputs."""
+    stub = os.path.join(tmp, "record.sh")
+    rec = os.path.join(tmp, "record.txt")
+    with open(stub, "w", encoding="utf-8") as fh:
+        fh.write("#! /bin/sh\n"
+                 f"for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> {rec}; done\n")
+    os.chmod(stub, 0o755)
+    with mock.patch.object(acq.shutil, "which", lambda name: stub):
+        bindir = acq.extractor_tool_wrappers(tmp)
+    bound = acq.bounded_media_args()
+    proc = acq.subprocess.run(
+        [os.path.join(bindir, "ffmpeg"), "-i", "x.mov", "-c", "copy", "y.mov"],
+        capture_output=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")[:300]
+    with open(rec, encoding="utf-8") as fh:
+        recorded = fh.read().splitlines()
+    assert recorded[:len(bound)] == bound, recorded
+    assert recorded[len(bound):] == ["-i", "x.mov", "-c", "copy", "y.mov"], recorded
+    with mock.patch.object(acq.os, "name", "nt"):
+        argv = acq._extractor_argv("ytdlp", "http://127.0.0.1:9", tmp,
+                                   "https://www.tiktok.com/@u/video/42")
+    assert f"ffmpeg_i:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
+    assert f"Merger+ffmpeg_i1:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
+    assert f"Merger+ffmpeg_i2:-max_pixels {acq.IMAGE_AREA_MAX}" in argv, argv
+    assert "--ffmpeg-location" in argv and acq.shutil.which("ffmpeg") in argv, argv
 
 
 def test_legacy_frame_extraction_bounded(tmp):
@@ -1682,29 +1744,38 @@ def test_legacy_frame_extraction_bounded(tmp):
     The decoder-side max_pixels bound stops the duration probe and the
     extractor from decoding the frame; the run yields no frames and an
     honest warning instead of a silent source-size decode."""
-    png = os.path.join(tmp, "gray.png")
-    _hand_png(png, 16000, 16000, 8, 0, 1)
+    # a full one-second span of two 16000x16000 frames: the fps sampler
+    # would deliver samples from this clip, so the run cannot pass through
+    # a span quirk — the decoder itself must refuse the frames (send-back 3
+    # rejects the one-frame fixture, whose empty sample span failed at the
+    # encoder stage without ever exercising the bound)
     mov = os.path.join(tmp, "gray.mov")
     ffbin = acq.shutil.which("ffmpeg")
     assert ffbin, "ffmpeg must be installed for the video validation fixtures"
     mux = acq.subprocess.run(
-        [ffbin, "-v", "error", "-i", png, "-c", "copy", mov],
-        capture_output=True, timeout=120, check=False)
+        [ffbin, "-v", "error", "-f", "lavfi",
+         "-i", "color=c=gray:s=16000x16000:r=2:d=1", "-frames:v", "2",
+         "-c:v", "png", mov],
+        capture_output=True, timeout=300, check=False)
     assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
     warnings = []
     parts = interp._frame_parts({"assets": [{"kind": "video", "path": mov}]},
                                 warnings, interp.FRAMES_MAX)
     assert parts == [], parts
-    assert any(w.startswith("video frames skipped") for w in warnings), warnings
+    # the refusal must be the decoder-side pixel bound, not a short clip
+    # that simply has no sample in its span (send-back 3)
+    assert any(w.startswith("video frames skipped") and
+               "max pixel count" in w for w in warnings), warnings
 
 
 def test_admitted_heavy_frame_still_decodes(tmp):
-    """CLIP-397 send-back 2: an 8192x4608 16-bit RGBA frame meets the pixel
-    bound (37.7M pixels) but needs a ~288 MiB decode buffer. The allocation
-    ceiling now equals one admitted frame buffer (IMAGE_AREA_MAX * 8), so
-    the frame still decodes: the probe accepts the file and the extractor
-    returns frames. A failing ffmpeg run is surfaced as a warning, never as
-    silent frame loss."""
+    """CLIP-397 send-backs 2 and 3: an 8000x5000 16-bit RGBA frame is
+    exactly IMAGE_AREA_MAX pixels, so its pixel data fills a 320 MB budget
+    completely before ffmpeg adds buffer padding — the allocation ceiling
+    needs padding headroom above the pixel budget or the decoder rejects a
+    frame that meets the pixel limit. The probe accepts the file and the
+    extractor returns frames; a failing ffmpeg run is surfaced as a
+    warning, never as silent frame loss."""
     mov = os.path.join(tmp, "rgba16.mov")
     ffbin = acq.shutil.which("ffmpeg")
     assert ffbin, "ffmpeg must be installed for the video validation fixtures"
@@ -1712,7 +1783,7 @@ def test_admitted_heavy_frame_still_decodes(tmp):
     # span covers, so a one-frame fixture would yield no samples by design
     mux = acq.subprocess.run(
         [ffbin, "-v", "error", "-f", "lavfi",
-         "-i", "color=c=black:s=8192x4608:r=2:d=1", "-pix_fmt", "rgba64be",
+         "-i", "color=c=black:s=8000x5000:r=2:d=1", "-pix_fmt", "rgba64be",
          "-frames:v", "2", "-c:v", "png", mov],
         capture_output=True, timeout=300, check=False)
     assert mux.returncode == 0, mux.stderr.decode(errors="replace")[:300]
@@ -3338,7 +3409,7 @@ def test_frame_extraction_contract():
         assert len(runs) == 2, runs
         probe_argv, probe_cap, probe_t, probe_check = runs[0]
         assert probe_argv == ["/fakebin/ffprobe", "-v", "error",
-                              "-max_alloc", "320000000", "-max_pixels",
+                              "-max_alloc", "387108864", "-max_pixels",
                               "40000000",
                               "-protocol_whitelist", "file", "-show_entries",
                               "format=duration", "-of", "json",
@@ -3346,7 +3417,7 @@ def test_frame_extraction_contract():
         assert probe_cap is True and probe_t == 60 and probe_check is False
         ffmpeg_argv, ffmpeg_cap, ffmpeg_t, ffmpeg_check = runs[1]
         assert ffmpeg_argv[:-1] == ["/fakebin/ffmpeg", "-v", "error",
-                                    "-max_alloc", "320000000", "-max_pixels",
+                                    "-max_alloc", "387108864", "-max_pixels",
                                     "40000000",
                                     "-protocol_whitelist", "file", "-t", "60.0",
                                     "-i", "C:/nonexistent/v.mp4", "-an", "-sn",
@@ -5535,7 +5606,8 @@ def test():
         test_video_frame_bounds(tmp)
         test_probe_allocation_bounded(tmp)
         test_probe_refuses_before_decode(tmp)
-        test_extractor_ffmpeg_pixel_bound(tmp)
+        test_extractor_children_bounded_at_open(tmp)
+        test_extractor_wrapper_places_bound_before_inputs(tmp)
         test_legacy_frame_extraction_bounded(tmp)
         test_admitted_heavy_frame_still_decodes(tmp)
         test_transcription_decode_pixel_bound(tmp)

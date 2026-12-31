@@ -390,7 +390,9 @@ def _frame_parts(source, warnings, budget):
                  os.path.join(workdir, "f%02d.jpg")],
                 capture_output=True, timeout=180, check=False)
             if proc.returncode != 0:
-                detail = proc.stderr.decode(errors="replace").strip()[-200:]
+                # the first error is the root cause; ffmpeg keeps running
+                # after a refused frame and buries the wording under cleanup
+                detail = proc.stderr.decode(errors="replace").strip()[:400]
                 warnings.append(
                     f"video frames skipped: ffmpeg decode failed: {detail}")
         except subprocess.TimeoutExpired:
