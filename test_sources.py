@@ -346,17 +346,17 @@ def test_cap_callable_own_value_error_propagates():
 
 
 def test_cherokee_host_matches_resolver_codec():
-    # A Cherokee capital-letter host (U+13A0): the wire name must be exactly
-    # the IDNA codec's mapping of the host validate_url derives — urlsplit's
-    # lowercase, then the idna encode — the same name Python's own resolver
-    # uses, so no local mapping may diverge from the codec here (CLIP-386
-    # send-back: the removed guard changed the host before checking it).
-    # Derive the fake-DNS key through that same urlsplit path, never from
-    # the raw URL string: Unicode case-fold data differs between Python
-    # builds (the CI runner's newer table no longer case-folds Cherokee
-    # capital to small in nameprep while str.lower still maps it), which
-    # made the raw-string key miss on CI while it matched here.
-    mapped = urllib.parse.urlsplit("http://Ꭰ.example/").hostname.encode("idna").decode("ascii")
+    # A Cherokee capital-letter host (U+13A0): the wire name must be the one
+    # punycode label of the lowercased host, sent unchanged as the resolver
+    # query and the Host header (CLIP-386 send-back: the removed guard
+    # changed the host before checking it). The expected label is pinned as
+    # a literal — xn--kz9a is the idna encoding of ꭰ, the str.lower of Ꭰ —
+    # never computed through production's own conversion: the CI runner's
+    # newer Unicode table no longer case-folds Cherokee capital to small in
+    # nameprep while str.lower still maps it, so a fixture that mirrors
+    # validate_url's derivation accepts any wire name instead of pinning it
+    # (send-back: weakened host oracle).
+    mapped = "xn--kz9a.example"
     fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
     try:
         out = net.fetch_public("http://Ꭰ.example/")
@@ -430,13 +430,16 @@ def test_capital_sigma_host_maps_to_sigma():
     cap_host = "ΟΣ-1.example"
     assert urllib.parse.urlsplit(f"http://{cap_host}/").hostname != \
         "".join(ch.lower() for ch in cap_host)      # the lossy lower is real
-    # same derivation validate_url applies, so the DNS key matches the wire
-    # name on every Unicode data version
-    mapped = urllib.parse.urlsplit(f"http://{cap_host}/").hostname.encode("idna").decode("ascii")
+    # the wire name must be the punycode of the ORDINARY-sigma spelling,
+    # computed here from that spelling — never through production's own
+    # conversion, which would accept a codec that keeps final sigma
+    # (send-back: weakened host oracle)
+    mapped = "οσ-1.example".encode("idna").decode("ascii")
     fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
     try:
         out = net.fetch_public(f"http://{cap_host}/page")
         assert b"Host: " + mapped.encode("ascii") in fake.sent[0], fake.sent[0]
+        assert fake.queried == [mapped], fake.queried
         assert fake.connected == [PUBLIC]
     finally:
         net.socket = original
