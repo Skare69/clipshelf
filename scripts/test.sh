@@ -39,6 +39,9 @@ $PY test_workflow_tags.py
 # documents must reach the containers through compose.yaml (CLIP-361: the
 # two import ceilings were documented but never passed).
 $PY test_compose_env.py
+# Mail backend selection: production without SMTP discards mail (one boot
+# warning, no printed reset links); DEBUG keeps the console backend.
+$PY test_mail_backend.py
 # JS regression checks pinning the v0.10.0 fixes, plus the mutation
 # harness's own target-confinement/sampling asserts.
 node test_dom_events.mjs

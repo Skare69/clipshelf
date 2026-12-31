@@ -304,11 +304,19 @@ CLIPSHELF_SUGGEST_TAGS_RATE = _env_rate(
     "CLIPSHELF_SUGGEST_TAGS_RATE", "3/m/user"
 )
 
-# --- Email: console backend until real SMTP is configured ---
+# --- Email: console while DEBUG is on; real SMTP in production ---
+# Production without SMTP discards account mail (dummy backend) instead of
+# printing it: the console backend writes every mail — with its single-use
+# action links (password reset, address confirmation, collection invite) —
+# into the process output, where anyone who can read the container log and
+# knows an address could take the account over. Recovery never needs mail:
+# bootstrap_admin prints its link on the operator's own terminal, and the
+# admin recovery action returns the link to the signed-in administrator.
+# apps.py warns once at boot when this discard backend is selected.
 _SMTP_HOST = os.environ.get("CLIPSHELF_SMTP_HOST", "")
-if DEBUG or not _SMTP_HOST:
+if DEBUG:
     EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
-else:
+elif _SMTP_HOST:
     EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
     EMAIL_HOST = _SMTP_HOST
     EMAIL_PORT = int(os.environ.get("CLIPSHELF_SMTP_PORT", "587"))
@@ -317,6 +325,8 @@ else:
     EMAIL_USE_SSL = os.environ.get("CLIPSHELF_SMTP_USE_SSL") == "1"
     EMAIL_USE_TLS = not EMAIL_USE_SSL and os.environ.get("CLIPSHELF_SMTP_USE_TLS", "1") == "1"
     EMAIL_TIMEOUT = 30
+else:
+    EMAIL_BACKEND = "django.core.mail.backends.dummy.EmailBackend"
 # --- Transport security (opt-in: an explicitly configured https:// origin) ---
 if CLIPSHELF_ORIGIN.startswith("https://") and not DEBUG:
     SECURE_SSL_REDIRECT = True

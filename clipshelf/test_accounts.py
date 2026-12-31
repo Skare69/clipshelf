@@ -4,6 +4,8 @@ Invitation replay, native token login and session revocation, admin boundary
 (never content access), and shared-collection transfer limits.
 """
 
+import contextlib
+import io
 import json
 import random
 import re
@@ -1670,6 +1672,39 @@ class AccountMailOriginTests(AccountTestCase):
         with override_settings(EMAIL_BACKEND=smtp, CLIPSHELF_ORIGIN="http://nas:8000"):
             self.assertEqual(mail_origin_check(None), [])
 
+
+class MailBackendLeakTests(TestCase):
+    """A reset link printed to the process output is an account takeover for
+    anyone who can read the container log: production selects the dummy mail
+    backend (test_mail_backend.py pins the settings selection itself), and
+    only the console backend of a DEBUG run prints mail bodies."""
+
+    def _post_reset(self):
+        make_user("leak@clipshelf.test")
+        return Client().post("/accounts/password/reset/", {"email": "leak@clipshelf.test"})
+
+    def _captured_post_reset(self, backend):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with override_settings(EMAIL_BACKEND=backend):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                response = self._post_reset()
+        return response, stdout.getvalue(), stderr.getvalue()
+
+    def test_debug_console_backend_still_prints_the_reset_link(self):
+        response, stdout, _ = self._captured_post_reset(
+            "django.core.mail.backends.console.EmailBackend"
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/accounts/password/reset/key/", stdout)
+
+    def test_dummy_backend_answers_302_and_prints_nothing(self):
+        response, stdout, stderr = self._captured_post_reset(
+            "django.core.mail.backends.dummy.EmailBackend"
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertNotIn("/password/reset/key/", stdout)
+        self.assertNotIn("/password/reset/key/", stderr)
+        self.assertEqual(len(mail.outbox), 0)
 
 
 @override_settings(ROOT_URLCONF="clipshelf.urls", TEMPLATES=TEMPLATES)
