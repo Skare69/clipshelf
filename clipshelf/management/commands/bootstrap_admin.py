@@ -27,13 +27,15 @@ class Command(BaseCommand):
             raise CommandError(f"invalid email: {exc}")
         user, created = accounts.create_admin(email, verified=settings.DEBUG)
         if not user.is_active:
-            # This command is the recovery path: the operator naming this
-            # address wants access back, so finish the promotion by enabling
-            # the account instead of reporting success on a locked one.
+            # A disabled account often has a compromised password: kill the
+            # old credential and its sessions BEFORE re-enabling, so nothing
+            # grants access until the single-use reset below completes.
+            user.set_password(None)
             user.is_active = True
-            user.save(update_fields=["is_active"])
+            user.save(update_fields=["password", "session_version", "is_active"])
             self.stdout.write(self.style.WARNING(
-                f"{email} was disabled; enabled it for this recovery."))
+                f"{email} was disabled; set its password unusable and enabled "
+                f"it. Sign-in needs the single-use link below."))
         verified = EmailAddress.objects.filter(user=user, verified=True).exists()
         # No SMTP is needed: the operator runs this command on the server, so
         # hand them a single-use framework link that sets the password. The

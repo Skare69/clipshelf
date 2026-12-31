@@ -47,7 +47,7 @@ function adminUsers(users, err) {
         head: (u.is_active ? "Disable" : "Re-enable") + " " + u.email + "?",
         text: u.is_active
           ? "Access and sessions are revoked; identity, content, memberships and ownership are preserved. Re-enabling allows fresh login."
-          : "The account can sign in again under current permissions. Previously revoked sessions stay revoked.",
+          : "The old password is invalidated; sign-in needs a fresh reset link (Recover). Previously revoked sessions stay revoked.",
         ok: u.is_active ? "Disable" : "Re-enable", danger: u.is_active });
       if (!vals) return;
       try { await sensitive(`/api/admin/users/${u.id}/status`, { active: !u.is_active }); renderAdmin(); }
