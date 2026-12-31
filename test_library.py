@@ -2585,6 +2585,56 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertNotIn("mailbox(es)", out)
         self.assertEqual(len(mail.outbox), 2)
 
+    def test_delivery_job_logs_the_backend_handoff_not_a_send(self):
+        """The job cannot claim a send: it names the mail backend that got
+        the message, so a console-backend print never reads as SMTP mail."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        with self.assertLogs("clipshelf.accounts", level="INFO") as logs:
+            self._invite(self.alice_client, shared, invitee.email)
+        joined = "\n".join(logs.output)
+        self.assertIn("stamped for delivery", joined)
+        self.assertIn("handed to the locmem mail backend", joined)
+        self.assertNotIn("mail sent", joined)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_invitation_logs_redact_the_mailbox(self):
+        """The default INFO logs carry no full invitee address: every
+        invitation log line shapes the mailbox as first character and
+        domain."""
+        self.assertEqual(accounts._redact_email("dana@example.com"), "d***@example.com")
+        self.assertEqual(accounts._redact_email("no-address"), "***")
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        with self.assertLogs("clipshelf.accounts", level="INFO") as logs:
+            self._invite(self.alice_client, shared, invitee.email)
+            self._invite(self.alice_client, shared, invitee.email)
+        joined = "\n".join(logs.output)
+        self.assertNotIn("dana@example.com", joined)
+        self.assertEqual(joined.count("d***@example.com"), 3)
+
+    def test_suppression_log_does_not_claim_mail_went_out(self):
+        """A stamp can suppress a resend even when no mail was ever sent:
+        the suppression line names the stamp, not a delivery."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        with self.assertLogs("clipshelf.accounts", level="INFO") as logs:
+            self._invite(self.alice_client, shared, invitee.email)
+            self._invite(self.alice_client, shared, invitee.email)
+        joined = "\n".join(logs.output)
+        self.assertIn("holds the cooldown window", joined)
+        self.assertNotIn("mailed this mailbox", joined)
+
+    def test_recovery_docs_do_not_overstate_the_log_pair(self):
+        """The operations doc presents the stamp and handoff log pair as a
+        hint, never as proof of a lost send, and states that the command
+        can re-mail a delivered mailbox."""
+        docs = Path(__file__).resolve().parent / "docs" / "operations.md"
+        text = " ".join(docs.read_text().split())
+        self.assertNotIn("means the send was lost", text)
+        self.assertIn("is a hint,", text)
+        self.assertIn("cannot show whether the send happened", text)
+
 
 class MailDeliveryPoolTests(ApiTestCase):
     """The real off-response-path mail pool under overload: more invitation

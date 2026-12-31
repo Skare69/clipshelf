@@ -168,6 +168,20 @@ def mail_url(url):
     return urlunsplit(("", "", parts.path, parts.query, parts.fragment))
 
 
+def mail_backend_name():
+    """The short name of the configured mail backend: smtp, console, locmem."""
+    parts = django_settings.EMAIL_BACKEND.split(".")
+    return parts[-2] if len(parts) >= 2 else parts[-1]
+
+
+def _redact_email(email):
+    """A loggable shape of a mailbox: first local character and domain."""
+    local, at, domain = email.partition("@")
+    if not at:
+        return "***"
+    return f"{local[:1]}***@{domain}"
+
+
 # A small fixed pool owns every off-response-path mail job. One bare thread
 # per accepted request gave SMTP latency an unbounded thread budget: each
 # send holds its thread for up to EMAIL_TIMEOUT, and nothing capped the
@@ -305,8 +319,8 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
                 minutes = max(0, int((now - mailed).total_seconds() // 60))
                 logger.info(
                     "resend of the collection invitation to %s suppressed: "
-                    "this collection mailed this mailbox %s minute(s) ago",
-                    email,
+                    "a stamp from %s minute(s) ago holds the cooldown window",
+                    _redact_email(email),
                     minutes,
                 )
                 return  # this collection just mailed this mailbox: stay
@@ -335,14 +349,20 @@ def queue_collection_invitation_mail(email, token, collection_id, collection_nam
                 # live left to mail
         logger.info(
             "collection invitation to %s stamped for delivery (collection %s)",
-            email,
+            _redact_email(email),
             collection_id,
         )
         try:
             django_send_mail(subject, body, None, [email])
-            logger.info("collection invitation mail sent to %s", email)
+            logger.info(
+                "collection invitation mail handed to the %s mail backend for %s",
+                mail_backend_name(),
+                _redact_email(email),
+            )
         except Exception:
-            logger.exception("collection invitation mail to %s failed", email)
+            logger.exception(
+                "collection invitation mail to %s failed", _redact_email(email)
+            )
             # Undo the reservation: a failed send starts no cooldown, so a
             # resend retries. A row the invitee redeemed while SMTP was in
             # flight keeps its stamp; the cooldown counts live rows only, so

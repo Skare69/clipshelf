@@ -289,15 +289,18 @@ A stop of the web process between the stamp and the send leaves the row
 live and stamped, and the invitee never received the link. Nothing
 re-sends that invitation on its own.
 
-The server logs each delivery at INFO level:
+The server logs each delivery at INFO level. The address appears in the
+shape `d***@example.com`, never in full:
 
 ```
-collection invitation to <email> stamped for delivery (collection <id>)
-collection invitation mail sent to <email>
+collection invitation to d***@example.com stamped for delivery (collection <id>)
+collection invitation mail handed to the smtp mail backend for d***@example.com
 ```
 
-A stamped line without a sent line for the same address means the send
-was lost.
+A stamp line without a handoff line for the same collection is a hint,
+not proof. The process can also stop after the mail server accepted the
+message but before the handoff line. Treat the pair as a reason to ask
+the invitee, or to run the resend command once.
 
 Two recovery options exist. Wait for the 10-minute cooldown. Then
 invite the mailbox again from the app. The new invite mails a new link.
@@ -313,11 +316,15 @@ In Docker, name Python explicitly:
 docker compose run --rm --entrypoint python web clipshelf.py resend_invitations
 ```
 
-The command re-queues one delivery attempt for each collection and
-mailbox whose stamped, unaccepted invitation is older than the
-10-minute cooldown. It reports pairs that are still inside the cooldown,
-with a rerun time. Each run makes one attempt per pair, so run it again
-only when the invitee still reports no mail.
+The stamp cannot show whether the send happened, so the command can
+mail a mailbox that already got its invitation. Run it only for
+mailboxes that report no mail. The command re-queues one delivery
+attempt for each collection and mailbox whose stamped, unaccepted
+invitation is older than the 10-minute cooldown, and the replacement
+keeps the original invitation's deadline. It reports pairs that are
+still inside the cooldown, with a rerun time. Each run makes one
+attempt per pair, so run it again only when the invitee still reports
+no mail.
 
 ## Backup and restore
 

@@ -1,18 +1,11 @@
 """Re-queue delivery for stamped collection invitation mail that may never have been sent."""
 import secrets
 
-from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
 from clipshelf import accounts, models
-
-
-def _mail_backend_name():
-    """The short name of the configured mail backend: smtp, console, locmem."""
-    parts = settings.EMAIL_BACKEND.split(".")
-    return parts[-2] if len(parts) >= 2 else parts[-1]
 
 
 class Command(BaseCommand):
@@ -68,7 +61,7 @@ class Command(BaseCommand):
 
         requeued = handed = not_sent = 0
         reported = set()
-        backend = _mail_backend_name()
+        backend = accounts.mail_backend_name()
         for key in sorted(groups):
             row = min(groups[key], key=lambda item: item.mailed_at)
             email = row.email
