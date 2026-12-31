@@ -18,9 +18,10 @@ Ops (first argument, default `serve`):
 
 The SQLite >= 3.51.3 floor is enforced once, at django.setup() in app
 settings, which every op runs through clipshelf.py; the in-image build is
-proven at publish time by deploy/check_sqlite.py. Production gate here
-(skipped only with CLIPSHELF_DEBUG=1): a warning when CLIPSHELF_SMTP_HOST
-is unset.
+proven at publish time by deploy/check_sqlite.py. The missing-SMTP warning
+also lives in app settings (clipshelf/project/apps.py): it warns once per
+process boot for every op, so it has a single owner in and out of the
+container.
 
 Origin/secret-key/allowed-hosts validation also lives in app settings,
 which fail with a precise message. No anonymous or automatic administrator
@@ -65,13 +66,9 @@ def production_gates():
         print("entrypoint: CLIPSHELF_DEBUG=1 — development mode, production gates skipped")
         return
     # Origin, secret key and allowed hosts are validated by app settings,
-    # which raise ImproperlyConfigured with a precise message.
-    if not os.environ.get("CLIPSHELF_SMTP_HOST"):
-        print(
-            "entrypoint: warning CLIPSHELF_SMTP_HOST unset — invitation and "
-            "password-recovery mail cannot send (ordinary login still works)",
-            file=sys.stderr,
-        )
+    # which raise ImproperlyConfigured with a precise message. The missing-
+    # SMTP warning belongs to apps.py alone: a second warning here would
+    # print twice on every container start (test_mail_backend.py counts).
 
 
 def main():

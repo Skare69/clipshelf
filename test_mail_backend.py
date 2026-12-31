@@ -53,28 +53,46 @@ print("RESET_STATUS", status)
 """
 
 
-def _run(code, **overrides):
-    """Run a child on the real settings module with the named env overrides
-    and a throwaway data dir. CLIPSHELF_SQLITE_VERIFIED stays honest here:
-    the children import settings or migrate a throwaway database and never
+def _child_env(data_dir, **overrides):
+    """Env for a child on the real settings module: a throwaway data dir and
+    the named overrides. CLIPSHELF_SQLITE_VERIFIED stays honest here: the
+    children import settings or migrate a throwaway database and never
     exercise WAL behavior, while the host interpreter's SQLite sits below
     the verified 3.51.3 floor."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("CLIPSHELF_", "DJANGO_SETTINGS_MODULE"))
+    }
+    env.update({
+        "DJANGO_SETTINGS_MODULE": "clipshelf.project.settings",
+        "CLIPSHELF_DATA_DIR": data_dir,
+        "CLIPSHELF_SQLITE_VERIFIED": "1",
+    })
+    env.update(overrides)
+    return env
+
+
+def _run(code, **overrides):
     with tempfile.TemporaryDirectory(prefix="clipshelf-mail-") as data_dir:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(("CLIPSHELF_", "DJANGO_SETTINGS_MODULE"))
-        }
-        env.update({
-            "DJANGO_SETTINGS_MODULE": "clipshelf.project.settings",
-            "CLIPSHELF_DATA_DIR": data_dir,
-            "CLIPSHELF_SQLITE_VERIFIED": "1",
-        })
-        env.update(overrides)
         return subprocess.run(
             [sys.executable, "-c", code],
             cwd=ROOT,
-            env=env,
+            env=_child_env(data_dir, **overrides),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+
+def _run_entrypoint(*op, **overrides):
+    """Run the real container entrypoint op, the path a normal container
+    start takes (it execs clipshelf.py after its own gates)."""
+    with tempfile.TemporaryDirectory(prefix="clipshelf-mail-") as data_dir:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "deploy" / "entrypoint.py"), *op],
+            cwd=ROOT,
+            env=_child_env(data_dir, **overrides),
             capture_output=True,
             text=True,
             timeout=120,
@@ -94,8 +112,8 @@ class MailBackendSelectionTests(unittest.TestCase):
         proc = self._select()
         self.assertIn("django.core.mail.backends.dummy.EmailBackend", proc.stdout)
         # The boot warning names the gap; it stays static text: no link, no
-        # mail body, in either stream.
-        self.assertIn("discarded", proc.stderr)
+        # mail body, in either stream — and it is the only SMTP warning.
+        self.assertEqual(proc.stderr.count("No SMTP host is configured"), 1)
         self.assertNotIn("password/reset/key", proc.stdout + proc.stderr)
 
     def test_debug_selects_console(self):
@@ -108,10 +126,11 @@ class MailBackendSelectionTests(unittest.TestCase):
 
 
 class ProductionResetRequestTests(unittest.TestCase):
-    """The acceptance request on the real production settings: DEBUG off and
-    no SMTP host. The reset POST answers 302 and neither stream carries the
-    reset-key path (the DEBUG-on console case is pinned in
-    clipshelf.test_accounts.MailBackendLeakTests)."""
+    """The acceptance requests on the real settings module, with no backend
+    override anywhere. DEBUG off and no SMTP host: the reset POST answers
+    302 and neither stream carries the reset-key path. DEBUG on: the
+    settings module itself selects the console backend and the process
+    output shows the link."""
 
     def test_reset_post_answers_302_and_leaks_no_link(self):
         proc = _run(_RESET_POST)
@@ -119,6 +138,28 @@ class ProductionResetRequestTests(unittest.TestCase):
         self.assertIn("RESET_STATUS 302", proc.stdout)
         self.assertNotIn("password/reset/key", proc.stdout)
         self.assertNotIn("password/reset/key", proc.stderr)
+
+    def test_debug_post_prints_the_reset_link_with_real_settings(self):
+        proc = _run(_RESET_POST, CLIPSHELF_DEBUG="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RESET_STATUS 302", proc.stdout)
+        self.assertIn("/accounts/password/reset/key/", proc.stdout)
+
+
+class ContainerStartWarningTests(unittest.TestCase):
+    """A normal container start without SMTP warns exactly once. The
+    entrypoint runs before Django starts, so this counts every warning site
+    together and pins that the boot warning has a single owner."""
+
+    def test_worker_once_start_warns_exactly_once(self):
+        proc = _run_entrypoint("worker", "--once")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        output = proc.stdout + proc.stderr
+        # One warning with one owner: the app-layer boot warning, and no
+        # second SMTP warning from the entrypoint before Django starts.
+        self.assertEqual(output.count("No SMTP host is configured"), 1)
+        self.assertNotIn("CLIPSHELF_SMTP_HOST unset", output)
+        self.assertNotIn("password/reset/key", output)
 
 
 if __name__ == "__main__":
