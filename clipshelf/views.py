@@ -560,12 +560,14 @@ def _match_snippet(item, terms):
             if pos >= 0 and (hit == -1 or pos < hit):
                 hit, hit_len = pos, len(term)
         if hit >= 0:
+            # both ends are original indices: the start names the char that
+            # lowers to the first matched char, the end is one past the char
+            # that lowers to the last matched char, never a lowered count
             if index_map is None:
                 v_start, v_end = hit, hit + hit_len
             else:
                 v_start = index_map[hit]
-                v_end = (index_map[hit + hit_len]
-                         if hit + hit_len < len(hay) else len(value))
+                v_end = index_map[hit + hit_len - 1] + 1
             start = max(0, v_start - 80)
             if v_end - start > 240:
                 start = max(0, v_end - 240)

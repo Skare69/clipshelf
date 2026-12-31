@@ -3415,6 +3415,36 @@ class EntryApiTests(ApiTestCase):
         self.assertEqual(snippet["field"], "text")
         self.assertEqual(snippet["text"], "a" * 240)
 
+    def test_snippet_keeps_the_last_matched_char_after_an_expansion(self):
+        # the match ends on the first char of a lowered expansion (the i of
+        # the final İ); the exclusive end must be one past the original
+        # char that carries it, so the window keeps that İ like the base
+        text = "İ" + "x" * 79 + "a" * 160 + "İ"
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/edge-expansion")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": text}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": "a" * 160 + "i"})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertEqual(snippet["text"], "x" * 79 + "a" * 160 + "İ")
+
+    def test_snippet_keeps_the_hit_end_when_the_cap_cuts_an_expanded_hit(self):
+        # a 250-char hit whose last char lowers to two chars is cut at the
+        # cap; the window must show the hit tail up to that char, so the
+        # content tells whether the hit end survived the cut
+        query = "b" + "a" * 247 + "ci"
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/capped-expansion")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": "b" + "a" * 247 + "c" + "İ"}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": query})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertEqual(snippet["text"], "a" * 238 + "c" + "İ")
+
     def test_snippet_shows_the_whole_match_when_it_needs_the_window(self):
         # an 80-char context budget leaves only 160 chars of room for a
         # 200-char match; the window trades leading context for the whole
