@@ -892,13 +892,57 @@ class NativeTokenTests(AccountTestCase):
             self.client.get("/probe", headers={"x-session-token": token}).status_code,
             401,
         )
-        # Re-enabling never revives the old password either (the same
-        # reactivation rule as bootstrap_admin), so the member's way back in
-        # is a fresh reset link, not the possibly leaked credential.
-        stale = self.headless_login(member.email, client=Client())
-        self.assertEqual(stale.status_code, 400)
+        # A fresh login works again.
+        fresh = self.headless_login(member.email, client=Client())
+        self.assertEqual(fresh.status_code, 200)
+        new_token = fresh.json()["meta"]["session_token"]
         self.assertEqual(
-            stale.json()["errors"][0]["code"], "email_password_mismatch"
+            self.client.get(
+                "/probe", headers={"x-session-token": new_token}
+            ).status_code,
+            200,
+        )
+
+    def test_reenable_writes_only_the_active_flag(self):
+        # Two enable requests can race (a double-click); the enable write
+        # must stay a no-op on everything but the active flag, so a member
+        # restored by an administrator signs in with their password again.
+        member = make_user("twice@clipshelf.test")
+        self.client.force_login(self.admin)
+        self.admin_post(
+            f"/api/admin/users/{member.pk}/status", {"active": False}, reauth=True
+        )
+        self.admin_post(f"/api/admin/users/{member.pk}/status", {"active": True})
+        self.admin_post(f"/api/admin/users/{member.pk}/status", {"active": True})
+        member.refresh_from_db()
+        self.assertTrue(member.is_active)
+        self.assertTrue(member.check_password(PASSWORD))
+        login = self.headless_login(member.email, client=Client())
+        self.assertEqual(login.status_code, 200)
+
+    def test_recover_link_survives_a_reenable(self):
+        # A reset link issued while the account is disabled stays valid after
+        # the administrator re-enables it: the enable changes only the active
+        # flag, so it cannot invalidate the outstanding token.
+        target = make_user("recover-enable@clipshelf.test")
+        get_user_model().objects.filter(pk=target.pk).update(is_active=False)
+        self.client.force_login(self.admin)
+        response = self.admin_post(
+            f"/api/admin/users/{target.pk}/recover", {}, reauth=True
+        )
+        self.assertEqual(response.status_code, 200)
+        reset_url = response.json()["reset_url"]
+        uid_key = reset_url.split("/accounts/password/reset/key/")[1].strip("/")
+        uid, _, key = uid_key.partition("-")
+
+        response = self.admin_post(
+            f"/api/admin/users/{target.pk}/status", {"active": True}
+        )
+        self.assertEqual(response.status_code, 200)
+        target.refresh_from_db()  # the enable must not touch the credential
+        self.assertEqual(uid, user_pk_to_url_str(target))
+        self.assertTrue(
+            account_settings.PASSWORD_RESET_TOKEN_GENERATOR().check_token(target, key)
         )
 
     def test_recover_uses_framework_reset_token_and_revokes_sessions(self):
@@ -1705,11 +1749,36 @@ class MailBackendLeakTests(TestCase):
         self.assertNotIn("/password/reset/key/", stdout)
         self.assertNotIn("/password/reset/key/", stderr)
         self.assertEqual(len(mail.outbox), 0)
+class _ActiveStdout(StringIO):
+    """Samples the account's is_active at the moment each write lands, so an
+    'admin ready' printed before the reactivation cannot hide behind a later
+    database check."""
+
+    def __init__(self, email):
+        super().__init__()
+        self.email = email
+        self.states = []
+
+    def write(self, text):
+        self.states.append(
+            (
+                text,
+                get_user_model()
+                .objects.filter(email__iexact=self.email)
+                .values_list("is_active", flat=True)
+                .first(),
+            )
+        )
+        return super().write(text)
+
+
 class BootstrapAdminRecoveryTests(AccountTestCase):
     """bootstrap_admin is the documented lockout recovery: it prints a
     single-use reset link for a verified administrator too, reactivates a
     disabled account only behind a dead old password, and keeps the token
-    path-only while no origin is configured."""
+    path-only while no origin is configured. The tests check outcomes: the
+    printed link must complete a real reset and login, and the success line
+    may only describe an already active account."""
 
     NEW_PASSWORD = "recovered staple 777!"
 
@@ -1727,6 +1796,17 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
         self.assertIsNotNone(match, out)
         return match.group(0)
 
+    def _complete_reset(self, out, new_password):
+        """Follow the printed link through allauth's session-bound
+        -set-password URL and set `new_password`."""
+        link = self._reset_key_link(out)
+        response = self.client.get(urlsplit(link).path, follow=True)
+        self.assertEqual(response.status_code, 200)
+        return self.client.post(
+            response.request["PATH_INFO"],
+            {"password1": new_password, "password2": new_password},
+        )
+
     def test_verified_admin_gets_a_working_reset_link(self):
         self.assertTrue(
             EmailAddress.objects.filter(user=self.admin, verified=True).exists()
@@ -1740,43 +1820,86 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
             link,
         )
         self.assertIn("set a new password", out)
-        # allauth moves the key into a session-bound -set-password URL on GET;
-        # following it renders the form that accepts the new password.
-        response = self.client.get(urlsplit(link).path, follow=True)
-        self.assertEqual(response.status_code, 200)
-        response = self.client.post(
-            response.request["PATH_INFO"],
-            {"password1": self.NEW_PASSWORD, "password2": self.NEW_PASSWORD},
-        )
+        self._complete_reset(out, self.NEW_PASSWORD)
         self.admin.refresh_from_db()
         self.assertTrue(self.admin.check_password(self.NEW_PASSWORD))
-
-    def test_disabled_admin_reactivation_kills_the_old_password(self):
-        self.admin.is_active = False
-        self.admin.save(update_fields=["is_active"])
-        out = self._run(CLIPSHELF_ORIGIN="https://clipshelf.example")
-        self.admin.refresh_from_db()
-        self.assertTrue(self.admin.is_active)
-        # The old credential is dead once the account is active again: a
-        # leaked password must not regain admin access while the reset is
-        # pending.
-        self.assertFalse(self.admin.check_password(PASSWORD))
-        self.assertFalse(self.admin.has_usable_password())
-        self.assertIsNotNone(re.search(r"/accounts/password/reset/key/", out))
-
-    def test_disabled_admin_is_enabled_before_admin_ready(self):
-        self.admin.is_active = False
-        self.admin.save(update_fields=["is_active"])
-        out = self._run(CLIPSHELF_ORIGIN="https://clipshelf.example")
-        # The reactivation note precedes 'admin ready': the success line may
-        # only describe an active account whose password is already unusable.
-        self.assertIn("set its password unusable and enabled it", out)
-        self.assertLess(
-            out.index("set its password unusable and enabled it"),
-            out.index("admin ready"),
+        # The printed link ends in a real session for the verified admin.
+        login = self.headless_login(
+            self.admin.email, password=self.NEW_PASSWORD, client=Client()
         )
+        self.assertEqual(login.status_code, 200)
+        probe = self.client.get(
+            "/probe",
+            headers={"x-session-token": login.json()["meta"]["session_token"]},
+        )
+        self.assertEqual(probe.status_code, 200)
+
+    def test_disabled_admin_recovers_through_the_printed_link(self):
+        # The whole recovery rides the printed link alone: completing the
+        # reset must leave the account usable. A link whose token was made
+        # before the password change, or an account enabled after 'admin
+        # ready', fails here instead of in a test of output shapes.
+        self.admin.is_active = False
+        self.admin.save(update_fields=["is_active"])
+        out = self._run(CLIPSHELF_ORIGIN="https://clipshelf.example")
+        self.assertIn("set its password unusable and enabled it", out)
+        self.assertIn("admin ready", out)
+        self._complete_reset(out, self.NEW_PASSWORD)
         self.admin.refresh_from_db()
         self.assertTrue(self.admin.is_active)
+        self.assertFalse(self.admin.check_password(PASSWORD))
+        self.assertTrue(self.admin.check_password(self.NEW_PASSWORD))
+        login = self.headless_login(
+            self.admin.email, password=self.NEW_PASSWORD, client=Client()
+        )
+        self.assertEqual(login.status_code, 200)
+
+    def test_admin_ready_names_an_active_account_only(self):
+        # The disabled-admin recovery: 'admin ready' may only be written once
+        # the account is already active.
+        self.admin.is_active = False
+        self.admin.save(update_fields=["is_active"])
+        probe = _ActiveStdout("admin@clipshelf.test")
+        with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
+            call_command(
+                "bootstrap_admin", "--email", "admin@clipshelf.test", stdout=probe
+            )
+        ready_lines = [text for text, _ in probe.states if "admin ready" in text]
+        self.assertTrue(ready_lines, probe.states)
+        for text, active in probe.states:
+            if "admin ready" in text:
+                self.assertTrue(
+                    active, f"'admin ready' written while inactive: {text!r}"
+                )
+
+    def test_delayed_reactivation_cannot_erase_a_fresh_password(self):
+        # Two recoveries race: the second one reactivates the account and its
+        # reset already set a fresh password before the first command's
+        # reactivation step runs. That step must become a no-op, not a stale
+        # overwrite of the password and the revocation counter.
+        self.admin.is_active = False
+        self.admin.save(update_fields=["is_active"])
+        real_create = accounts.create_admin
+        racer_password = "second recovery staple 333!"
+
+        def racing_create(email, password=None, *, verified=False):
+            user, created = real_create(email, password, verified=verified)
+            get_user_model().objects.filter(pk=user.pk, is_active=False).update(
+                is_active=True, session_version=F("session_version") + 1
+            )
+            user.set_password(racer_password)
+            user.save(update_fields=["password", "session_version"])
+            return user, created
+
+        with patch("clipshelf.accounts.create_admin", racing_create):
+            out = self._run(CLIPSHELF_ORIGIN="https://clipshelf.example")
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.is_active)
+        self.assertTrue(
+            self.admin.check_password(racer_password),
+            "the delayed reactivation erased the racer's fresh password",
+        )
+        self.assertNotIn("was disabled", out)
 
     def test_no_origin_prints_a_path_only_link(self):
         out = self._run(CLIPSHELF_ORIGIN="")
@@ -1786,32 +1909,6 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
         # fragment, so the token cannot reach a foreign host.
         self.assertEqual(link, urlsplit(link).path)
         self.assertRegex(link, r"^/accounts/password/reset/key/[^/]+/$")
-
-
-class AdminEnableKillsOldPasswordTests(AccountTestCase):
-    """The admin status endpoint follows the same reactivation rule as
-    bootstrap_admin: enabling a disabled account never revives the old
-    password."""
-
-    def test_reenable_kills_the_old_password(self):
-        member = make_user("reenable@clipshelf.test")
-        self.client.force_login(self.admin)
-        response = self.admin_post(
-            f"/api/admin/users/{member.pk}/status", {"active": False}, reauth=True
-        )
-        self.assertEqual(response.status_code, 200)
-        member.refresh_from_db()
-        self.assertFalse(member.is_active)
-        # Disabling itself keeps the credential; only reactivation kills it.
-        self.assertTrue(member.check_password(PASSWORD))
-
-        response = self.admin_post(
-            f"/api/admin/users/{member.pk}/status", {"active": True}
-        )
-        self.assertEqual(response.status_code, 200)
-        member.refresh_from_db()
-        self.assertTrue(member.is_active)
-        self.assertFalse(member.check_password(PASSWORD))
 
 
 @override_settings(ROOT_URLCONF="clipshelf.urls", TEMPLATES=TEMPLATES)

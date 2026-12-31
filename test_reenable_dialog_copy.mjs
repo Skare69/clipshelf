@@ -1,15 +1,16 @@
-/* test_reenable_dialog_copy.mjs — the Re-enable dialog names the new rule
-   (red-before/green-after for the credential-kill reactivation). Run from the
-   repository root:
+/* test_reenable_dialog_copy.mjs — the status dialog copy matches the endpoint's
+   real contract (the admin enable only flips the active flag, so a restored
+   member signs in again with their password; the disable revokes access and
+   sessions). Run from the repository root:
        node test_reenable_dialog_copy.mjs
    Drives the real admin accounts render (admin.js onEnter) and the real
-   Re-enable click path against the DOM stub, with /api/admin/users answered
-   and the other panels failing, and asserts:
-     1. the Re-enable dialog offers the new copy: the old password is
-        invalidated and sign-in needs a fresh reset link — the old sentence
-        ("can sign in again") must be gone;
+   click paths against the DOM stub, with /api/admin/users answered and the
+   other panels failing, and asserts:
+     1. the Re-enable dialog keeps its restoration promise ("can sign in
+        again under current permissions") — a copy that demands a password
+        reset, or claims a credential kill, contradicts the endpoint;
      2. cancelling the dialog calls no /status endpoint;
-     3. the Disable side of the same dialog keeps its revoke copy.
+     3. the Disable dialog keeps its revoke copy.
    Uses node: builtins only; never talks to the network. */
 import assert from "node:assert/strict";
 
@@ -94,7 +95,8 @@ const cancel = async () => { click(sel("#cfCancel")); await settle(); };
 
 S.me = { user: { email: "admin@clipshelf.test", is_app_admin: true } };
 
-/* ---------- the accounts panel renders and the dialog carries the new rule ---------- */
+/* ---------- the accounts panel renders and the enable dialog promises a
+   fresh sign-in, matching the endpoint's active-flag-only write ---------- */
 setView("admin");
 await settle();
 const reenable = find(n => n.tagName === "BUTTON" && n.textContent === "Re-enable");
@@ -104,16 +106,16 @@ await settle();
 assert.equal(sel("#cfHead").textContent, "Re-enable old@clipshelf.test?");
 const shown = sel("#cfText").textContent;
 assert.ok(
-  shown.includes("The old password is invalidated"),
-  "the dialog states the credential kill: " + shown,
+  shown.includes("can sign in again under current permissions"),
+  "the dialog keeps the restoration promise: " + shown,
 );
 assert.ok(
-  shown.includes("sign-in needs a fresh reset link"),
-  "the dialog points at the recovery reset: " + shown,
+  shown.includes("Previously revoked sessions stay revoked"),
+  "the dialog keeps the session-revocation note: " + shown,
 );
 assert.ok(
-  !shown.includes("can sign in again"),
-  "the old restoration promise must be gone: " + shown,
+  !shown.includes("password is invalidated"),
+  "the enable must not claim a credential kill the endpoint does not do: " + shown,
 );
 
 /* ---------- cancelling the dialog touches no status endpoint ---------- */

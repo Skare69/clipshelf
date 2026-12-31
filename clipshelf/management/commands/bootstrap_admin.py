@@ -1,8 +1,12 @@
 """Operator-only bootstrap of the first application administrator."""
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
 from django.core.management.base import BaseCommand, CommandError
 from django.core.validators import EmailValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.db.models import F
 
 from allauth.account.models import EmailAddress
 
@@ -25,14 +29,25 @@ class Command(BaseCommand):
             EmailValidator()(email)
         except DjangoValidationError as exc:
             raise CommandError(f"invalid email: {exc}")
-        user, created = accounts.create_admin(email, verified=settings.DEBUG)
-        if not user.is_active:
-            # A disabled account often has a compromised password: kill the
-            # old credential and its sessions BEFORE re-enabling, so nothing
-            # grants access until the single-use reset below completes.
-            user.set_password(None)
-            user.is_active = True
-            user.save(update_fields=["password", "session_version", "is_active"])
+        # One atomic transition: promote, and reactivate a disabled account
+        # with a guarded UPDATE. The WHERE clause makes the write a
+        # compare-and-set: a second recovery that already reactivated the
+        # account and set a fresh password matches no row, so this slower one
+        # can neither erase that password nor rewind the revocation counter
+        # (F() reads the current value server-side).
+        with transaction.atomic():
+            user, created = accounts.create_admin(email, verified=settings.DEBUG)
+            reactivated = (
+                get_user_model().objects.filter(pk=user.pk, is_active=False).update(
+                    is_active=True,
+                    password=make_password(None),
+                    session_version=F("session_version") + 1,
+                )
+            )
+        # The reset token hashes the stored password: re-read the row so the
+        # link below is made from the post-transition state.
+        user.refresh_from_db()
+        if reactivated:
             self.stdout.write(self.style.WARNING(
                 f"{email} was disabled; set its password unusable and enabled "
                 f"it. Sign-in needs the single-use link below."))

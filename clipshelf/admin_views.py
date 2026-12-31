@@ -115,8 +115,7 @@ def _target_or_404(user_id):
 @admin_endpoint("POST")
 def user_status(request, user, user_id):
     """Reversible disable/enable. Disabling revokes existing sessions; later
-    re-enabling never revives revoked sessions or the old password: the
-    credential dies at re-enable, so sign-in needs a fresh reset link."""
+    re-enabling never revives revoked sessions."""
     body = json_body(request)
     _require_reauth(request, body)
     active = body.get("active")
@@ -149,13 +148,8 @@ def user_status(request, user, user_id):
                 expires_at__gt=timezone.now(),
             ).update(expires_at=timezone.now())
         elif active and not target.is_active:
-            # Same reactivation rule as bootstrap_admin: a disabled account's
-            # password is presumed compromised, so re-enabling never revives
-            # it. The bump rides set_password; sessions stay revoked and the
-            # credential dies, so sign-in needs a fresh reset (user_recover).
-            target.set_password(None)
             target.is_active = True
-            target.save(update_fields=["password", "session_version", "is_active"])
+            target.save(update_fields=["is_active"])
     target.refresh_from_db()
     return JsonResponse({"user": _user_dict(target, _verified_ids([target]))})
 
