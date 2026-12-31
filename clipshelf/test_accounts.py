@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -1707,6 +1708,20 @@ class MailBackendLeakTests(TestCase):
         self.assertNotIn("/password/reset/key/", stdout)
         self.assertNotIn("/password/reset/key/", stderr)
         self.assertEqual(len(mail.outbox), 0)
+
+
+class _DepthStdout(StringIO):
+    """Records the active atomic-block depth at the moment each write lands,
+    so the test can require every report line to be emitted inside the
+    command's own transaction."""
+
+    def __init__(self):
+        super().__init__()
+        self.depths = []
+
+    def write(self, text):
+        self.depths.append(len(connection.atomic_blocks))
+        return super().write(text)
 class BootstrapAdminRecoveryTests(AccountTestCase):
     """bootstrap_admin is the documented lockout recovery: it prints a
     single-use reset link for an administrator with a verified address,
@@ -1769,13 +1784,15 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
         self.assertEqual(probe.status_code, 200)
 
     def test_disabled_account_changes_nothing_and_stops(self):
-        # The command never re-enables: a disabled administrator is refused
-        # before any write, so the row keeps its credential and its
-        # revocation counter, and nothing is reported for a locked account.
-        self.admin.is_active = False
-        self.admin.save(update_fields=["is_active"])
+        # The command never re-enables and never promotes a locked row: a
+        # disabled MEMBER must not gain the administrator role from a
+        # recovery run for the address. The row keeps its role, its
+        # credential and its revocation counter, and nothing is reported.
+        member = make_user("locked@clipshelf.test")
+        member.is_active = False
+        member.save(update_fields=["is_active"])
         before = (
-            get_user_model().objects.filter(pk=self.admin.pk)
+            get_user_model().objects.filter(pk=member.pk)
             .values_list("session_version", flat=True)
             .first()
         )
@@ -1783,38 +1800,42 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
         with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
             with self.assertRaises(CommandError) as ctx:
                 call_command(
-                    "bootstrap_admin", "--email", "admin@clipshelf.test",
+                    "bootstrap_admin", "--email", "locked@clipshelf.test",
                     stdout=out,
                 )
         self.assertIn(
             "another administrator must enable the account", str(ctx.exception)
         )
         self.assertEqual(out.getvalue(), "")
-        self.admin.refresh_from_db()
-        self.assertFalse(self.admin.is_active)
-        self.assertTrue(self.admin.check_password(PASSWORD))
-        self.assertEqual(self.admin.session_version, before)
+        member.refresh_from_db()
+        self.assertFalse(member.is_active)
+        # The promotion must not have reached the row before the refusal:
+        # these fail if the command relied on a guard after create_admin.
+        self.assertFalse(member.is_app_admin)
+        self.assertFalse(member.is_staff)
+        self.assertTrue(member.check_password(PASSWORD))
+        self.assertEqual(member.session_version, before)
         self.assertNotIn("admin ready", out.getvalue())
 
     def test_disable_landing_mid_command_aborts_the_report(self):
-        # Another administrator can disable the account while this command
-        # runs: the disable is placed after the command's own promotion write
-        # has committed and before its final row read (inside the
-        # verified-address query, the last query before the report). The
-        # report must then end in an error, never in a token or a success
-        # line for a locked account.
+        # The disable lands after create_admin has returned and written, at
+        # the command's final row read. A guard that trusts the in-memory
+        # row instead of re-reading passes a stale active account, so this
+        # test fails it. Django's TestCase keeps one transaction open, so
+        # the write lands through the same connection; the placement after
+        # create_admin is the property under test.
         User = get_user_model()
-        real_filter = EmailAddress.objects.filter
+        real_refresh = User.refresh_from_db
 
-        def disabling_filter(*args, **kwargs):
-            User.objects.filter(pk=self.admin.pk).update(
+        def disabling_refresh(self_user, *args, **kwargs):
+            User.objects.filter(pk=self_user.pk).update(
                 is_active=False, session_version=F("session_version") + 1
             )
-            return real_filter(*args, **kwargs)
+            return real_refresh(self_user, *args, **kwargs)
 
         out = StringIO()
         with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
-            with patch.object(EmailAddress.objects, "filter", disabling_filter):
+            with patch.object(User, "refresh_from_db", disabling_refresh):
                 with self.assertRaises(CommandError) as ctx:
                     call_command(
                         "bootstrap_admin", "--email", "admin@clipshelf.test",
@@ -1824,9 +1845,76 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
             "another administrator must enable the account", str(ctx.exception)
         )
         self.assertEqual(out.getvalue(), "")
-        self.admin.refresh_from_db()
-        self.assertFalse(self.admin.is_active)
         self.assertNotIn("admin ready", out.getvalue())
+
+    def test_token_is_made_from_the_current_stored_password(self):
+        # A password change that lands after the command read the row must
+        # not leave the printed link already invalid: the token hashes the
+        # row as it stands at the command's final read.
+        User = get_user_model()
+        changed = "changed staple 48!"
+        real_refresh = User.refresh_from_db
+
+        def changing_refresh(self_user, *args, **kwargs):
+            User.objects.filter(pk=self_user.pk).update(
+                password=make_password(changed),
+                session_version=F("session_version") + 1,
+            )
+            return real_refresh(self_user, *args, **kwargs)
+
+        out = StringIO()
+        with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
+            with patch.object(User, "refresh_from_db", changing_refresh):
+                call_command(
+                    "bootstrap_admin", "--email", "admin@clipshelf.test",
+                    stdout=out,
+                )
+        text = out.getvalue()
+        match = re.search(r"\S*/accounts/password/reset/key/\S+", text)
+        self.assertIsNotNone(match, text)
+        response = self.client.get(urlsplit(match.group(0)).path, follow=True)
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post(
+            response.request["PATH_INFO"],
+            {"password1": self.NEW_PASSWORD, "password2": self.NEW_PASSWORD},
+        )
+        self.admin.refresh_from_db()
+        # The reset completed, so the printed token matched the password
+        # that the racing change stored: the link was not already invalid.
+        self.assertTrue(self.admin.check_password(self.NEW_PASSWORD))
+
+    def test_debug_prints_no_reset_link(self):
+        # Debug mode suppresses the framework link, as the base command did
+        # before this change; production recovery runs with DEBUG off.
+        out = StringIO()
+        with override_settings(DEBUG=True, CLIPSHELF_ORIGIN=""):
+            call_command(
+                "bootstrap_admin", "--email", "admin@clipshelf.test", stdout=out
+            )
+        text = out.getvalue()
+        self.assertIn("admin ready", text)
+        self.assertNotIn("/accounts/password/reset/key/", text)
+
+    def test_report_is_emitted_inside_the_row_lock(self):
+        # Every report line must be written inside the command's own
+        # transaction: under the database's IMMEDIATE transaction mode the
+        # write lock is held from its start to its commit, so a concurrent
+        # disable cannot commit between the final row read and the printed
+        # lines. Django's TestCase already holds one atomic block, so the
+        # command must add exactly one on top while it prints.
+        baseline = len(connection.atomic_blocks)
+        probe = _DepthStdout()
+        with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
+            call_command(
+                "bootstrap_admin", "--email", "admin@clipshelf.test", stdout=probe
+            )
+        self.assertTrue(probe.depths)
+        for depth in probe.depths:
+            self.assertEqual(
+                depth,
+                baseline + 1,
+                "a report line was written outside the command's transaction",
+            )
 
     def test_no_origin_prints_a_path_only_link(self):
         out = self._run(CLIPSHELF_ORIGIN="")
