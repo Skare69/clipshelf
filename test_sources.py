@@ -261,7 +261,7 @@ def test_fetch_hop_failures_become_network_errors():
             net.fetch_public("http://example.com/media.jpg")
             raise AssertionError("truncated chunked body accepted")
         except net.NetworkError as exc:
-            assert "example.com" in str(exc), str(exc)
+            assert "malformed response" in str(exc), str(exc)
         assert fake.connected == [PUBLIC]
     finally:
         net.socket = original
@@ -323,45 +323,80 @@ def test_byte_cap_callback_stays_value_error():
     print("byte cap callback ok")
 
 
-def test_idn_deviation_host_refused():
-    # The stdlib IDNA 2003 codec maps ß→ss and ς→σ (UTS #46 deviations kept
-    # distinct by nontransitional processing): encoding such a host would
-    # fetch a different host than the URL names. Refuse instead (CLIP-386
-    # send-back: both sigma spellings encoded to the same punycode label).
-    sigma = "δόκιμοςς.example"
-    folded = "δόκιμοςσ.example".encode("idna").decode("ascii")
-    assert sigma.encode("idna") == folded.encode("ascii")   # the fold is real
-    fake, original = patched({folded: [PUBLIC]}, [http(body=b"ok")])
+def test_cap_callable_own_value_error_propagates():
+    # The cap callable is caller code: its own ValueError must reach the
+    # caller unchanged; only the response reads and urljoin convert hop
+    # failures to NetworkError (CLIP-386 send-back: the typed cap error only
+    # covered the cap check's own raise, and the blanket hop converter still
+    # swallowed this one).
+    def bad_cap(ctype):
+        raise ValueError("cap callback exploded")
+
+    fake, original = patched({"example.com": [PUBLIC]}, [http(body=b"ok")])
     try:
         try:
-            net.fetch_public(f"http://{sigma}/")
-            raise AssertionError(f"deviation host folded to {folded}")
-        except net.NetworkError as exc:
-            assert "ς" in str(exc), str(exc)
-        assert fake.connected == []
+            net.fetch_public("http://example.com/", max_bytes=bad_cap)
+            raise AssertionError("callback error swallowed")
+        except ValueError as exc:
+            assert "cap callback exploded" in str(exc), str(exc)
+        assert fake.closed == [PUBLIC], fake.closed   # cleanup still runs
     finally:
         net.socket = original
-    print("idn deviation refused ok")
+    print("cap callback error propagates ok")
 
 
-def test_resolver_refuses_lossy_idn_host():
-    # The raw-host resolver seam (proxy CONNECT) must apply the same mapping
-    # check: the fake resolver knows the raw spelling, so only the mapping
-    # guard can stop the resolution. U+1806 is deleted by the IDNA 2003
-    # mapping but absent from the old pinned deviation set, so this failed
-    # until the mapping check ran here (CLIP-386 send-back: the old resolver
-    # assert passed vacuously on a host the fake DNS could not resolve).
-    fake, original = patched({"a\u1806b.example": [PUBLIC]}, [])
+def test_cherokee_host_matches_resolver_codec():
+    # A Cherokee capital-letter host (U+13A0): the wire name must be exactly
+    # the IDNA codec's mapping of the URL host — the same name Python's own
+    # resolver uses. UTS #46 keeps U+13A0 while the codec (and str.lower
+    # before it) fold it to U+AB70; the approved bar is resolver equivalence,
+    # so no local mapping may diverge from the codec here (CLIP-386
+    # send-back: the removed guard changed the host before checking it).
+    mapped = "Ꭰ.example".encode("idna").decode("ascii")
+    fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
     try:
-        try:
-            net.resolve_public("a\u1806b.example", 80)
-            raise AssertionError("deleted-character host resolved")
-        except net.NetworkError as exc:
-            assert "IDNA 2003" in str(exc), str(exc)
-        assert fake.queried == [], fake.queried   # refused before any lookup
+        out = net.fetch_public("http://Ꭰ.example/")
+        assert b"Host: " + mapped.encode("ascii") in fake.sent[0], fake.sent[0]
+        assert fake.queried == [mapped], fake.queried
     finally:
         net.socket = original
-    print("resolver refuses lossy idn host ok")
+    print("cherokee host matches resolver codec ok")
+
+
+def test_idn_ideographic_dot_is_label_separator():
+    # U+3002 IDEOGRAPHIC FULL STOP is a label separator to the IDNA codec
+    # (like U+FF0E and U+FF61): a host spelled with it must resolve and send
+    # the Host header of the separated labels, one of them pure right-to-left
+    # (CLIP-386 send-back: the old label-by-ASCII-dot check ran the codec's
+    # nameprep over the mixed-direction whole string and refused the host).
+    host = "עברית。example"
+    mapped = host.encode("idna").decode("ascii")
+    fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
+    try:
+        out = net.fetch_public(f"http://{host}/page")
+        assert b"Host: " + mapped.encode("ascii") in fake.sent[0], fake.sent[0]
+        assert fake.queried == [mapped], fake.queried
+    finally:
+        net.socket = original
+    print("ideographic dot label separator ok")
+
+
+def test_math_alphanumeric_host_maps_via_codec():
+    # U+1D400 (mathematical bold capital A) has no lowercase pairing, so
+    # str.lower keeps it while the codec's case fold maps it to plain "a":
+    # UTS #46 maps the host to a.example and the fetch must succeed with
+    # that Host header (CLIP-386 send-back: the nameprep-vs-NFKC check
+    # rejected the case-fold delta).
+    mapped = "𝐀.example".encode("idna").decode("ascii")
+    assert mapped == "a.example"
+    fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
+    try:
+        out = net.fetch_public("http://𝐀.example/")
+        assert b"Host: a.example" in fake.sent[0], fake.sent[0]
+        assert fake.queried == ["a.example"], fake.queried
+    finally:
+        net.socket = original
+    print("math alphanumeric host ok")
 
 
 def test_byte_cap_error_closes_connection():
@@ -383,11 +418,11 @@ def test_byte_cap_error_closes_connection():
 
 
 def test_capital_sigma_host_maps_to_sigma():
-    # urlsplit lowercases the host with Python's final-sigma rule: word-final
-    # Σ becomes ς, and σ/ς encode to the same punycode label. UTS #46 maps
-    # Σ to σ, so the capital-sigma host is valid and must fetch with the σ
-    # Host header (CLIP-386 send-back: the lowercase ran before the mapping
-    # check and refused the valid host).
+    # urlsplit lowercases the host with Python's final-sigma rule (word-final
+    # Σ becomes ς) and the IDNA codec folds ς and σ to the same punycode
+    # label — the same mapping Python's resolver applies. UTS #46 maps Σ to
+    # σ, so the wire form is the σ spelling either way: the capital-sigma
+    # host is valid and must fetch with the σ Host header.
     cap_host = "ΟΣ-1.example"
     assert urllib.parse.urlsplit(f"http://{cap_host}/").hostname != \
         "".join(ch.lower() for ch in cap_host)      # the lossy lower is real
@@ -400,25 +435,6 @@ def test_capital_sigma_host_maps_to_sigma():
     finally:
         net.socket = original
     print("capital sigma maps to sigma ok")
-
-
-def test_nameprep_deleted_character_refused():
-    # U+1806 MONGOLIAN TODO SOFT HYPHEN: the IDNA 2003 mapping deletes it
-    # while UTS #46 rejects the character — encoding such a host would
-    # silently fetch the host the deletion lands on (ab.example here), so
-    # the host must be refused (CLIP-386 send-back: the pinned deviation
-    # set missed it).
-    fake, original = patched({"ab.example": [PUBLIC]}, [http(body=b"ok")])
-    try:
-        try:
-            net.fetch_public("http://a\u1806b.example/")
-            raise AssertionError("deleted-character host accepted")
-        except net.NetworkError as exc:
-            assert "IDNA 2003" in str(exc), str(exc)
-        assert fake.connected == []
-    finally:
-        net.socket = original
-    print("nameprep deleted character refused ok")
 
 
 def test_bounded_read_stops_after_compressed_member():
@@ -5803,11 +5819,12 @@ def test():
     print("redirect/bounds ok")
     test_fetch_hop_failures_become_network_errors()
     test_byte_cap_callback_stays_value_error()
-    test_idn_deviation_host_refused()
-    test_resolver_refuses_lossy_idn_host()
     test_byte_cap_error_closes_connection()
+    test_cap_callable_own_value_error_propagates()
     test_capital_sigma_host_maps_to_sigma()
-    test_nameprep_deleted_character_refused()
+    test_cherokee_host_matches_resolver_codec()
+    test_idn_ideographic_dot_is_label_separator()
+    test_math_alphanumeric_host_maps_via_codec()
     test_non_ascii_path_percent_encoded()
     print("non-ascii path ok")
     test_deadline_bounded_reads()

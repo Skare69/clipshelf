@@ -16,7 +16,6 @@ trust path: open_trusted() reuses the deadline transport without the
 public-destination policy, and refuses every redirect before a body read.
 """
 import contextlib
-import encodings.idna
 import functools
 import http.client
 import io
@@ -28,7 +27,6 @@ import socketserver
 import ssl
 import threading
 import time
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -128,13 +126,12 @@ def resolve_public(host, port, deadline=None):
     """
     if deadline is not None and deadline - time.monotonic() <= 0:
         raise NetworkError("fetch exceeded time bound")
-    mapped = _map_idna_host(host)
     try:
         if deadline is None:
-            infos = socket.getaddrinfo(mapped, port, 0, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
         else:
             infos = _resolve_threaded(
-                functools.partial(socket.getaddrinfo, mapped, port, 0,
+                functools.partial(socket.getaddrinfo, host, port, 0,
                                   socket.SOCK_STREAM), deadline)
     except socket.gaierror as exc:
         raise NetworkError(f"cannot resolve {host[:255]!r}: {exc}")
@@ -148,37 +145,6 @@ def resolve_public(host, port, deadline=None):
     if not out:
         raise NetworkError(f"no usable addresses for {host[:255]!r}")
     return out
-
-
-def _raw_host(netloc):
-    """Hostname from netloc, case preserved: urlsplit().hostname lowercases
-    with Python's final-sigma rule (word-final Σ becomes ς), which changes
-    the host before the mapping below can check it."""
-    host = netloc.rpartition("@")[2]
-    if host.startswith("["):
-        return host[1:host.find("]")] or host
-    return host.partition(":")[0]
-
-
-def _map_idna_host(raw):
-    """Case-map a host and refuse a lossy IDNA 2003 mapping; returns the
-    mapped (still-Unicode) host.
-
-    Per-character lower avoids Python's final-sigma rule (Σ must map to σ,
-    never ς). The IDNA 2003 codec (the same nameprep encode("idna") applies)
-    then maps some characters away that nontransitional processing keeps
-    valid and distinct — deletions such as U+1806 or ZWNJ/ZWJ, folds such
-    as ς→σ, expansions such as ß→ss — and encoding one would silently fetch
-    a different host than the URL names. A label whose nameprep output is
-    not its plain NFKC form (the only change case folding and NFKC should
-    contribute here) is refused instead."""
-    mapped = "".join(ch.lower() for ch in raw)
-    for label in mapped.split("."):
-        if encodings.idna.nameprep(label) != unicodedata.normalize("NFKC", label):
-            raise Refused(f"host {raw[:255]!r} contains a character the IDNA "
-                          "2003 codec maps away; refusing it rather than "
-                          "fetch a different host")
-    return mapped
 
 
 def validate_url(url, deadline=None):
@@ -196,16 +162,17 @@ def validate_url(url, deadline=None):
         raise NetworkError(f"unsupported scheme {parts.scheme!r}")
     if parts.username or parts.password:
         raise Refused("URL credentials refused")
-    host = _raw_host(parts.netloc)
+    host = parts.hostname
     if not host:
         raise NetworkError("URL has no host")
     try:
         # http.client sends header bytes as latin-1/ascii: send punycode, and
         # refuse labels the IDNA codec rejects (empty or over 63 bytes) here,
         # so neither resolve_public nor the Host header leaks UnicodeError.
-        # _map_idna_host first refuses a lossy IDNA 2003 mapping; what it
-        # returns is what the URL names, so the encoding stays faithful.
-        host = _map_idna_host(host).encode("idna").decode("ascii")
+        # One mapping with the idna codec — the same codec the resolver
+        # applies — so the name resolved, connected to, and sent as Host is
+        # one and the same on every path.
+        host = host.encode("idna").decode("ascii")
     except UnicodeError as exc:
         raise NetworkError(f"bad host {host[:255]!r}: {exc}")
     default = 443 if parts.scheme == "https" else 80
@@ -332,6 +299,12 @@ def _bounded_read(resp, encoding, max_bytes, deadline):
             raise NetworkError("fetch exceeded time bound") from exc
         except OSError as exc:
             raise NetworkError(f"connection lost mid-body: {exc}") from exc
+        except (http.client.HTTPException, ValueError) as exc:
+            # the read seam: a chunked body that stops early raises
+            # IncompleteRead, and garbled chunk framing raises ValueError —
+            # neither is OSError, and both are response data, not caller
+            # input (CLIP-386)
+            raise NetworkError(f"malformed response body: {exc}") from exc
 
     try:
         while True:
@@ -371,18 +344,12 @@ def _media_type(content_type):
     return (content_type or "").split(";")[0].strip().lower()
 
 
-class _BadByteCap(ValueError):
-    """Caller-input error: the byte cap is invalid. Typed so fetch_public's
-    hop converter re-raises it instead of reclassifying it as a malformed
-    response, while the connection cleanup still runs."""
-
-
 def _byte_cap(max_bytes, ctype):
     """Resolved per-hop size bound; a callable cap sees the content type."""
     if callable(max_bytes):
         max_bytes = max_bytes(_media_type(ctype))
     if not isinstance(max_bytes, int) or max_bytes <= 0:
-        raise _BadByteCap("max_bytes must be a positive int")
+        raise ValueError("max_bytes must be a positive int")
     return max_bytes
 
 
@@ -407,16 +374,19 @@ def fetch_public(url, max_bytes=DEFAULT_MAX_BYTES, timeout=DEFAULT_TIMEOUT,
         conn, resp = _open_pinned(scheme, host, port, path, infos, user_agent, deadline)
         try:
             status = resp.status
-            # The byte-cap callable is caller input, not response data: its
-            # typed error re-raises below instead of being reclassified, but
-            # inside this try, so the finally still closes the connection.
             cap = _byte_cap(max_bytes, resp.headers.get("Content-Type"))
             if status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
                 _bounded_read(resp, None, min(1 << 20, cap), deadline)
                 if not location:
                     raise NetworkError(f"redirect from {host[:255]} without location")
-                current = urllib.parse.urljoin(current, location)
+                try:
+                    current = urllib.parse.urljoin(current, location)
+                except ValueError as exc:
+                    # a Location the URL parser refuses is response data,
+                    # not caller input (CLIP-386)
+                    raise NetworkError(f"malformed redirect location from "
+                                       f"{host[:255]}: {str(exc)[:200]}") from exc
                 continue
             if not 200 <= status < 300:
                 _bounded_read(resp, None, 1 << 20, deadline)
@@ -425,15 +395,6 @@ def fetch_public(url, max_bytes=DEFAULT_MAX_BYTES, timeout=DEFAULT_TIMEOUT,
                                  cap, deadline)
             return {"url": current, "body": body,
                     "content_type": _media_type(resp.headers.get("Content-Type"))}
-        except _BadByteCap:
-            raise
-        except (http.client.HTTPException, ValueError) as exc:
-            # A hop can fail outside OSError: a chunked body that stops early
-            # raises IncompleteRead, and urljoin refuses a malformed redirect
-            # Location with ValueError. Callers handle NetworkError; a leaked
-            # hop error would abort a whole import batch (CLIP-386).
-            raise NetworkError(f"malformed response from {host[:255]}: "
-                               f"{str(exc)[:200]}") from exc
         finally:
             conn.close()
     raise NetworkError(f"more than {MAX_REDIRECTS} redirects")
