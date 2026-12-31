@@ -4103,7 +4103,10 @@ class EntryApiTests(ApiTestCase):
         # a seeded stdlib loop with no new dependency. The matched term must
         # reach the snippet whole and the window must stay within the
         # 240-char cap. The containment assertion folds sigma on both sides,
-        # the same fold the matcher applies to hay and query. The HTTP loop
+        # the same fold the matcher applies to hay and query; the fold is
+        # required because str.lower() applies the conditional Final_Sigma
+        # rule, so a term's lowering depends on its surrounding text, and
+        # only the fold makes the comparison context-free. The HTTP loop
         # keeps spaces out of q, because the route splits q on whitespace
         # and a multi-term query only windows its earliest matched term;
         # the phrase loop at the end passes the whole term, spaces included,
@@ -4113,6 +4116,18 @@ class EntryApiTests(ApiTestCase):
         alphabet = string.ascii_letters + string.digits + "İΣς"
         rng = random.Random(20261231)
         alice = self._login(self.alice)
+
+        def fold(s):
+            # one definition for the whole harness: the phrase preprocessing
+            # and every containment assertion share it, so the oracle cannot
+            # drift from the normalization it states
+            return s.lower().replace("ς", "σ")
+
+        # the harness fold must agree with the matcher's own hay fold; if
+        # either normalization drifts, this fails before any case below
+        # could assert the wrong relation (CLIP-408 send-back 2)
+        self.assertIsNotNone(
+            views._match_snippet({"text": "AςΣx"}, [fold("AςΣ")]))
 
         def one_case(label, text, term, expect=None):
             entry, _ = self._contribute(
@@ -4135,8 +4150,8 @@ class EntryApiTests(ApiTestCase):
                 self.assertEqual(snippet["text"], expect, context)
             self.assertLessEqual(len(snippet["text"]), 240, context)
             self.assertIn(
-                term.lower().replace("ς", "σ"),
-                snippet["text"].lower().replace("ς", "σ"),
+                fold(term),
+                fold(snippet["text"]),
                 context,
             )
 
@@ -4159,33 +4174,37 @@ class EntryApiTests(ApiTestCase):
         # window whole; lowered window positions cut its head off instead
         # (the pre-CLIP-392 defect the sabotage check below reintroduces)
         one_case("probe-4", "x" * 10 + "İ" + "a" * 239 + "x" * 5, "İ" + "a" * 239)
-        # minimal sigma-variant counterexample for the folded assertion: the
-        # matcher folds sigma on both sides, so q='AΣ' legitimately snippets
-        # the 'Aς' span; the literal lowercase check would fail there, since
-        # 'aσ' is not in 'aςb'. Recorded so the fold stays justified.
+        # sigma counterexamples for the folded assertion. str.lower() folds
+        # a word-final Sigma to the final form, so q='AΣ'.lower() is 'aς',
+        # while 'AΣB'.lower() is 'aσb': the literal lowercase check fails on
+        # the correct snippet ('aς' is not in 'aσb'). The matcher folds
+        # sigma on both sides, so the folded assertion passes; recorded in
+        # both directions so the fold stays justified.
+        one_case("sigma-verbatim", "AΣB", "AΣ", "AΣB")
         one_case("sigma-variant", "AςB", "AΣ", "AςB")
 
-        for case in range(150):
+        random_cases = 0
+        for case in range(75):
             text = seeded_text(rng)
             term = "".join(
                 rng.choice(alphabet) for _ in range(rng.randrange(1, 241)))
             pos = rng.randrange(len(text) + 1)
             one_case(f"seeded-{case}", text[:pos] + term + text[pos:], term)
+            random_cases += 1
         # The route splits q on whitespace, but _match_snippet accepts a
         # phrase as one term; the phrase contract runs against the function
         # directly with the same oracle and a space-carrying term alphabet.
         # The caller lowers and folds the terms before the call, as
         # _entry_filters does.
         def phrase_case(label, text, term):
-            snippet = views._match_snippet(
-                {"text": text}, [term.lower().replace("ς", "σ")])
+            snippet = views._match_snippet({"text": text}, [fold(term)])
             context = f"seed 20261231 phrase case {label}: term={term!r} text={text!r}"
             self.assertIsNotNone(snippet, f"no snippet; {context}")
             self.assertEqual(snippet["field"], "text", context)
             self.assertLessEqual(len(snippet["text"]), 240, context)
             self.assertIn(
-                term.lower().replace("ς", "σ"),
-                snippet["text"].lower().replace("ς", "σ"),
+                fold(term),
+                fold(snippet["text"]),
                 context,
             )
 
@@ -4197,12 +4216,17 @@ class EntryApiTests(ApiTestCase):
                     "x" * 10 + "İ" + "a" * 115 + " " + "b" * 123 + "x" * 5,
                     "İ" + "a" * 115 + " " + "b" * 123)
 
-        for case in range(150):
+        for case in range(75):
             text = seeded_text(rng)
             term = "".join(
                 rng.choice(alphabet + " ") for _ in range(rng.randrange(1, 241)))
             pos = rng.randrange(len(text) + 1)
             phrase_case(f"phrase-{case}", text[:pos] + term + text[pos:], term)
+            random_cases += 1
+        # the card budgets about 150 random cases for the whole property;
+        # this fails if a loop grows the run past the budget (CLIP-408
+        # send-back 2, case-budget)
+        self.assertEqual(random_cases, 150)
 
     def test_interpretation_summary_describes_the_link(self):
         entry, job = self._contribute(self.alice, self.alice_personal)
