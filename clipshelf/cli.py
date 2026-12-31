@@ -144,16 +144,19 @@ def _forwarded_scheme_app(application):
             for name in _FORWARDED_HEADERS:
                 if name not in ("HTTP_X_FORWARDED_PROTO", "HTTP_X_FORWARDED_FOR"):
                     environ.pop(name, None)
-            # Waitress honored this header and normalized only its own
-            # wsgi.url_scheme verdict; the raw value keeps the proxy's case
-            # ("HTTPS" stays "HTTPS"). Django's SECURE_PROXY_SSL_HEADER
-            # compares the raw value with "https" exactly, so the raw value
-            # would read as plain http and redirect the request to itself.
-            # Store the scheme waitress computed instead of the raw value.
+            # Waitress honored these two headers and resolved them into
+            # wsgi.url_scheme and REMOTE_ADDR before this wrapper ran; the
+            # raw values keep the proxy's own case and spelling ("HTTPS"
+            # stays "HTTPS"), and Django's SECURE_PROXY_SSL_HEADER compares
+            # the raw value with "https" exactly. The wrapper therefore keeps
+            # no raw forwarded value at all: both Django-facing headers are
+            # rewritten from waitress's verdict, so a disagreement is not
+            # possible. wsgi.url_scheme is mandatory in a WSGI environ
+            # (PEP 3333), so the verdict lookup is a strict one.
             if "HTTP_X_FORWARDED_PROTO" in environ:
-                environ["HTTP_X_FORWARDED_PROTO"] = environ.get(
-                    "wsgi.url_scheme", environ["HTTP_X_FORWARDED_PROTO"]
-                ).lower()
+                environ["HTTP_X_FORWARDED_PROTO"] = environ["wsgi.url_scheme"]
+            if "HTTP_X_FORWARDED_FOR" in environ:
+                environ["HTTP_X_FORWARDED_FOR"] = environ["REMOTE_ADDR"]
         else:
             if (
                 environ.get("HTTP_X_FORWARDED_PROTO", "").lower() == "https"

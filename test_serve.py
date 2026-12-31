@@ -125,9 +125,15 @@ class ForwardedSchemeAppTest(SimpleTestCase):
             "HTTP_X_FORWARDED_PROTO": proto,
             "HTTP_X_FORWARDED_FOR": "192.0.2.9",
             "HTTP_FORWARDED": "for=192.0.2.9",
+            # wsgi.url_scheme is mandatory in a WSGI environ (PEP 3333). The
+            # fixture derives it the way waitress does: from the trusted
+            # peer's X-Forwarded-Proto, case-insensitively. Waitress honors
+            # that header from the trusted peer only, so any other peer
+            # arrives with the plain-http scheme no matter what it announces.
+            "wsgi.url_scheme": scheme or (
+                "https" if proto.lower() == "https" and peer == trusted else "http"
+            ),
         }
-        if scheme:
-            environ["wsgi.url_scheme"] = scheme
         guard = cli._forwarded_scheme_app(app)
         with override_settings(
             CLIPSHELF_TRUSTED_PROXY=trusted, SECURE_SSL_REDIRECT=redirect
@@ -142,10 +148,12 @@ class ForwardedSchemeAppTest(SimpleTestCase):
 
     def test_trusted_peer_keeps_proto_and_forwarded_for(self):
         seen = self._run_guard(peer="10.0.0.1", trusted="10.0.0.1")
-        # waitress already set the scheme and REMOTE_ADDR from these two; the
-        # guard must not undo the client address the budgets key on.
+        # waitress already set the scheme and REMOTE_ADDR from these two. The
+        # guard stores waitress's verdict in both Django-facing headers, so
+        # the per-address budgets keep keying on REMOTE_ADDR and the header
+        # can never disagree with it.
         self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], "https")
-        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], "192.0.2.9")
+        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], seen["REMOTE_ADDR"])
         self.assertNotIn("HTTP_FORWARDED", seen)
 
     def test_untrusted_peer_loses_every_forwarded_header(self):
@@ -171,9 +179,24 @@ class ForwardedSchemeAppTest(SimpleTestCase):
             peer="203.0.113.7", trusted="127.0.0.1", scheme="https"
         )
         self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], "https")
-        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], "192.0.2.9")
+        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], seen["REMOTE_ADDR"])
         self.assertNotIn("HTTP_FORWARDED", seen)
         self.assertNotIn("203.0.113.7", cli._warned_untrusted_peers)
+
+    def test_forwarded_headers_carry_the_waitress_verdict_only(self):
+        # The class fix behind the earlier loop and case bugs: no raw
+        # forwarded value survives a disagreement with waitress's verdict.
+        # Both Django-facing headers are rewritten from the scheme and the
+        # client address waitress resolved, so a case-shifted "HTTPS" and a
+        # stale raw client address cannot reach Django, and the guard has no
+        # fallback that accepts the raw value when the scheme is absent.
+        cli._warned_untrusted_peers.clear()
+        self.addCleanup(cli._warned_untrusted_peers.clear)
+        seen = self._run_guard(
+            peer="203.0.113.7", trusted="127.0.0.1", scheme="https", proto="HTTPS"
+        )
+        self.assertEqual(seen["HTTP_X_FORWARDED_PROTO"], seen["wsgi.url_scheme"])
+        self.assertEqual(seen["HTTP_X_FORWARDED_FOR"], seen["REMOTE_ADDR"])
 
     def test_trusted_branch_normalizes_a_case_shifted_proto(self):
         # Django compares the raw header with "https" exactly, and waitress
