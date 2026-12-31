@@ -305,6 +305,49 @@ def test_fetch_hop_failures_become_network_errors():
     print("hop failures ok")
 
 
+def test_byte_cap_callback_stays_value_error():
+    # A callable cap is caller input, not response data: its ValueError must
+    # propagate unchanged, never reclassify as a malformed response
+    # (CLIP-386 send-back: the hop converter swallowed it).
+    fake, original = patched({"example.com": [PUBLIC]}, [http(body=b"ok")])
+    try:
+        try:
+            net.fetch_public("http://example.com/", max_bytes=lambda ctype: 0)
+            raise AssertionError("zero byte cap accepted")
+        except ValueError as exc:
+            assert "positive int" in str(exc), str(exc)
+    finally:
+        net.socket = original
+    print("byte cap callback ok")
+
+
+def test_idn_deviation_host_refused():
+    # The stdlib IDNA 2003 codec maps ß→ss and ς→σ (UTS #46 deviations kept
+    # distinct by nontransitional processing): encoding such a host would
+    # fetch a different host than the URL names. Refuse instead (CLIP-386
+    # send-back: both sigma spellings encoded to the same punycode label).
+    sigma = "δόκιμοςς.example"
+    folded = "δόκιμοςσ.example".encode("idna").decode("ascii")
+    assert sigma.encode("idna") == folded.encode("ascii")   # the fold is real
+    fake, original = patched({folded: [PUBLIC]}, [http(body=b"ok")])
+    try:
+        try:
+            net.fetch_public(f"http://{sigma}/")
+            raise AssertionError(f"deviation host folded to {folded}")
+        except net.NetworkError as exc:
+            assert "ς" in str(exc), str(exc)
+        assert fake.connected == []
+        # the same refusal guards the raw-host resolver seam (proxy CONNECT)
+        try:
+            net.resolve_public("ς.example", 80)
+            raise AssertionError("deviation host resolved")
+        except net.NetworkError:
+            pass
+    finally:
+        net.socket = original
+    print("idn deviation refused ok")
+
+
 def test_bounded_read_stops_after_compressed_member():
     # CLIP-139: bytes past the end of the gzip member used to keep the loop
     # reading into dec.unused_data until end of input or the deadline; now
@@ -2569,6 +2612,34 @@ def test_post_transport_and_http_errors():
     finally:
         interp._urlopen = real_open
     print("post transport ok")
+
+
+def test_httperror_incomplete_read_body_degrades():
+    """A truncated chunked error body raises IncompleteRead from the HTTPError
+    body read; it must degrade to an empty body like the OSError case, never
+    leak (CLIP-386 send-back: only the OSError half was covered)."""
+    class CutErrorBody:
+        def read(self, n):
+            raise http_client.IncompleteRead(b"partial", 100)
+
+        def close(self):
+            pass
+
+    def err503_cut(req, timeout=None, deadline=None):
+        raise interp.urllib.error.HTTPError(req.full_url, 503, "busy",
+                                            Message(), CutErrorBody())
+
+    real_open = interp._urlopen
+    interp._urlopen = err503_cut
+    try:
+        try:
+            interp.post("http://h/v1", None, {}, 5)
+            raise AssertionError("truncated error body accepted")
+        except interp.InterpretationError as exc:
+            assert "503" in str(exc), str(exc)
+    finally:
+        interp._urlopen = real_open
+    print("httperror incomplete read ok")
 
 
 def test_response_read_bound():
@@ -5658,6 +5729,8 @@ def test():
     test_redirects_and_bounds()
     print("redirect/bounds ok")
     test_fetch_hop_failures_become_network_errors()
+    test_byte_cap_callback_stays_value_error()
+    test_idn_deviation_host_refused()
     test_non_ascii_path_percent_encoded()
     print("non-ascii path ok")
     test_deadline_bounded_reads()
@@ -5699,6 +5772,7 @@ def test():
     test_screening_policy().debug()
     test_screening_warning_projection()
     test_post_transport_and_http_errors()
+    test_httperror_incomplete_read_body_degrades()
     test_response_read_bound()
     test_request_deadline_bounded_read()
     test_llm_redirects_refused()

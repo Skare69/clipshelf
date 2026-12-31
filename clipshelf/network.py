@@ -126,6 +126,7 @@ def resolve_public(host, port, deadline=None):
     """
     if deadline is not None and deadline - time.monotonic() <= 0:
         raise NetworkError("fetch exceeded time bound")
+    _refuse_idna_deviation(host)
     try:
         if deadline is None:
             infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
@@ -147,6 +148,17 @@ def resolve_public(host, port, deadline=None):
     return out
 
 
+def _refuse_idna_deviation(host):
+    """ß, ς, ZWNJ, ZWJ (UTS #46 deviations): the stdlib IDNA 2003 codec maps
+    each away — ß→ss, ς→σ, ZWNJ/ZWJ removed — while nontransitional
+    processing keeps them valid and distinct. Encoding one would silently
+    fetch a different host than the URL names; refuse instead."""
+    if any(ch in "\u00df\u03c2\u200c\u200d" for ch in host):
+        raise Refused(f"host {host[:255]!r} contains a character the IDNA 2003 "
+                      "codec maps away; refusing it rather than fetch a "
+                      "different host")
+
+
 def validate_url(url, deadline=None):
     """Scheme/host/port/credential checks + validated pinned addresses.
 
@@ -165,6 +177,7 @@ def validate_url(url, deadline=None):
     host = parts.hostname
     if not host:
         raise NetworkError("URL has no host")
+    _refuse_idna_deviation(host)
     try:
         # http.client sends header bytes as latin-1/ascii: send punycode, and
         # refuse labels the IDNA codec rejects (empty or over 63 bytes) here,
@@ -363,9 +376,12 @@ def fetch_public(url, max_bytes=DEFAULT_MAX_BYTES, timeout=DEFAULT_TIMEOUT,
     for _hop in range(MAX_REDIRECTS + 1):
         scheme, host, port, path, infos = validate_url(current, deadline)
         conn, resp = _open_pinned(scheme, host, port, path, infos, user_agent, deadline)
+        # The byte-cap callable is caller input, not response data: keep its
+        # ValueError outside the hop converter below, which must only
+        # reclassify response and redirect failures.
+        cap = _byte_cap(max_bytes, resp.headers.get("Content-Type"))
         try:
             status = resp.status
-            cap = _byte_cap(max_bytes, resp.headers.get("Content-Type"))
             if status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
                 _bounded_read(resp, None, min(1 << 20, cap), deadline)

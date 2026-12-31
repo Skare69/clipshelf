@@ -199,9 +199,9 @@ def _request(method, url, key, payload, timeout):
         with _urlopen(req, timeout=timeout, deadline=deadline) as resp:
             raw = resp.read(LLM_RESPONSE_MAX + 1)
     except urllib.error.HTTPError as exc:
-        try:  # a stalled or reset error body must not skip the OSError
+        try:  # a stalled, reset, or cut-short error body must not skip the
             body = exc.read(4096)  # mapping below: degrade to an empty body
-        except OSError:
+        except (OSError, http.client.HTTPException):
             body = b""
         detail = _redact(body.decode(errors="replace"), key)[:300]
         if exc.code in (401, 403):
