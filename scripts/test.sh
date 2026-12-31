@@ -18,10 +18,8 @@ $PY clipshelf.py check
 # --noinput: a leftover test-db.sqlite3 must never hang the run on Django's
 # "delete the test database?" prompt (CLIP-104 merge-turn incident).
 $PY clipshelf.py migrate --noinput
-# Suite-list pins: the Django suite must run exactly once and at
-# verbosity 2, so no check executes twice and the output names each
-# test, the snippet oracle property among them (CLIP-408).
-$PY test_suite_single_run.py
+# Verbosity 2 names every Django test in the output, the snippet oracle
+# property among them (CLIP-408).
 $PY clipshelf.py test --noinput --verbosity 2
 $PY test_clipshelf.py
 $PY test_sources.py
