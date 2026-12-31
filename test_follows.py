@@ -375,11 +375,13 @@ class QueueBoundsTests(FollowMixin, TestCase):
         self.assertFalse(source.last_error)
 
     def test_newer_posts_take_the_room_before_the_interrupted_post(self):
-        # The room left under the cap goes to the newest unseen posts in the
-        # window: with one slot left and a newer post ahead of it, the post
-        # an interrupted cycle left unseen is marked seen without a capture.
-        # The retry holds only while the interrupted post still falls within
-        # the room the cap leaves; it never widens the window.
+        # Two eligible posts compete for the one slot the cap leaves: the
+        # retry listing brings the newer 104 and the interrupted 102, and
+        # the already-queued 103 has slid out of the window. The room goes
+        # to the newest unseen post: 104 queues, 102 is marked seen without
+        # a capture, and the total stays at the cap. The retry holds only
+        # while the interrupted post still falls within that room; it never
+        # widens the window.
         self._set_cap(2)
         source = follows.create_follow(self.alice, PROFILE, "recipes")
         real_accept = services.accept_capture
@@ -398,9 +400,8 @@ class QueueBoundsTests(FollowMixin, TestCase):
             self.assertEqual(follows.check_source(source), "error")
         self.assertEqual(self._queued_ids(source, "103", "102", "101"),
                          {"103"})
-        # A newer post arrives; the single remaining slot goes to it.
         self.assertEqual(
-            self._check(source, posts("104", "103", "102", "101")), "ok")
+            self._check(source, posts("104", "102", "101")), "ok")
         self.assertEqual(self._queued_ids(source, "103", "102", "104"),
                          {"103", "104"})
         self.assertEqual(Capture.objects.filter(follow=source).count(), 2)
