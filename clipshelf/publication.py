@@ -208,12 +208,16 @@ def _capture_contribution(collection, user, key):
         entry=entry, user=user, origin="capture").first()
 
 
-def contribute_link(*, collection, user, capture, job, key, data, keep_existing=False):
+def contribute_link(*, collection, user, capture, job, key, data, keep_existing=False,
+                    blank_protect=False):
     """Create or merge the caller's capture contribution. Merge (not replace)
     so a good earlier `findings` blob survives a later failed reprocess.
     keep_existing marks an acquisition that produced no content (error or
     blocked): an existing contribution keeps its data and job, so re-sharing
-    a saved link while the site is down cannot erase the stored entry."""
+    a saved link while the site is down cannot erase the stored entry.
+    blank_protect marks acquisition data: a blank field means "not captured
+    this round", never "clear". Findings data replaces as before, so a new
+    interpretation still clears the categories it no longer returns."""
     entry, existing = _capture_contribution(collection, user, key)
     if keep_existing and existing is not None:
         return
@@ -224,12 +228,16 @@ def contribute_link(*, collection, user, capture, job, key, data, keep_existing=
             entry=entry, user=user, capture=capture, job=job, data=data)
         return
     merged = dict(existing.data or {})
-    # A blank incoming field means "not captured this round", never "clear":
-    # only a filled value replaces a stored one (tags and categories are
-    # added by the caller only when present, for the same reason).
-    for field, value in data.items():
-        if value or not merged.get(field):
-            merged[field] = value
+    if blank_protect:
+        # A blank incoming field means "not captured this round", never
+        # "clear": only a filled value replaces a stored one (tags and
+        # categories are added by the caller only when present, for the
+        # same reason).
+        for field, value in data.items():
+            if value or not merged.get(field):
+                merged[field] = value
+    else:
+        merged.update(data)
     existing.data = merged
     existing.capture = capture
     existing.job = job

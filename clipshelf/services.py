@@ -1170,6 +1170,7 @@ def store_source(job, source, prepared_assets=None):
                 # An error or blocked acquisition carries no content: an
                 # existing contribution keeps its data and job.
                 keep_existing=status in ("error", "blocked"),
+                blank_protect=True,
             )
         job.warnings = list(dict.fromkeys(list(job.warnings or []) + warnings))[:100]
         job.save()

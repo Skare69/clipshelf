@@ -992,6 +992,26 @@ class RecaptureFailureKeepsContentTests(WorkerMixin, TransactionTestCase):
         self.assertEqual(self.refresh(second).acquisition, "error")
         self.assertEqual(self._entry_json(entry), before)
 
+    def test_new_interpretation_without_categories_clears_old_ones(self):
+        # store_findings data is findings data, not acquisition data: a
+        # successful re-interpretation that returns no categories must
+        # clear the ones an earlier run published (blank-field protection
+        # covers acquisition fields only).
+        job = self.make_job()
+        self.run_worker(interpret=lambda source, config, cats, **kw:
+                        {**FINDINGS, "source": source["url"],
+                         "categories": ["Video generation"]})
+        self.assertEqual(self.refresh(job).interpretation, "complete")
+        entry = models.Entry.objects.get(
+            collection=self.personal, key=publication.link_key(job.url))
+        self.assertEqual(self._entry_json(entry)["entry"]["cat"],
+                         ["Video generation"])
+
+        second = self.make_job(url=job.url)  # same link shared again: new job
+        self.run_worker()  # default findings carry no categories
+        self.assertEqual(self.refresh(second).interpretation, "complete")
+        self.assertEqual(self._entry_json(entry)["entry"]["cat"], [])
+
 
 class ImportQueueTests(WorkerMixin, TransactionTestCase):
     def test_pending_import_record_processed_idempotently(self):
