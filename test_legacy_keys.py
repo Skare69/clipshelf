@@ -355,7 +355,7 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                 mock.patch.object(services.judgment, "screen_findings",
                                   return_value=self._withhold()):
             call_command("add_extracted", "--user", self.user.email,
-                         str(path), stdout=out_io)
+                         str(path), stdout=out_io, no_color=True)
         self.assertNotIn("\x1b", out_io.getvalue(),
                          "escape must not reach the terminal")
 
@@ -424,7 +424,7 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                                   return_value=self._withhold()), \
                 mock.patch.object(services.judgment, "tag_links", return_value=[]):
             call_command("add_extracted", "--user", self.user.email,
-                         str(path), stdout=out_io)
+                         str(path), stdout=out_io, no_color=True)
         self.assertIn("findings withheld", out_io.getvalue())
         for contribution in models.Contribution.objects.filter(user=self.user):
             self.assertNotIn("install", contribution.data,
@@ -480,7 +480,7 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                 mock.patch.object(services.judgment, "screen_findings",
                                   side_effect=services.judgment.JudgmentError("boom")):
             call_command("add_extracted", "--user", self.user.email,
-                         str(path), stdout=out_io)
+                         str(path), stdout=out_io, no_color=True)
         self.assertIn("screening unavailable", out_io.getvalue())
         entry = models.Entry.objects.get(key=lib.repo_url("keeper/one"))
         self.assertEqual(

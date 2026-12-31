@@ -1460,9 +1460,11 @@ class AddExtractedCommandTests(WorkerMixin, TestCase):
         path = self.tmp / "findings.json"
         path.write_text(_json(findings), encoding="utf-8")
         first = io.StringIO()
-        call_command("add_extracted", "--user", self.user.email, str(path), stdout=first)
+        call_command("add_extracted", "--user", self.user.email, str(path),
+                     stdout=first, no_color=True)
         second = io.StringIO()
-        call_command("add_extracted", "--user", self.user.email, str(path), stdout=second)
+        call_command("add_extracted", "--user", self.user.email, str(path),
+                     stdout=second, no_color=True)
         self.assertIn("1 link change(s), 1 prompt change(s)", first.getvalue())
         self.assertIn("0 link change(s), 0 prompt change(s), 0 updated",
                       second.getvalue())
