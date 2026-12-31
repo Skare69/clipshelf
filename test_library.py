@@ -3352,6 +3352,52 @@ class EntryApiTests(ApiTestCase):
             self.assertIn("needle", snippet["text"].lower())
             self.assertLessEqual(len(snippet["text"]), 240)
 
+    def test_snippet_ends_the_window_at_the_word_after_a_shrunk_match(self):
+        # q=İ lowers to two chars but the match on the original text is one
+        # char (U+0130); the end edge must search from the original match
+        # end, so the window stops at the space after İ instead of cutting
+        # the b-run at the 240-char cap
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/turkish-span")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": "see İ " + "b" * 300}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": "İ"})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertEqual(snippet["text"], "see İ")
+
+    def test_snippet_maps_a_match_inside_a_lowercase_expansion(self):
+        # U+0307 matches inside the lowering of İ, so the hit must map onto
+        # İ itself and the window must stop at the space after it, not skip
+        # that space and cut the next run
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/expansion-hit")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": "see İ " + "b" * 300}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": "̇"})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertEqual(snippet["text"], "see İ")
+
+    def test_snippet_shows_the_whole_match_when_it_needs_the_window(self):
+        # an 80-char context budget leaves only 160 chars of room for a
+        # 200-char match; the window trades leading context for the whole
+        # match instead of truncating it
+        url = "https://e.com/" + "a" * 186
+        self.assertEqual(len(url), 200)
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/twin-links")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": "x" * 100 + url + " " + url}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": url})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertIn(url, snippet["text"])
+        self.assertLessEqual(len(snippet["text"]), 240)
+
     def test_snippet_covers_url_only_match(self):
         entry, _ = self._contribute(
             self.alice, self.alice_personal, "https://example.com/postgres-handbook")

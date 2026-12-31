@@ -525,8 +525,9 @@ def _entry_or_404(user, entry_id, api_key=None):
 
 def _match_snippet(item, terms):
     # snippet window: at most 80 chars before the earliest hit, 240 chars max;
-    # the hit position and both edges come from the string that is sliced, and
-    # the edge searches stop at the hit, so the window always keeps the match.
+    # the match span and both edges come from the string that is sliced, the
+    # edge searches stop at the match, and the window trades leading context
+    # for the whole match when the two do not both fit.
     for field in ("title", "desc", "summary", "text", "url"):
         value = str(item.get(field) or "")
         hay = value.lower()
@@ -536,24 +537,31 @@ def _match_snippet(item, terms):
             if pos >= 0 and (hit == -1 or pos < hit):
                 hit, hit_len = pos, len(term)
         if hit >= 0:
-            if len(hay) != len(value):
+            if len(hay) == len(value):
+                v_start, v_end = hit, hit + hit_len
+            else:
                 # lowering can grow the text (U+0130 lowers to two chars);
-                # map the lowered position back onto the original string
+                # map the lowered match span back onto the original string,
+                # onto the chars that lower into the matched span
+                v_start = v_end = len(value)
                 walked = 0
                 for index, char in enumerate(value):
-                    if walked >= hit:
-                        hit = index
+                    span = len(char.lower())
+                    if v_start == len(value) and walked + span > hit:
+                        v_start = index
+                    if walked >= hit + hit_len:
+                        v_end = index
                         break
-                    walked += len(char.lower())
-                else:
-                    hit = len(value)
-            start = max(0, hit - 80)
+                    walked += span
+            start = max(0, v_start - 80)
+            if v_end - start > 240 and v_end - v_start <= 240:
+                start = max(0, v_end - 240)
             if start:
-                bound = value.find(" ", start, hit)
+                bound = value.find(" ", start, v_start)
                 start = bound + 1 if bound != -1 else start
             end = min(len(value), start + 240)
             if end < len(value):
-                bound = value.rfind(" ", hit + hit_len, end)
+                bound = value.rfind(" ", v_end, end)
                 end = bound if bound > start else end
             return {"field": field, "text": value[start:end]}
     return None
