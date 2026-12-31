@@ -9,9 +9,11 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import shutil
+import string
 import tempfile
 import threading
 import time
@@ -4095,6 +4097,70 @@ class EntryApiTests(ApiTestCase):
             self.assertEqual(
                 [item["snippet"] for item in response.json()["entries"]], [None, None]
             )
+
+    def test_snippet_oracle_holds_over_seeded_random_texts(self):
+        # CLIP-408: the CLIP-392 acceptance oracle over arbitrary inputs, as
+        # a seeded stdlib loop with no new dependency. The matched term must
+        # reach the snippet whole and the window must stay within the
+        # 240-char cap. The containment assertion folds sigma on both sides,
+        # the same fold the matcher applies to hay and query. The term
+        # alphabet skips spaces: q splits on whitespace, and a multi-term
+        # query only windows its earliest matched term. The evidence texts
+        # of CLIP-392 (commit 8a64a77d) run first as explicit cases.
+        alphabet = string.ascii_letters + string.digits + "İΣς"
+        rng = random.Random(20261231)
+        alice = self._login(self.alice)
+
+        def one_case(label, text, term):
+            entry, _ = self._contribute(
+                self.alice, self.alice_personal,
+                f"https://example.com/property/{label}")
+            Contribution.objects.filter(entry=entry, user=self.alice).update(
+                data={"text": text}
+            )
+            response = alice.get("/api/entries", {"q": term})
+            context = f"seed 20261231 case {label}: q={term!r} text={text!r}"
+            self.assertEqual(response.status_code, 200, context)
+            items = response.json()["entries"]
+            self.assertTrue(items, f"no entries returned; {context}")
+            # sort=new answers newest first, and this case's entry is newest
+            self.assertEqual(items[0]["id"], str(entry.id), context)
+            snippet = items[0]["snippet"]
+            self.assertIsNotNone(snippet, f"no snippet; {context}")
+            self.assertEqual(snippet["field"], "text", context)
+            self.assertLessEqual(len(snippet["text"]), 240, context)
+            self.assertIn(
+                term.lower().replace("ς", "σ"),
+                snippet["text"].lower().replace("ς", "σ"),
+                context,
+            )
+
+        def seeded_text(rnd):
+            parts = []
+            for _ in range(rnd.randrange(1, 13)):
+                if rnd.random() < 0.3:
+                    # a run of one repeated character, spaces included
+                    parts.append(rnd.choice(alphabet + " ") * rnd.randrange(1, 121))
+                else:
+                    parts.append("".join(
+                        rnd.choice(alphabet) for _ in range(rnd.randrange(1, 41))))
+                parts.append(" " if rnd.random() < 0.5 else "")
+            return "".join(parts)
+
+        one_case("probe-1", "see https://e.com/needle/" + "b" * 300, "needle")
+        one_case("probe-2", " ".join(["w"] * 99 + ["İ"]) + " needle son", "needle")
+        one_case("probe-3", "段落" * 60 + "needle" + "段落" * 60, "needle")
+        # a cap-size term that lowers one char longer must still fit the
+        # window whole; lowered window positions cut its head off instead
+        # (the pre-CLIP-392 defect the sabotage check below reintroduces)
+        one_case("probe-4", "x" * 10 + "İ" + "a" * 239 + "x" * 5, "İ" + "a" * 239)
+
+        for case in range(150):
+            text = seeded_text(rng)
+            term = "".join(
+                rng.choice(alphabet) for _ in range(rng.randrange(1, 241)))
+            pos = rng.randrange(len(text) + 1)
+            one_case(f"seeded-{case}", text[:pos] + term + text[pos:], term)
 
     def test_interpretation_summary_describes_the_link(self):
         entry, job = self._contribute(self.alice, self.alice_personal)
