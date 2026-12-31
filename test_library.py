@@ -1323,6 +1323,61 @@ class EntryListQueryBudgetTests(ApiTestCase):
         self.assertEqual(second.json()["count"], 200)
 
 
+class EntryPrefetchBindLimitTests(ApiTestCase):
+    """The list prefetch binds one SQL variable per selected entry; SQLite's
+    build default ceiling is 32766 variables. Chunked queries keep any
+    library below it, and the feed must not bind more entries than its
+    response can carry. Each test shrinks the chunk or the limit so the
+    bound per query stays observable without a huge library."""
+
+    @staticmethod
+    def _bound_ids(query):
+        """Entry ids bound by the one IN list of a contributions query."""
+        in_clause = query["sql"].split("IN (", 1)[1].split(")", 1)[0]
+        return in_clause.count(",") + 1
+
+    def _contribution_queries(self, context):
+        return [
+            q for q in context.captured_queries
+            if 'FROM "clipshelf_contribution"' in q["sql"]
+        ]
+
+    def _populate(self, count):
+        for i in range(count):
+            self._contribute(
+                self.alice, self.alice_personal,
+                url=f"https://example.com/widget-{i}",
+            )
+
+    def test_entry_list_prefetch_binds_at_most_chunk_entries_per_query(self):
+        self._populate(5)
+        client = self._login(self.alice)
+        client.get("/api/entries")  # warm: login housekeeping stays uncaptured
+        with mock.patch.object(services, "PREFETCH_CHUNK", 2), \
+                CaptureQueriesContext(connection) as captured:
+            response = client.get("/api/entries")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 5)
+        queries = self._contribution_queries(captured)
+        self.assertTrue(queries)
+        for query in queries:
+            self.assertLessEqual(self._bound_ids(query), 2, query["sql"])
+
+    def test_feed_without_tag_binds_only_response_limit_entries(self):
+        self._populate(5)
+        client = self._login(self.alice)
+        since = (timezone.now() - timedelta(hours=1)).isoformat()
+        client.get("/api/feed", {"since": since, "limit": 1})  # warm
+        with CaptureQueriesContext(connection) as captured:
+            response = client.get("/api/feed", {"since": since, "limit": 1})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+        queries = self._contribution_queries(captured)
+        self.assertTrue(queries)
+        for query in queries:
+            self.assertLessEqual(self._bound_ids(query), 1, query["sql"])
+
+
 class ContributorEmailPrivacyTests(ApiTestCase):
     """Contributor addresses travel only to the owner and to the
     contributor's own row: a member reading an entry another member added
