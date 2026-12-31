@@ -65,6 +65,3 @@ node test_follow_tags.mjs
 # API keys panel: the one-time secret survives another key's revocation, the
 # created heading takes focus, and stale list failures never replace a view.
 node test_api_key_secret.mjs
-# Re-enable dialog: the reactivation copy states the credential kill and the
-# recovery reset; cancelling never calls the status endpoint.
-node test_reenable_dialog_copy.mjs

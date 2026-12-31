@@ -1,12 +1,9 @@
 """Operator-only bootstrap of the first application administrator."""
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.contrib.auth.hashers import make_password
 from django.core.management.base import BaseCommand, CommandError
 from django.core.validators import EmailValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
-from django.db.models import F
 
 from allauth.account.models import EmailAddress
 
@@ -29,36 +26,16 @@ class Command(BaseCommand):
             EmailValidator()(email)
         except DjangoValidationError as exc:
             raise CommandError(f"invalid email: {exc}")
-        # One atomic transition: promote, and reactivate a disabled account
-        # with a guarded UPDATE. The WHERE clause makes the write a
-        # compare-and-set: a second recovery that already reactivated the
-        # account and set a fresh password matches no row, so this slower one
-        # can neither erase that password nor rewind the revocation counter
-        # (F() reads the current value server-side).
-        with transaction.atomic():
-            user, created = accounts.create_admin(email, verified=settings.DEBUG)
-            reactivated = (
-                get_user_model().objects.filter(pk=user.pk, is_active=False).update(
-                    is_active=True,
-                    password=make_password(None),
-                    session_version=F("session_version") + 1,
-                )
-            )
-            # Re-read INSIDE the transaction: the report below must describe
-            # the row this transition committed, never a later interleaved
-            # write.
-            user.refresh_from_db()
-        if not user.is_active:
-            # The row reads inactive although this transition ran: a
-            # concurrent disable won. No note, no token, no success line may
-            # describe a locked account.
+        # A disabled account stays locked: this command never re-enables it
+        # and changes nothing for it, so the operator hears the real state
+        # instead of a success line for an account that cannot sign in.
+        if get_user_model().objects.filter(
+            email__iexact=email, is_active=False
+        ).exists():
             raise CommandError(
-                f"{email} is inactive: no recovery is reported for a locked "
-                "account.")
-        if reactivated:
-            self.stdout.write(self.style.WARNING(
-                f"{email} was disabled; set its password unusable and enabled "
-                f"it. Sign-in needs the single-use link below."))
+                f"{email} is disabled: another administrator must enable the "
+                "account before this recovery can help.")
+        user, created = accounts.create_admin(email, verified=settings.DEBUG)
         verified = EmailAddress.objects.filter(user=user, verified=True).exists()
         # No SMTP is needed: the operator runs this command on the server, so
         # hand them a single-use framework link that sets the password. The
