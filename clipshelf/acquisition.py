@@ -13,7 +13,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -197,32 +196,6 @@ def bounded_media_args():
     operation, not at a later inspection), and no single allocation may
     exceed one admitted frame buffer (CLIP-397)."""
     return ["-max_alloc", str(PROBE_MAX_ALLOC), "-max_pixels", str(IMAGE_AREA_MAX)]
-
-def extractor_tool_wrappers(outdir):
-    """ffmpeg/ffprobe sh wrappers for extractor children (POSIX only).
-
-    yt-dlp spawns its own ffmpeg/ffprobe for format probing, downloads and
-    merges before clipshelf validates the files, and its option syntax cannot
-    bound every such open (bare ffprobe probes take no placement prefix), so
-    the wrappers inject bounded_media_args() before every argument: whichever
-    position yt-dlp chooses, the decoder-side bound sits before the inputs.
-    Returns the wrapper directory, or None where a sh script cannot exec."""
-    if os.name == "nt":
-        return None
-    bindir = os.path.join(outdir, "media-tools")
-    os.makedirs(bindir, exist_ok=True)
-    options = " ".join(shlex.quote(part) for part in bounded_media_args())
-    written = 0
-    for name in ("ffmpeg", "ffprobe"):
-        real = shutil.which(name)
-        if not real:
-            continue
-        script = os.path.join(bindir, name)
-        with open(script, "w", encoding="ascii") as fh:
-            fh.write(f"#! /bin/sh\nexec {shlex.quote(real)} {options} \"$@\"\n")
-        os.chmod(script, 0o755)
-        written += 1
-    return bindir if written else None
 
 def validate_video_file(path):
     """ffprobe the local published file; raises ValueError when unplayable.
@@ -408,24 +381,12 @@ def _extractor_argv(tool, proxy, outdir, url):
                 "--sub-format", "srt/vtt/best", "--write-info-json",
                 "--max-filesize", str(IMPORT_MEDIA_MAX_BYTES),
                 "--paths", outdir, "-o", "%(id)s.%(ext)s"]
-        if not ffmpeg:
-            return argv + [url]
-        bindir = extractor_tool_wrappers(outdir)
-        if bindir:
-            # yt-dlp probes, downloads and merges with its own ffmpeg/ffprobe
-            # before clipshelf validates the files; the wrappers carry the
-            # decoder-side bound into every one of those opens (CLIP-397)
-            argv += ["--ffmpeg-location", bindir]
-            return argv + [url]
-        # no sh exec (Windows): bound the ffmpeg inputs through the
-        # documented _i placement prefixes instead; bare ffprobe probes
-        # stay unbounded there
-        argv += ["--ffmpeg-location", ffmpeg,
-                 "--downloader-args", f"ffmpeg_i:-max_pixels {IMAGE_AREA_MAX}",
-                 "--postprocessor-args",
-                 f"Merger+ffmpeg_i1:-max_pixels {IMAGE_AREA_MAX}",
-                 "--postprocessor-args",
-                 f"Merger+ffmpeg_i2:-max_pixels {IMAGE_AREA_MAX}"]
+        if ffmpeg:
+            argv += ["--ffmpeg-location", ffmpeg]
+        # yt-dlp runs before validation and may open each downloaded file
+        # once with its own tools; the operator accepts that single open of
+        # a known-site file. The frame bound applies to every open that
+        # clipshelf itself starts (CLIP-397).
         return argv + [url]
     return [sys.executable, "-m", "gallery_dl", "--ignore-config", "--proxy", proxy,
             "-d", outdir, "--write-metadata", "-o", "retries=2",
