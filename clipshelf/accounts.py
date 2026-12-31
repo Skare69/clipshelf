@@ -230,7 +230,7 @@ def deliver_async(fn):
 COLLECTION_INVITE_MAIL_COOLDOWN = timedelta(minutes=10)
 
 
-def queue_collection_invitation_mail(request, email, token, collection_id, collection_name, owner):
+def queue_collection_invitation_mail(email, token, collection_id, collection_name, owner, *, deliver=None):
     """Queue the delivery job for a freshly stored collection invitation.
 
     The request has already returned its uniform 202; everything here — the
@@ -238,14 +238,13 @@ def queue_collection_invitation_mail(request, email, token, collection_id, colle
     stale rows and SMTP itself — runs off the response path, so neither the
     body nor the timing of a probe can reveal that a matching active account
     exists. SMTP failures stay observable in the logs and never start the
-    cooldown, so the owner can simply resend.
+    cooldown, so the owner can simply resend. The link comes from
+    CLIPSHELF_ORIGIN or stays path-only; it never carries a Host header.
+    The deliver argument replaces the mail pool for a caller that runs one
+    job in place, like the resend_invitations command.
     """
     url = mail_url(
-        canonical_url(
-            request.build_absolute_uri(
-                reverse("clipshelf_collection_invite", args=[token])
-            )
-        )
+        canonical_url(reverse("clipshelf_collection_invite", args=[token]))
     )
     subject = _('clipshelf: you are invited to "%(name)s"') % {"name": collection_name}
     body = _(
@@ -295,13 +294,21 @@ def queue_collection_invitation_mail(request, email, token, collection_id, colle
                 return
             # The cooldown counts only live rows: a redeemed or burned
             # mailed row must not hold the resend window.
-            if CollectionInvitation.objects.filter(
+            mailed = CollectionInvitation.objects.filter(
                 collection_id=collection_id,
                 email__iexact=email,
                 mailed_at__gt=now - COLLECTION_INVITE_MAIL_COOLDOWN,
                 accepted_by__isnull=True,
                 expires_at__gt=now,
-            ).exists():
+            ).values_list("mailed_at", flat=True).first()
+            if mailed is not None:
+                minutes = max(0, int((now - mailed).total_seconds() // 60))
+                logger.info(
+                    "resend of the collection invitation to %s suppressed: "
+                    "this collection mailed this mailbox %s minute(s) ago",
+                    email,
+                    minutes,
+                )
                 return  # this collection just mailed this mailbox: stay
                 # quiet, the mailed token is the live invitation
             CollectionInvitation.objects.filter(
@@ -326,8 +333,14 @@ def queue_collection_invitation_mail(request, email, token, collection_id, colle
             ).update(mailed_at=now, mailed_to=target):
                 return  # own row accepted, expired or superseded: nothing
                 # live left to mail
+        logger.info(
+            "collection invitation to %s stamped for delivery (collection %s)",
+            email,
+            collection_id,
+        )
         try:
             django_send_mail(subject, body, None, [email])
+            logger.info("collection invitation mail sent to %s", email)
         except Exception:
             logger.exception("collection invitation mail to %s failed", email)
             # Undo the reservation: a failed send starts no cooldown, so a
@@ -340,7 +353,7 @@ def queue_collection_invitation_mail(request, email, token, collection_id, colle
             ).update(mailed_at=None)
             return
 
-    deliver_async(_job)
+    (deliver or deliver_async)(_job)
 
 
 class AccountAdapter(DefaultAccountAdapter):

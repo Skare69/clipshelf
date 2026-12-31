@@ -2378,6 +2378,75 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertEqual(detail["member_count"], views.MAX_ROSTER + 1)
         self.assertTrue(detail["members"][0]["is_owner"])
 
+    def test_stamped_but_unsent_invitation_recovers_through_resend_command(self):
+        """A process that stopped between the delivery job's stamp and the
+        send leaves a live stamped row no mail ever went out for; the
+        resend command re-queues one delivery attempt and the invitee
+        redeems the recovered link end to end."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        # Simulate the crash the command recovers from: the delivery job
+        # committed its stamp and the process stopped before the send.
+        with mock.patch.object(accounts, "django_send_mail", lambda *a, **k: None):
+            with self.assertLogs("clipshelf.accounts", level="INFO") as logs:
+                self._invite(self.alice_client, shared, invitee.email)
+        self.assertEqual(mail.outbox, [])
+        stamped = CollectionInvitation.objects.get(
+            collection=shared, email=invitee.email, accepted_by__isnull=True
+        )
+        self.assertIsNotNone(stamped.mailed_at)
+        self.assertEqual(stamped.mailed_to_id, invitee.id)
+        joined = "\n".join(logs.output)
+        self.assertIn("stamped for delivery", joined)
+        self.assertIn("collection invitation mail sent", joined)
+        CollectionInvitation.objects.filter(pk=stamped.pk).update(
+            mailed_at=timezone.now() - timedelta(minutes=11)
+        )
+        buf = StringIO()
+        call_command("resend_invitations", stdout=buf)
+        out = buf.getvalue()
+        self.assertIn("delivered invitation to dana@example.com (collection", out)
+        self.assertIn("requeued 1 invitation(s): 1 delivered, 0 not delivered", out)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [invitee.email])
+        response = self._login(invitee).get(self._invite_link(invitee.email))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            Membership.objects.filter(collection=shared, user=invitee).exists()
+        )
+
+    def test_resend_command_holds_inside_the_cooldown(self):
+        """A mailbox whose collection mailed moments ago sits inside the
+        10-minute resend cooldown: the command creates no row and only
+        reports it, so the mailed token stays the live invitation."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        with mock.patch.object(accounts, "django_send_mail", lambda *a, **k: None):
+            self._invite(self.alice_client, shared, invitee.email)
+        self.assertEqual(mail.outbox, [])
+        buf = StringIO()
+        call_command("resend_invitations", stdout=buf)
+        out = buf.getvalue()
+        self.assertIn("1 mailbox(es) still inside the 10-minute resend cooldown", out)
+        self.assertIn("requeued 0 invitation(s): 0 delivered, 0 not delivered", out)
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(
+            CollectionInvitation.objects.filter(
+                collection=shared, email=invitee.email
+            ).count(),
+            1,
+        )
+
+    def test_resend_command_without_candidates_sends_nothing(self):
+        """No stamped unaccepted invitation, nothing to recover."""
+        shared = self._shared()
+        buf = StringIO()
+        call_command("resend_invitations", stdout=buf)
+        out = buf.getvalue()
+        self.assertIn("requeued 0 invitation(s): 0 delivered, 0 not delivered", out)
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(CollectionInvitation.objects.count(), 0)
+
 
 class MailDeliveryPoolTests(ApiTestCase):
     """The real off-response-path mail pool under overload: more invitation

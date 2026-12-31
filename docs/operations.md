@@ -275,6 +275,50 @@ the two older budgets are in [configuration.md](configuration.md#rate-limits). T
 counters have no spending limit; sum the job rows yourself when you need
 a per-user daily figure.
 
+## Invitation mail recovery
+
+The delivery job stamps the invitation row (`mailed_at`,
+clipshelf/accounts.py) before it sends the mail. The stamp reserves the
+row, so two jobs that run at once cannot both send. The stamp also
+starts the 10-minute resend cooldown
+(`COLLECTION_INVITE_MAIL_COOLDOWN`, clipshelf/accounts.py:230). A new
+invite inside that window stays quiet, and the already-mailed token
+stays live.
+
+A stop of the web process between the stamp and the send leaves the row
+live and stamped, and the invitee never received the link. Nothing
+re-sends that invitation on its own.
+
+The server logs each delivery at INFO level:
+
+```
+collection invitation to <email> stamped for delivery (collection <id>)
+collection invitation mail sent to <email>
+```
+
+A stamped line without a sent line for the same address means the send
+was lost.
+
+Two recovery options exist. Wait for the 10-minute cooldown. Then
+invite the mailbox again from the app. The new invite mails a new link.
+Or run the resend command once:
+
+```
+python3 clipshelf.py resend_invitations
+```
+
+In Docker, name Python explicitly:
+
+```
+docker compose run --rm --entrypoint python web clipshelf.py resend_invitations
+```
+
+The command re-queues one delivery attempt for each collection and
+mailbox whose stamped, unaccepted invitation is older than the
+10-minute cooldown. It reports pairs that are still inside the cooldown,
+with a rerun time. Each run makes one attempt per pair, so run it again
+only when the invitee still reports no mail.
+
 ## Backup and restore
 
 `backup` writes a new directory (the path must not exist yet): a SQLite

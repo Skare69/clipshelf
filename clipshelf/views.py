@@ -389,7 +389,7 @@ def api_collection_members(request, collection_id):
             expires_at=timezone.now() + accounts.INVITATION_TTL,
         )
     accounts.queue_collection_invitation_mail(
-        request, email, token, collection.id, collection.name, user
+        email, token, collection.id, collection.name, user
     )
     return answer
 
