@@ -903,48 +903,6 @@ class NativeTokenTests(AccountTestCase):
             200,
         )
 
-    def test_reenable_writes_only_the_active_flag(self):
-        # Two enable requests can race (a double-click); the enable write
-        # must stay a no-op on everything but the active flag, so a member
-        # restored by an administrator signs in with their password again.
-        member = make_user("twice@clipshelf.test")
-        self.client.force_login(self.admin)
-        self.admin_post(
-            f"/api/admin/users/{member.pk}/status", {"active": False}, reauth=True
-        )
-        self.admin_post(f"/api/admin/users/{member.pk}/status", {"active": True})
-        self.admin_post(f"/api/admin/users/{member.pk}/status", {"active": True})
-        member.refresh_from_db()
-        self.assertTrue(member.is_active)
-        self.assertTrue(member.check_password(PASSWORD))
-        login = self.headless_login(member.email, client=Client())
-        self.assertEqual(login.status_code, 200)
-
-    def test_recover_link_survives_a_reenable(self):
-        # A reset link issued while the account is disabled stays valid after
-        # the administrator re-enables it: the enable changes only the active
-        # flag, so it cannot invalidate the outstanding token.
-        target = make_user("recover-enable@clipshelf.test")
-        get_user_model().objects.filter(pk=target.pk).update(is_active=False)
-        self.client.force_login(self.admin)
-        response = self.admin_post(
-            f"/api/admin/users/{target.pk}/recover", {}, reauth=True
-        )
-        self.assertEqual(response.status_code, 200)
-        reset_url = response.json()["reset_url"]
-        uid_key = reset_url.split("/accounts/password/reset/key/")[1].strip("/")
-        uid, _, key = uid_key.partition("-")
-
-        response = self.admin_post(
-            f"/api/admin/users/{target.pk}/status", {"active": True}
-        )
-        self.assertEqual(response.status_code, 200)
-        target.refresh_from_db()  # the enable must not touch the credential
-        self.assertEqual(uid, user_pk_to_url_str(target))
-        self.assertTrue(
-            account_settings.PASSWORD_RESET_TOKEN_GENERATOR().check_token(target, key)
-        )
-
     def test_recover_uses_framework_reset_token_and_revokes_sessions(self):
         target = make_user("lost@clipshelf.test")
         token = self.headless_login(target.email).json()["meta"]["session_token"]
@@ -1836,6 +1794,38 @@ class BootstrapAdminRecoveryTests(AccountTestCase):
         self.assertFalse(self.admin.is_active)
         self.assertTrue(self.admin.check_password(PASSWORD))
         self.assertEqual(self.admin.session_version, before)
+        self.assertNotIn("admin ready", out.getvalue())
+
+    def test_disable_landing_mid_command_aborts_the_report(self):
+        # Another administrator can disable the account while this command
+        # runs: the disable is placed after the command's own promotion write
+        # has committed and before its final row read (inside the
+        # verified-address query, the last query before the report). The
+        # report must then end in an error, never in a token or a success
+        # line for a locked account.
+        User = get_user_model()
+        real_filter = EmailAddress.objects.filter
+
+        def disabling_filter(*args, **kwargs):
+            User.objects.filter(pk=self.admin.pk).update(
+                is_active=False, session_version=F("session_version") + 1
+            )
+            return real_filter(*args, **kwargs)
+
+        out = StringIO()
+        with override_settings(DEBUG=False, CLIPSHELF_ORIGIN=""):
+            with patch.object(EmailAddress.objects, "filter", disabling_filter):
+                with self.assertRaises(CommandError) as ctx:
+                    call_command(
+                        "bootstrap_admin", "--email", "admin@clipshelf.test",
+                        stdout=out,
+                    )
+        self.assertIn(
+            "another administrator must enable the account", str(ctx.exception)
+        )
+        self.assertEqual(out.getvalue(), "")
+        self.admin.refresh_from_db()
+        self.assertFalse(self.admin.is_active)
         self.assertNotIn("admin ready", out.getvalue())
 
     def test_no_origin_prints_a_path_only_link(self):

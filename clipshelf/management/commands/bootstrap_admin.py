@@ -50,6 +50,14 @@ class Command(BaseCommand):
                f"{account_settings.PASSWORD_RESET_TOKEN_GENERATOR().make_token(user)}")
         setup_url = accounts.mail_url(
             get_adapter().get_reset_password_from_key_url(key))
+        # The report is written from a fresh read of the row, and no database
+        # access follows it: a disable that landed while the promotion ran
+        # ends here, never in a success line or a token for a locked account.
+        user.refresh_from_db()
+        if not user.is_active:
+            raise CommandError(
+                f"{email} is disabled: another administrator must enable the "
+                "account before this recovery can help.")
         if verified:
             self.stdout.write(self.style.WARNING(
                 f"{email} has a verified address. Open this single-use link to "
