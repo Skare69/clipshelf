@@ -13,7 +13,8 @@ MAX_FINDINGS_BYTES = 32 * 1024 * 1024
 class Command(BaseCommand):
     help = ("Merge skill findings (the clipshelf-interpret SKILL.md JSON schema) "
             "for an explicit user. Legacy merge semantics: longer title/desc "
-            "wins, tags and sources union, never executed.")
+            "wins, tags and sources union, never executed. Every finding is "
+            "screened by the optional TypeSafe gate before anything is stored.")
 
     def add_arguments(self, parser):
         parser.add_argument("--user", required=True)
@@ -59,11 +60,5 @@ class Command(BaseCommand):
             f"merged: {stats['links']} link change(s), "
             f"{stats['prompts']} prompt change(s), "
             f"{stats['updated']} updated for {user.email}"))
-        if stats["withheld"]:
-            self.stdout.write(self.style.WARNING(
-                f"screening withheld {stats['withheld']} finding(s) with "
-                "dangerous installs or links; nothing stored for them"))
-        if stats["unscreened"]:
-            self.stdout.write(self.style.WARNING(
-                f"screening unavailable for {stats['unscreened']} finding(s); "
-                "stored without screening"))
+        for line in stats["gate"]:
+            self.stdout.write(self.style.WARNING(line))

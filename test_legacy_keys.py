@@ -214,7 +214,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
             return extracted_merge.merge_findings(self.user, [finding])
 
     def _withhold(self):
-        return {"danger": services.judgment.WITHHOLD_DANGER, "related": {}}
+        # above the threshold, as the card asks (the gate withholds at >=)
+        return {"danger": services.judgment.WITHHOLD_DANGER + 1, "related": {}}
 
     def test_gate_sees_the_stored_source_key(self):
         raw = "https://example.com/page.#frag"
@@ -231,9 +232,10 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
             self._merge(finding)
         self.assertEqual(seen["findings"]["source"], "https://example.com/page",
                          "the gate must see the key publication serves")
-        self.assertTrue(
-            models.Entry.objects.filter(key=seen["findings"]["source"]).exists(),
-            "the gate verdict must apply to the stored entry key")
+        entry = models.Entry.objects.get(key=seen["findings"]["source"])
+        self.assertEqual(entry.contributions.get(user=self.user).data["sources"],
+                         [seen["findings"]["source"]],
+                         "the sources attachment must carry the screened key")
 
     def test_gate_sees_the_stored_repo_key(self):
         finding = {"source": "", "repos": ["https://github.com/Owner/Repo.#frag"],
@@ -247,8 +249,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
         with mock.patch.object(services.judgment, "screen_findings",
                                side_effect=screen):
             self._merge(finding)
-        self.assertEqual(seen["findings"]["repos"],
-                         [{"url": "https://github.com/owner/repo"}],
+        self.assertEqual([e["url"] for e in seen["findings"]["repos"]],
+                         ["https://github.com/owner/repo"],
                          "the gate must see the key publication serves")
         self.assertTrue(
             models.Entry.objects.filter(key="https://github.com/owner/repo").exists())
@@ -272,7 +274,9 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
         self.assertTrue(
             models.Entry.objects.filter(key="https://example.com/x").exists())
 
-    def test_dropped_url_never_republished_as_source(self):
+    def test_source_stays_when_gate_drops_same_url_link(self):
+        """Worker and import parity: the gate filters repos and links, never
+        the finding's own source page (operator decision 2026-12-31)."""
         finding = {"source": "https://planted.test/x", "summary": "s",
                    "repos": [], "prompts": [],
                    "links": [{"url": "https://planted.test/x", "title": "p"},
@@ -282,15 +286,53 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                                              "related": {"https://planted.test/x": 0.01}}):
             stats = self._merge(finding)
         self.assertEqual(stats["links"], 1)
-        self.assertEqual(stats["updated"], 0,
-                         "a dropped url must not become the source entry")
-        self.assertFalse(
+        self.assertEqual(stats["updated"], 1, "the source page itself stays")
+        self.assertTrue(
             models.Entry.objects.filter(key="https://planted.test/x").exists())
         keeper = models.Entry.objects.get(key="https://keep.test/y")
-        self.assertNotIn(
-            "https://planted.test/x",
-            keeper.contributions.get(user=self.user).data.get("sources") or [],
-            "a dropped url must not attach to other entries")
+        self.assertEqual(
+            keeper.contributions.get(user=self.user).data["sources"],
+            ["https://planted.test/x"])
+
+    def test_legacy_lowercase_entry_reuse_is_accepted(self):
+        """An entry with an old lowercase GitHub key is reused, keeping its
+        stored key, as in the worker and the import (publication.link_entry);
+        the gate saw the cased url (operator decision on blocker 18)."""
+        models.Entry.objects.create(collection=self.personal, kind="link",
+                                    key=LEGACY)
+        finding = {"source": CASED, "repos": [CASED],
+                   "installs": {CASED: "pip install x"},
+                   "links": [], "prompts": []}
+        with mock.patch.object(services.judgment, "screen_findings",
+                               return_value={"danger": 0.0, "related": {}}):
+            stats = self._merge(finding)
+        self.assertFalse(
+            models.Entry.objects.filter(key=CASED).exists(),
+            "the case-preserving key must not duplicate the legacy entry")
+        contribution = models.Contribution.objects.get(
+            entry__key=LEGACY, user=self.user)
+        self.assertEqual(contribution.data["install"], "pip install x")
+
+    def test_dropped_lowercase_url_keeps_cased_variant_accepted(self):
+        """A dropped lowercase url does not filter the cased variant: they are
+        different keys, and the cased contribution lands on the reused legacy
+        entry (operator decision on blockers 19 and 20)."""
+        models.Entry.objects.create(collection=self.personal, kind="link",
+                                    key=LEGACY)
+        finding = {"source": "", "repos": [],
+                   "links": [{"url": LEGACY, "title": "old"},
+                             {"url": CASED, "title": "new"}],
+                   "prompts": []}
+        with mock.patch.object(services.judgment, "screen_findings",
+                               return_value={"danger": 0.1,
+                                             "related": {LEGACY: 0.01}}):
+            stats = self._merge(finding)
+        self.assertEqual(stats["links"], 1)
+        self.assertEqual(
+            models.Entry.objects.filter(collection=self.personal).count(), 1)
+        self.assertTrue(
+            models.Contribution.objects.filter(entry__key=LEGACY,
+                                               user=self.user).exists())
 
     def test_no_live_screening_with_inherited_key(self):
         finding = {"source": "https://example.com/s", "summary": "desc lands",
@@ -336,7 +378,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
         with mock.patch.object(services.judgment, "screen_findings",
                                return_value=self._withhold()):
             stats = self._merge(finding)
-        self.assertEqual(stats["withheld"], 1)
+        self.assertEqual(len(stats["gate"]), 1)
+        self.assertIn("findings withheld", stats["gate"][0])
         self.assertEqual(stats["links"], 0)
         self.assertFalse(
             models.Entry.objects.filter(collection=self.personal).exists(),
@@ -357,7 +400,7 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                 mock.patch.object(services.judgment, "tag_links", return_value=[]):
             call_command("add_extracted", "--user", self.user.email,
                          str(path), stdout=out_io)
-        self.assertIn("withheld 1", out_io.getvalue())
+        self.assertIn("findings withheld", out_io.getvalue())
         for contribution in models.Contribution.objects.filter(user=self.user):
             self.assertNotIn("install", contribution.data,
                              "add_extracted served an install despite withhold")
@@ -375,7 +418,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                                              "related": {lib.repo_url(planted_repo): 0.01,
                                                          planted_url: 0.01}}):
             stats = self._merge(finding)
-        self.assertEqual(stats["withheld"], 0)
+        self.assertEqual(stats["gate"],
+                         ["https://example.com/s: screening dropped 2 unrelated entries"])
         self.assertEqual(stats["links"], 1, "planted entries survived screening")
         self.assertFalse(
             models.Entry.objects.filter(key=lib.repo_url(planted_repo)).exists())
@@ -393,7 +437,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                                side_effect=services.judgment.JudgmentError("boom")):
             stats = self._merge(finding)
         self.assertEqual(stats["links"], 1)
-        self.assertEqual(stats["unscreened"], 1, "gate failure must be counted")
+        self.assertEqual(len(stats["gate"]), 1, "gate failure must be reported")
+        self.assertIn("screening unavailable", stats["gate"][0])
         keeper = models.Entry.objects.get(key=lib.repo_url("keeper/one"))
         self.assertEqual(
             keeper.contributions.get(user=self.user).data["install"],
@@ -411,7 +456,7 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
                                   side_effect=services.judgment.JudgmentError("boom")):
             call_command("add_extracted", "--user", self.user.email,
                          str(path), stdout=out_io)
-        self.assertIn("stored without screening", out_io.getvalue())
+        self.assertIn("screening unavailable", out_io.getvalue())
         entry = models.Entry.objects.get(key=lib.repo_url("keeper/one"))
         self.assertEqual(
             entry.contributions.get(user=self.user).data["install"],
@@ -432,7 +477,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
             stats = self._merge(finding)
         self.assertEqual(seen["findings"]["installs"], [install],
                          "the gate must see the full install command")
-        self.assertEqual(stats["withheld"], 1)
+        self.assertEqual(len(stats["gate"]), 1)
+        self.assertIn("findings withheld", stats["gate"][0])
         self.assertFalse(models.Contribution.objects.filter(user=self.user).exists())
 
     def test_gate_sees_every_install_value(self):
@@ -464,7 +510,8 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
         with mock.patch.object(services.judgment, "screen_findings",
                                return_value=self._withhold()):
             stats = self._merge(finding)
-        self.assertEqual(stats["withheld"], 1)
+        self.assertEqual(len(stats["gate"]), 1)
+        self.assertIn("findings withheld", stats["gate"][0])
         self.assertEqual(stats["updated"], 0)
         self.assertFalse(
             models.Entry.objects.filter(collection=self.personal).exists(),
