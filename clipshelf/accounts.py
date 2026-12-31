@@ -987,7 +987,9 @@ def require_reauth(request, body) -> None:
 
 class HeadlessBodyLimitMiddleware:
     """Answers 413 for a /_allauth/ body above api.MAX_BODY_BYTES before
-    any view or middleware reads it. allauth's headless restkit parses the
+    any view or later middleware reads it, directly after
+    SecurityMiddleware so the HTTPS redirect and the HSTS header still
+    apply to the refused request. allauth's headless restkit parses the
     full body with json.loads before its own input checks, and one ~32 MiB
     parse costs ~800 MiB of process memory. DATA_UPLOAD_MAX_MEMORY_SIZE
     must keep the 32 MiB import ceiling, so the headless prefix carries

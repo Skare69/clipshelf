@@ -156,11 +156,12 @@ ROOT_URLCONF = "clipshelf.urls"
 WSGI_APPLICATION = "clipshelf.project.wsgi.application"
 SITE_ID = 1
 MIDDLEWARE = [
-    # First, so no later middleware or view can read a /_allauth/ body past
-    # the headless cap: allauth parses the whole body with json.loads
-    # before its own input checks (security audit CLIP-389).
-    "clipshelf.accounts.HeadlessBodyLimitMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    # Directly after SecurityMiddleware: it answers the HTTPS redirect
+    # first and its HSTS header rides on the refusal below, and nothing
+    # later may read a /_allauth/ body past the cap — allauth parses the
+    # whole body with json.loads before its own input checks (CLIP-389).
+    "clipshelf.accounts.HeadlessBodyLimitMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
 ]
