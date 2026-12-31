@@ -3386,14 +3386,17 @@ class EntryApiTests(ApiTestCase):
         # one expanding char plus a 241-char term: 31,760 overlapping
         # occurrences, none fitting. A per-occurrence rescan of the span
         # walks hundreds of millions of chars for one entry; the search
-        # must stay one pass, and the earliest hit is cut at the cap
+        # must stay one pass, and the earliest hit is cut at the cap.
+        # The client is built before the timer, so the span covers the GET
+        # alone; the bound is a regression guard, not a benchmark
         entry, _ = self._contribute(
             self.alice, self.alice_personal, "https://example.com/expanded-run")
         Contribution.objects.filter(entry=entry, user=self.alice).update(
             data={"text": "İ" + "a" * 32000}
         )
+        client = self._login(self.alice)
         began = time.perf_counter()
-        response = self._login(self.alice).get("/api/entries", {"q": "a" * 241})
+        response = client.get("/api/entries", {"q": "a" * 241})
         took = time.perf_counter() - began
         snippet = response.json()["entries"][0]["snippet"]
         self.assertEqual(snippet["field"], "text")
