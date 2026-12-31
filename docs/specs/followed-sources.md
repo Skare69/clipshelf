@@ -97,8 +97,10 @@ to 409).
    existing backoff, capped at 1 h), leave `last_check` and the seen ledger
    untouched, and return the status string. Never raise.
 2. On success: decide the queue candidates — all posts when the backfill is
-   done or `full_backfill` is set; otherwise the newest `follow_backfill_cap`
-   posts. Mark **every** listed post seen, then queue each unseen candidate
+   done or `full_backfill` is set; otherwise the newest posts that still fit
+   under `follow_backfill_cap` after the posts earlier interrupted cycles of
+   this backfill already queued (they count against the cap). Mark **every**
+   listed post seen, then queue each unseen candidate
    through `services.accept_capture(user, crid, post_url, None, follow=source)`.
    The capture lands in the user's default destination (existing
    `destination_for` fallback). `crid = uuid5(NAMESPACE_URL, f"{source.id}:{post_id}")`,
@@ -111,8 +113,9 @@ to 409).
    check never raises for it, so the coordinator's schedule decides the
    retry, not an exception.
 3. Success bookkeeping in one transaction: `last_check = now`, `last_error`
-   cleared, `failures = 0`, `backfill_done = True`,
-   `next_check = now + follow_poll_seconds`.
+   cleared, `failures = 0`, `backfill_done = True` unless the pending-job
+   bound interrupted the backfill (it stays `False`, so the next cycle
+   continues under the cap), `next_check = now + follow_poll_seconds`.
 
 Per post, the seen row is inserted in its own `transaction.atomic()` block;
 `IntegrityError` (a concurrent listing won) skips the queue step. This makes a

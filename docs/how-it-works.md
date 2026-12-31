@@ -120,7 +120,9 @@ default), reads post ids and URLs only, and queues each new post as an
 ordinary capture with the topic tag on the entry. The first check after a
 follow queues at most the newest 50 posts (the backfill cap); older posts in
 the listing window are recorded as seen and never queued, unless you turn on
-"Include older posts on the first check".
+"Include older posts on the first check". A full pending-job queue can split
+this first check over several cycles. The cap still bounds the total across
+those cycles.
 
 - A seen-post ledger with a unique constraint per source and post means a post
   is never queued twice, even when two listings run at the same time.
