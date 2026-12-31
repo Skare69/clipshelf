@@ -523,36 +523,51 @@ def _entry_or_404(user, entry_id, api_key=None):
     return entry
 
 
+def _value_span(value, hay, pos, length):
+    # map a match span of the lowered text back onto the original string:
+    # both ends become the original chars that lower into the span
+    if len(hay) == len(value):
+        return pos, pos + length
+    v_start = v_end = len(value)
+    walked = 0
+    for index, char in enumerate(value):
+        width = len(char.lower())
+        if v_start == len(value) and walked + width > pos:
+            v_start = index
+        if walked >= pos + length:
+            v_end = index
+            break
+        walked += width
+    return v_start, v_end
+
+
 def _match_snippet(item, terms):
-    # snippet window: at most 80 chars before the earliest hit, 240 chars max;
-    # the match span and both edges come from the string that is sliced, the
-    # edge searches stop at the match, and the window trades leading context
-    # for the whole match when the two do not both fit.
+    # snippet window: at most 80 chars before the shown hit, 240 chars max.
+    # The window shows the earliest term occurrence that fits whole in the
+    # 240 chars; when no occurrence fits, it shows the earliest one cut at
+    # the cap. Match spans and edges come from the string that is sliced,
+    # and the edge searches stop at the shown span.
     for field in ("title", "desc", "summary", "text", "url"):
         value = str(item.get(field) or "")
         hay = value.lower()
-        hit = hit_len = -1
+        fitting = earliest = None
         for term in terms:
-            pos = hay.find(term)
-            if pos >= 0 and (hit == -1 or pos < hit):
-                hit, hit_len = pos, len(term)
-        if hit >= 0:
-            if len(hay) == len(value):
-                v_start, v_end = hit, hit + hit_len
-            else:
-                # lowering can grow the text (U+0130 lowers to two chars);
-                # map the lowered match span back onto the original string,
-                # onto the chars that lower into the matched span
-                v_start = v_end = len(value)
-                walked = 0
-                for index, char in enumerate(value):
-                    span = len(char.lower())
-                    if v_start == len(value) and walked + span > hit:
-                        v_start = index
-                    if walked >= hit + hit_len:
-                        v_end = index
-                        break
-                    walked += span
+            scan = 0
+            while True:
+                pos = hay.find(term, scan)
+                if pos < 0:
+                    break
+                span = _value_span(value, hay, pos, len(term))
+                if earliest is None or span[0] < earliest[0]:
+                    earliest = span
+                if span[1] - span[0] <= 240:
+                    if fitting is None or span[0] < fitting[0]:
+                        fitting = span
+                    break
+                scan = pos + 1
+        chosen = fitting or earliest
+        if chosen is not None:
+            v_start, v_end = chosen
             start = max(0, v_start - 80)
             if v_end - start > 240 and v_end - v_start <= 240:
                 start = max(0, v_end - 240)

@@ -3369,17 +3369,65 @@ class EntryApiTests(ApiTestCase):
 
     def test_snippet_maps_a_match_inside_a_lowercase_expansion(self):
         # U+0307 matches inside the lowering of İ, so the hit must map onto
-        # İ itself and the window must stop at the space after it, not skip
-        # that space and cut the next run
+        # İ itself: the window opens 80 chars before İ and stops at the
+        # space after it. The prefix is longer than the context budget, so a
+        # wrong mapping shifts the visible window start and loses context.
         entry, _ = self._contribute(
             self.alice, self.alice_personal, "https://example.com/expansion-hit")
         Contribution.objects.filter(entry=entry, user=self.alice).update(
-            data={"text": "see İ " + "b" * 300}
+            data={"text": "y" * 100 + "İ" + " " + "b" * 300}
         )
         response = self._login(self.alice).get("/api/entries", {"q": "̇"})
         snippet = response.json()["entries"][0]["snippet"]
         self.assertEqual(snippet["field"], "text")
-        self.assertEqual(snippet["text"], "see İ")
+        self.assertEqual(snippet["text"], "y" * 80 + "İ")
+
+    def test_snippet_shows_a_later_occurrence_when_the_first_spans_past_the_cap(self):
+        # the first occurrence spans 241 chars on the original text (its İ
+        # lowers to two chars), so no 240-char window can hold it whole; the
+        # second occurrence fits and the window must show it in full
+        u = "https://e.com/" + "a" * 225 + "İ"
+        self.assertEqual(len(u), 240)
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/capped-span")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": "x" * 100 + u.lower() + " " + u}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": u})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertIn(u, snippet["text"])
+        self.assertLessEqual(len(snippet["text"]), 240)
+
+    def test_snippet_shows_a_fitting_term_when_the_earliest_spans_past_the_cap(self):
+        # the earliest hit is a 241-char run that no window can hold whole;
+        # the later term fits, and the snippet must show that term complete
+        query = "a" * 241 + " needle"
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/long-lead")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": "x" * 100 + query}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": query})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertIn("needle", snippet["text"])
+        self.assertLessEqual(len(snippet["text"]), 240)
+
+    def test_snippet_cuts_an_unshowable_match_at_the_cap(self):
+        # no occurrence of a 250-char term fits a 240-char window; the
+        # snippet still names the field and shows the match head cut at the
+        # cap instead of dropping the snippet
+        query = "a" * 250
+        entry, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/oversize-term")
+        Contribution.objects.filter(entry=entry, user=self.alice).update(
+            data={"text": query + " " + query}
+        )
+        response = self._login(self.alice).get("/api/entries", {"q": query})
+        snippet = response.json()["entries"][0]["snippet"]
+        self.assertEqual(snippet["field"], "text")
+        self.assertEqual(snippet["text"], "a" * 240)
 
     def test_snippet_shows_the_whole_match_when_it_needs_the_window(self):
         # an 80-char context budget leaves only 160 chars of room for a
