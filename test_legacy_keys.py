@@ -151,7 +151,10 @@ class PublicationIdentityTests(TestCase):
 
 
 class KeysFixtureMixin:
-    """Data dir plus one user and their personal collection."""
+    """Data dir plus one user and their personal collection. The findings
+    gate is pinned off so an inherited screening key can never turn a merge
+    test into live screening requests; tests under test exercise the gate by
+    patching judgment.available back on inside their own context."""
 
     def setUp(self):
         tmp = tempfile.mkdtemp(prefix="clipshelf-keys-")
@@ -162,6 +165,9 @@ class KeysFixtureMixin:
         self.tmp = tmp
         self.user = User.objects.create_user(username="m", email="m@example.com")
         self.personal = services.personal_collection(self.user)
+        gate = mock.patch.object(services.judgment, "available", return_value=False)
+        gate.start()
+        self.addCleanup(gate.stop)
 
 
 class MergeVariantTests(KeysFixtureMixin, TestCase):
@@ -209,6 +215,118 @@ class MergeGateTests(KeysFixtureMixin, TestCase):
 
     def _withhold(self):
         return {"danger": services.judgment.WITHHOLD_DANGER, "related": {}}
+
+    def test_gate_sees_the_stored_source_key(self):
+        raw = "https://example.com/page.#frag"
+        finding = {"source": raw, "summary": "s", "repos": [], "links": [],
+                   "prompts": []}
+        seen = {}
+
+        def screen(state, api_key=None):
+            seen.update(state)
+            return {"danger": 0.0, "related": {}}
+
+        with mock.patch.object(services.judgment, "screen_findings",
+                               side_effect=screen):
+            self._merge(finding)
+        self.assertEqual(seen["findings"]["source"], "https://example.com/page",
+                         "the gate must see the key publication serves")
+        self.assertTrue(
+            models.Entry.objects.filter(key=seen["findings"]["source"]).exists(),
+            "the gate verdict must apply to the stored entry key")
+
+    def test_gate_sees_the_stored_repo_key(self):
+        finding = {"source": "", "repos": ["https://github.com/Owner/Repo.#frag"],
+                   "installs": {}, "links": [], "prompts": []}
+        seen = {}
+
+        def screen(state, api_key=None):
+            seen.update(state)
+            return {"danger": 0.0, "related": {}}
+
+        with mock.patch.object(services.judgment, "screen_findings",
+                               side_effect=screen):
+            self._merge(finding)
+        self.assertEqual(seen["findings"]["repos"],
+                         [{"url": "https://github.com/owner/repo"}],
+                         "the gate must see the key publication serves")
+        self.assertTrue(
+            models.Entry.objects.filter(key="https://github.com/owner/repo").exists())
+
+    def test_gate_sees_the_stored_link_key(self):
+        finding = {"source": "", "repos": [],
+                   "links": [{"url": "https://example.com/x.#f", "title": "t"}],
+                   "prompts": []}
+        seen = {}
+
+        def screen(state, api_key=None):
+            seen.update(state)
+            return {"danger": 0.0, "related": {}}
+
+        with mock.patch.object(services.judgment, "screen_findings",
+                               side_effect=screen):
+            self._merge(finding)
+        self.assertEqual(seen["findings"]["links"],
+                         [{"url": "https://example.com/x", "title": "t"}],
+                         "the gate must see the key publication serves")
+        self.assertTrue(
+            models.Entry.objects.filter(key="https://example.com/x").exists())
+
+    def test_dropped_url_never_republished_as_source(self):
+        finding = {"source": "https://planted.test/x", "summary": "s",
+                   "repos": [], "prompts": [],
+                   "links": [{"url": "https://planted.test/x", "title": "p"},
+                             {"url": "https://keep.test/y", "title": "k"}]}
+        with mock.patch.object(services.judgment, "screen_findings",
+                               return_value={"danger": 0.1,
+                                             "related": {"https://planted.test/x": 0.01}}):
+            stats = self._merge(finding)
+        self.assertEqual(stats["links"], 1)
+        self.assertEqual(stats["updated"], 0,
+                         "a dropped url must not become the source entry")
+        self.assertFalse(
+            models.Entry.objects.filter(key="https://planted.test/x").exists())
+        keeper = models.Entry.objects.get(key="https://keep.test/y")
+        self.assertNotIn(
+            "https://planted.test/x",
+            keeper.contributions.get(user=self.user).data.get("sources") or [],
+            "a dropped url must not attach to other entries")
+
+    def test_no_live_screening_with_inherited_key(self):
+        finding = {"source": "https://example.com/s", "summary": "desc lands",
+                   "repos": [], "links": [], "prompts": []}
+        with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "env-key"}), \
+                mock.patch.object(services.judgment, "ask") as ask:
+            extracted_merge.merge_findings(self.user, [finding])
+        ask.assert_not_called()
+        entry = models.Entry.objects.get(collection=self.personal)
+        self.assertEqual(
+            entry.contributions.get(user=self.user).data["desc"], "desc lands")
+
+    def test_command_makes_no_live_request_with_inherited_key(self):
+        finding = {"source": "https://example.com/s", "repos": ["keeper/one"],
+                   "installs": {"keeper/one": "pip install keeper"},
+                   "links": [], "prompts": []}
+        path = Path(self.tmp) / "findings.json"
+        path.write_text(json.dumps(finding), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "env-key"}), \
+                mock.patch.object(services.judgment, "ask") as ask:
+            call_command("add_extracted", "--user", self.user.email,
+                         str(path), stdout=StringIO())
+            call_command("add_extracted", "--user", self.user.email,
+                         str(path), stdout=StringIO())
+        ask.assert_not_called()
+
+    def test_legacy_reuse_makes_no_live_request_with_inherited_key(self):
+        key = "https://github.com/foo/bar/blob/Main/ReadMe.md"
+        legacy = models.Entry.objects.create(collection=self.personal,
+                                             kind="link", key=key)
+        finding = {"source": key, "repos": [], "links": [], "prompts": []}
+        with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "env-key"}), \
+                mock.patch.object(services.judgment, "ask") as ask:
+            extracted_merge.merge_findings(self.user, [finding])
+        ask.assert_not_called()
+        self.assertTrue(legacy.contributions.exists())
 
     def test_danger_withhold_merges_nothing(self):
         finding = {"source": "https://example.com/s", "summary": "s",

@@ -14,9 +14,10 @@ def merge_findings(user, skill_findings, origin="extracted"):
     objects keyed by repo) into the user's Personal collection with legacy
     add_extracted semantics (longer text wins, tags/sources union). Every
     finding passes the same TypeSafe findings gate (services.screening_gate)
-    as the worker and the import: a withheld finding merges nothing, entries
-    the screener finds unrelated are dropped, and a gate failure stores the
-    merge but is counted in stats["unscreened"]."""
+    as the worker and the import: a withheld finding merges nothing, a url the
+    screener finds unrelated is dropped from the whole finding (source entry
+    and sources attachments included), and a gate failure stores the merge
+    but is counted in stats["unscreened"]."""
     personal = services.personal_collection(user)
     stats = {"links": 0, "prompts": 0, "updated": 0, "withheld": 0, "unscreened": 0}
     now = timezone.now()
@@ -48,12 +49,15 @@ def merge_findings(user, skill_findings, origin="extracted"):
     # TypeSafe findings gate, same as the worker (services.store_findings) and
     # the import (imports._screen_plans): every finding is screened before
     # anything is stored, outside the transaction. A withheld finding merges
-    # nothing; a gate transport failure stores and is counted in
-    # stats["unscreened"] so the command reports it instead of plain success.
+    # nothing; a dropped url is removed from the whole finding (source entry
+    # and sources attachments included); a gate transport failure stores and
+    # is counted in stats["unscreened"] so the command reports it.
     gated = {}
+    dropped = {}
     withheld_fis = set()
     for fi, finding in enumerate(skill_findings):
         view = _screening_view(finding)
+        before = {e["url"] for e in view["repos"]} | {e["url"] for e in view["links"]}
         view, reason = services.screening_gate(
             services.screening_material(
                 {"title": view["source"], "desc": view["summary"], "text": ""}),
@@ -66,6 +70,10 @@ def merge_findings(user, skill_findings, origin="extracted"):
                for w in view.get("warnings") or []):
             stats["unscreened"] += 1
         gated[fi] = view
+        gone = before - ({e["url"] for e in view["repos"]}
+                         | {e["url"] for e in view["links"]})
+        if gone:
+            dropped[fi] = gone
     with transaction.atomic():
         for fi, finding in enumerate(skill_findings):
             if fi in withheld_fis:
@@ -73,7 +81,10 @@ def merge_findings(user, skill_findings, origin="extracted"):
             view = gated.get(fi)
             kept_repos = {e["url"] for e in view["repos"]} if view else None
             kept_links = {e["url"] for e in view["links"]} if view else None
+            gone = dropped.get(fi) or set()
             source = lib.norm(str(finding.get("source", "")))
+            if source and _stored_url(source) in gone:
+                source = None  # gate dropped this url: never store or attach it
             cats = finding.get("categories") or {}
             installs = finding.get("installs") or {}
             if source:
@@ -82,7 +93,8 @@ def merge_findings(user, skill_findings, origin="extracted"):
                                         sources=[source], now=now):
                     stats["updated"] += 1
             for repo in finding.get("repos") or []:
-                if kept_repos is not None and lib.repo_url(repo) not in kept_repos:
+                if (kept_repos is not None
+                        and _stored_url(lib.repo_url(repo)) not in kept_repos):
                     continue  # screener dropped this entry as unrelated
                 entry = _merge_entry(personal, user, lib.repo_url(repo))
                 if entry and _merge_own(entry, user, origin,
@@ -92,7 +104,7 @@ def merge_findings(user, skill_findings, origin="extracted"):
                     stats["links"] += 1
             for li, link in enumerate(finding.get("links") or []):
                 url, title, tag = meta[(fi, li)]
-                if kept_links is not None and url not in kept_links:
+                if kept_links is not None and _stored_url(url) not in kept_links:
                     continue  # screener dropped this entry as unrelated
                 entry = _merge_entry(personal, user, url)
                 if entry and _merge_own(entry, user, origin, title=title,
@@ -112,19 +124,27 @@ def merge_findings(user, skill_findings, origin="extracted"):
     return stats
 
 
+def _stored_url(url):
+    """The exact entry key storage mints for url: publication.link_key over
+    the normed form. Every url the gate sees and every membership check in
+    the merge loop goes through this one derivation, so the gate verdict
+    always applies to the string the library stores and serves."""
+    return publication.link_key(url) if url else ""
+
+
 def _screening_view(finding):
     """Worker findings shape (services.screening_gate input) for one skill
-    finding, with nothing cut: the gate must see everything the merge can
-    store, so installs, repos and links ride whole. The worker and import
-    keep the same property by capping at validation, before both the gate
-    and storage. lib.norm and lib.repo_url rejects become "" and the merge
-    skips them exactly like the ungated loop below."""
+    finding, with nothing cut, under the exact keys storage mints
+    (_stored_url): the gate must see everything the merge can store. The
+    worker and import keep the same property by capping at validation,
+    before both the gate and storage. lib.norm and lib.repo_url rejects
+    become "" and the merge skips them exactly like the loop below."""
     return {
-        "source": lib.norm(str(finding.get("source", ""))) or "",
+        "source": _stored_url(lib.norm(str(finding.get("source", "")))),
         "summary": str(finding.get("summary", "")),
-        "repos": [{"url": lib.repo_url(str(r)) or ""}
+        "repos": [{"url": _stored_url(lib.repo_url(str(r)))}
                   for r in finding.get("repos") or []],
-        "links": [{"url": lib.norm(str(link.get("url", ""))) or "",
+        "links": [{"url": _stored_url(lib.norm(str(link.get("url", "")))),
                    "title": str(link.get("title", ""))}
                   for link in finding.get("links") or []],
         "installs": [str(v) for v in (finding.get("installs") or {}).values()],

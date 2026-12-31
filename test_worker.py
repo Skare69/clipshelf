@@ -61,6 +61,12 @@ class WorkerMixin:
         cfg.llm_base_url = "http://llm.test"
         cfg.llm_model = "test-model"
         cfg.save()
+        # Pin the findings gate off so an inherited screening key can never
+        # turn a test into live screening requests; tests under test patch
+        # judgment.available back on inside their own context.
+        gate = mock.patch.object(services.judgment, "available", return_value=False)
+        gate.start()
+        self.addCleanup(gate.stop)
 
     def start_worker(self):
         """Run worker.main(once=True) in a daemon thread the teardown owns.
