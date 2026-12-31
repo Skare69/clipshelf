@@ -195,7 +195,8 @@ def validate_video_file(path):
     if not probe:
         raise OSError("ffprobe not installed")
     cmd = [probe, "-v", "error", "-protocol_whitelist", "file",
-           "-show_entries", "format=duration:stream=codec_type", "-of", "json", path]
+           "-show_entries", "format=duration:stream=codec_type,width,height",
+           "-of", "json", path]
     proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
     if proc.returncode != 0:
         raise ValueError(f"ffprobe rejected file: {proc.stderr.decode(errors='replace')[:300]}")
@@ -203,6 +204,16 @@ def validate_video_file(path):
     streams = info.get("streams") or []
     if not any(s.get("codec_type") == "video" for s in streams):
         raise ValueError("no video stream")
+    # frame extraction decodes at source size before the scale filter, so a
+    # page-controlled frame must fit the image path's decoded-pixel bound
+    # before ffmpeg ever runs (CLIP-397: a 16000x16000 fixture peaked at
+    # 815 MiB decoder RSS)
+    for s in streams:
+        width, height = s.get("width"), s.get("height")
+        if (s.get("codec_type") == "video" and isinstance(width, int)
+                and isinstance(height, int) and width > 0 and height > 0
+                and width * height > IMAGE_AREA_MAX):
+            raise ValueError(f"frame dimensions {width}x{height} exceed bound")
     duration = float((info.get("format") or {}).get("duration") or 0)
     if duration > VIDEO_MAX_DURATION:
         raise ValueError(f"duration {duration:.0f}s exceeds {VIDEO_MAX_DURATION}s bound")

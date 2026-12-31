@@ -1477,6 +1477,74 @@ def test_acquisition_mutant_pins(tmp):
     assert out["title"] == "T" * 500 and out["desc"] == "D" * 4000
 
 
+def test_video_frame_bounds(tmp):
+    """CLIP-397: validate_video_file refuses a page-controlled frame that
+    exceeds the decoded-pixel bound before frame extraction can decode it.
+    ffmpeg decodes at source size before the scale filter; validation run
+    #CLIP-403 measured 815 MiB decoder RSS on a 16000x16000 fixture, so the
+    probe must enforce the image path's area bound on every video stream."""
+    def probe_reply(payload):
+        junk = os.path.join(tmp, "cs397-input.mp4")
+        with open(junk, "wb") as fh:
+            fh.write(b"not a video")
+        info = os.path.join(tmp, "cs397-probe.json")
+        with open(info, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload))
+        probe = os.path.join(tmp, "ffprobe-cs397")
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\ncat {info}\n")
+        os.chmod(probe, 0o755)
+        with mock.patch.object(acq.shutil, "which", return_value=probe):
+            return acq.validate_video_file(junk)
+
+    # stub-probe bounds: an over-bound video stream is refused with the
+    # honest message even behind an audio stream, the exact bound stays
+    # acceptable, and unknown or non-integer dimensions neither crash nor
+    # refuse (ffprobe omits width/height rather than lying about them)
+    for dims in ((8192, 5120), (16000, 16000), (5001, 8000)):
+        try:
+            probe_reply({"streams": [{"codec_type": "audio"},
+                                     {"codec_type": "video", "width": dims[0],
+                                      "height": dims[1]}],
+                         "format": {"duration": "1.0"}})
+            raise AssertionError(f"{dims} accepted")
+        except ValueError as exc:
+            assert str(exc) == f"frame dimensions {dims[0]}x{dims[1]} exceed bound", str(exc)
+    assert probe_reply({"streams": [{"codec_type": "video", "width": 5000,
+                                     "height": 8000}],
+                        "format": {"duration": "1.0"}}) == {"duration": 1.0}
+    assert probe_reply({"streams": [{"codec_type": "video"}],
+                        "format": {"duration": "2.5"}}) == {"duration": 2.5}
+    assert probe_reply({"streams": [{"codec_type": "video", "width": "8192",
+                                     "height": "5120"}],
+                        "format": {"duration": "1.0"}}) == {"duration": 1.0}
+
+    # real fixtures: one-frame mp4s through the installed ffmpeg; the
+    # refusal names the dimensions, so it lands before any frame-extraction
+    # decode (ffmpeg is a runtime requirement, absence must fail loudly)
+    ffbin = acq.shutil.which("ffmpeg")
+    assert ffbin, "ffmpeg must be installed for the video validation fixtures"
+    for (w, h), ok in (((1280, 720), True), ((8192, 5120), False)):
+        with tempfile.TemporaryDirectory(prefix="cs397-") as fdir:
+            path = os.path.join(fdir, "v.mp4")
+            enc = acq.subprocess.run(
+                [ffbin, "-v", "error", "-f", "lavfi",
+                 "-i", f"color=c=black:s={w}x{h}:r=1:d=1",
+                 "-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast",
+                 "-crf", "35", path],
+                capture_output=True, timeout=120, check=False)
+            assert enc.returncode == 0, enc.stderr.decode(errors="replace")[:300]
+            if ok:
+                meta = acq.validate_video_file(path)
+                assert isinstance(meta, dict) and 0 <= meta["duration"] <= 900, meta
+            else:
+                try:
+                    acq.validate_video_file(path)
+                    raise AssertionError(f"{w}x{h} accepted")
+                except ValueError as exc:
+                    assert str(exc) == f"frame dimensions {w}x{h} exceed bound", str(exc)
+
+
 def test_extractor_env_allowlist():
     """Extractor subprocesses get an allowlist env: a planted server secret is
     absent from the env argument acquisition passes, while PATH survives."""
@@ -5227,6 +5295,7 @@ def test():
         test_tiktok_host_dispatch(tmp)
         test_profile_listing_bounds(tmp)
         test_acquisition_mutant_pins(tmp)
+        test_video_frame_bounds(tmp)
         test_interpretation_regressions(tmp)
     test_direct_media_single_fetch()
     print("direct media ok")

@@ -1501,6 +1501,94 @@ def prop_foreign_labels(rng):
         assert got == expected, (got, expected)
 
 
+def prop_video_frame_bounds(rng):
+    """validate_video_file admits an ffprobe report exactly when a video
+    stream exists, no video stream carries positive integer dimensions whose
+    product exceeds the decoded-pixel bound, and the duration parses and
+    stays within the duration bound; everything else is an honest
+    ValueError, never another exception (CLIP-397). Width/height values
+    outside the ffprobe shape (strings, floats, null, containers) are
+    ignored, not crashes."""
+    def over(w, h):
+        return (isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0
+                and w * h > acquisition.IMAGE_AREA_MAX)
+
+    def pick_dim():
+        return rng.choice([8192, 5120, 16000, 1280, 720, 5000, 8000, 5001,
+                           640, 0, -4, rng.randint(-10, 20000),
+                           "8192", 8192.5, None, [8192], {"w": 8192}, ""])
+
+    with tempfile.TemporaryDirectory(prefix="cs-prop-video-") as tmp:
+        info = os.path.join(tmp, "probe.json")
+        probe = os.path.join(tmp, "ffprobe-fuzz")
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\ncat {info}\n")
+        os.chmod(probe, 0o755)
+        junk = os.path.join(tmp, "junk.mp4")
+        with open(junk, "wb") as fh:
+            fh.write(b"not a video")
+
+        def run(payload):
+            with open(info, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            with mock.patch.object(acquisition.shutil, "which",
+                                   return_value=probe):
+                try:
+                    return acquisition.validate_video_file(junk)
+                except ValueError:
+                    return None
+
+        # explicit examples first: the CLIP-403 acceptance fixtures, the
+        # exact bound, an unknown-dimensions stream, and no video stream
+        examples = [
+            ({"streams": [{"codec_type": "video", "width": 8192, "height": 5120}],
+              "format": {"duration": "1.0"}}, None),
+            ({"streams": [{"codec_type": "video", "width": 1280, "height": 720}],
+              "format": {"duration": "1.0"}}, 1.0),
+            ({"streams": [{"codec_type": "video", "width": 5000, "height": 8000}],
+              "format": {"duration": "1.0"}}, 1.0),
+            ({"streams": [{"codec_type": "video", "width": 5001, "height": 8000}],
+              "format": {"duration": "1.0"}}, None),
+            ({"streams": [{"codec_type": "video"}],
+              "format": {"duration": "1.0"}}, 1.0),
+            ({"streams": [], "format": {"duration": "1.0"}}, None),
+        ]
+        for payload, expected in examples:
+            got = run(payload)
+            if expected is None:
+                assert got is None, (payload, got)
+            else:
+                assert got == {"duration": expected}, (payload, got)
+        for _ in range(RUNS):
+            streams = []
+            for _ in range(rng.randint(0, 3)):
+                s = {}
+                if rng.random() < 0.8:
+                    s["codec_type"] = rng.choice(
+                        ["video", "audio", "data", "", 5, None])
+                if rng.random() < 0.8:
+                    s["width"] = pick_dim()
+                if rng.random() < 0.8:
+                    s["height"] = pick_dim()
+                streams.append(s)
+            raw_dur = rng.choice([None, "1.0", "905", "junk", 1, 2.5, 901, 0])
+            payload = {"streams": streams, "format": {"duration": raw_dur}}
+            try:
+                dur = float(raw_dur or 0)
+            except ValueError:
+                dur = None
+            videos = [s for s in streams if s.get("codec_type") == "video"]
+            ok = (bool(videos)
+                  and not any(over(s.get("width"), s.get("height"))
+                              for s in videos)
+                  and dur is not None and dur <= acquisition.VIDEO_MAX_DURATION)
+            got = run(payload)
+            if ok:
+                assert got == {"duration": dur}, (payload, got)
+            else:
+                assert got is None, (payload, got)
+
+
 PROPERTIES = [
     ("norm", prop_norm),
     ("legacy_media_path", prop_legacy_media_path),
@@ -1526,6 +1614,7 @@ PROPERTIES = [
     ("feed", prop_feed),
     ("bearer_header", prop_bearer_header),
     ("bounded_read", prop_bounded_read),
+    ("video_frame_bounds", prop_video_frame_bounds),
 ]
 
 
