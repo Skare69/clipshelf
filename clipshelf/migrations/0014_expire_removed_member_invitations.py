@@ -12,12 +12,18 @@ This backfill expires every still-live unaccepted row whose account
 accepted a later invitation to the same collection and holds no
 membership in it. A present member keeps every link: the membership
 check passes for them, exactly as runtime removal burns by mailed_to
-since v0.14.0. One exemption: a pending re-invite of the same account
-that has not reached the mailbox (mailed_at still null — v0.13.1 sent
-no mail for a re-invite inside the mail cooldown, so the delivered
-stale row is the only link that reached the member) keeps the
-delivered stale row alive. A mailed re-invite reaches the member on
-its own, so the stale row still expires.
+since v0.14.0.
+
+The backfill preserves nothing, on purpose. A re-invite whose mail the
+v0.13.1 cooldown suppressed, a stamped send the process never finished,
+a duplicate suppressed by a fresh delivered link, and an unstamped row
+the job skipped because the recipient was already a member all leave
+the same bookkeeping, so no rule over this table can tell a re-invite
+the member awaits from an artifact (a stamp is a send reservation, not
+a receipt). Preserving on a guess would re-admit a removed member
+without a fresh owner decision, so the safe side is to expire and let
+a fresh invite restore access: the cooldown counts only live rows, and
+after this backfill no stale live row can hold it.
 """
 
 from django.db import migrations
@@ -43,31 +49,7 @@ def expire_rows_of_removed_members(apps, schema_editor):
             collection_id=row.collection_id,
             user_id=row.mailed_to_id,
         ).exists()
-        if not accepted_later or still_member:
-            continue
-        last_join = (
-            CollectionInvitation.objects.filter(
-                collection_id=row.collection_id,
-                accepted_by_id=row.mailed_to_id,
-            )
-            .order_by("-accepted_at")
-            .values_list("accepted_at", flat=True)
-            .first()
-        )
-        # A re-invite inside the mail cooldown never mailed (the live
-        # mailed row held the 10-minute window), so the delivered stale
-        # row is the only link that reached the removed member: keep it.
-        # An unmailed row here was issued after the member's last
-        # acceptance; the stale row itself always predates it.
-        reinvited_unsent = CollectionInvitation.objects.filter(
-            collection_id=row.collection_id,
-            mailed_to_id=row.mailed_to_id,
-            accepted_by__isnull=True,
-            expires_at__gt=now,
-            created_at__gt=last_join,
-            mailed_at__isnull=True,
-        ).exists()
-        if not reinvited_unsent:
+        if accepted_later and not still_member:
             stale.append(row.pk)
     CollectionInvitation.objects.filter(pk__in=stale).update(expires_at=now)
 
