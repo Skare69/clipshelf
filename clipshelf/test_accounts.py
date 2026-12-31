@@ -12,6 +12,7 @@ import re
 import secrets
 import time
 from datetime import timedelta
+from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
 from urllib.parse import urlsplit
@@ -22,6 +23,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.db import connection
 from django.db.models import F
 from django.db.migrations.executor import MigrationExecutor
@@ -1705,6 +1707,61 @@ class MailBackendLeakTests(TestCase):
         self.assertNotIn("/password/reset/key/", stdout)
         self.assertNotIn("/password/reset/key/", stderr)
         self.assertEqual(len(mail.outbox), 0)
+class BootstrapAdminRecoveryTests(AccountTestCase):
+    """bootstrap_admin is the documented lockout recovery: it prints a
+    single-use reset link for a verified administrator too, enables a
+    disabled account instead of reporting success on it, and keeps the
+    token path-only while no origin is configured."""
+
+    NEW_PASSWORD = "recovered staple 777!"
+
+    def _run(self, **overrides):
+        out = StringIO()
+        overrides.setdefault("DEBUG", False)
+        with override_settings(**overrides):
+            call_command(
+                "bootstrap_admin", "--email", "admin@clipshelf.test", stdout=out
+            )
+        return out.getvalue()
+
+    def _reset_key_path(self, out):
+        match = re.search(r"/accounts/password/reset/key/\S+", out)
+        self.assertIsNotNone(match, out)
+        return match.group(0)
+
+    def test_verified_admin_gets_a_working_reset_link(self):
+        self.assertTrue(
+            EmailAddress.objects.filter(user=self.admin, verified=True).exists()
+        )
+        out = self._run(CLIPSHELF_ORIGIN="https://clipshelf.example")
+        path = self._reset_key_path(out)
+        self.assertIn("set a new password", out)
+        # allauth moves the key into a session-bound -set-password URL on GET;
+        # following it renders the form that accepts the new password.
+        response = self.client.get(path, follow=True)
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post(
+            response.request["PATH_INFO"],
+            {"password1": self.NEW_PASSWORD, "password2": self.NEW_PASSWORD},
+        )
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.check_password(self.NEW_PASSWORD))
+
+    def test_disabled_admin_is_enabled_before_admin_ready(self):
+        self.admin.is_active = False
+        self.admin.save(update_fields=["is_active"])
+        out = self._run(CLIPSHELF_ORIGIN="https://clipshelf.example")
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.is_active)
+        self.assertIn("enabled it for this recovery", out)
+        self.assertIn("admin ready", out)
+
+    def test_no_origin_prints_a_path_only_link(self):
+        out = self._run(CLIPSHELF_ORIGIN="")
+        self.assertNotIn("example.com", out)
+        self.assertTrue(
+            self._reset_key_path(out).startswith("/accounts/password/reset/key/")
+        )
 
 
 @override_settings(ROOT_URLCONF="clipshelf.urls", TEMPLATES=TEMPLATES)

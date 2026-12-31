@@ -26,21 +26,39 @@ class Command(BaseCommand):
         except DjangoValidationError as exc:
             raise CommandError(f"invalid email: {exc}")
         user, created = accounts.create_admin(email, verified=settings.DEBUG)
-        verified = EmailAddress.objects.filter(user=user, verified=True).exists()
-        if not verified and not settings.DEBUG:
-            # No SMTP is required for the very first administrator: the operator
-            # runs this command on the server, so hand them a single-use
-            # framework link that verifies the mailbox and sets the password.
-            from allauth.account import app_settings as account_settings
-            from allauth.account.adapter import get_adapter
-            from allauth.account.utils import user_pk_to_url_str
-
-            key = (f"{user_pk_to_url_str(user)}-"
-                   f"{account_settings.PASSWORD_RESET_TOKEN_GENERATOR().make_token(user)}")
-            setup_url = get_adapter().get_reset_password_from_key_url(key)
+        if not user.is_active:
+            # This command is the recovery path: the operator naming this
+            # address wants access back, so finish the promotion by enabling
+            # the account instead of reporting success on a locked one.
+            user.is_active = True
+            user.save(update_fields=["is_active"])
             self.stdout.write(self.style.WARNING(
-                f"{email} is not verified yet. Open this single-use link to set the "
-                f"password, then confirm the address from the account page:\n{setup_url}"))
+                f"{email} was disabled; enabled it for this recovery."))
+        verified = EmailAddress.objects.filter(user=user, verified=True).exists()
+        # No SMTP is needed: the operator runs this command on the server, so
+        # hand them a single-use framework link that sets the password. The
+        # reset only sets the password; it does not verify the mailbox.
+        # mail_url keeps the link path-only while no CLIPSHELF_ORIGIN is set,
+        # so the token never lands with a foreign host.
+        from allauth.account import app_settings as account_settings
+        from allauth.account.adapter import get_adapter
+        from allauth.account.utils import user_pk_to_url_str
+
+        key = (f"{user_pk_to_url_str(user)}-"
+               f"{account_settings.PASSWORD_RESET_TOKEN_GENERATOR().make_token(user)}")
+        setup_url = accounts.mail_url(
+            get_adapter().get_reset_password_from_key_url(key))
+        if verified:
+            self.stdout.write(self.style.WARNING(
+                f"{email} has a verified address. Open this single-use link to "
+                f"set a new password:\n{setup_url}"))
+        else:
+            self.stdout.write(self.style.WARNING(
+                f"{email} is not verified yet. Open this single-use link to set "
+                f"the password:\n{setup_url}\n"
+                "The reset does not verify the address; sign-in needs a verified "
+                "address, so confirm it by mail or mark its EmailAddress verified "
+                "from `python clipshelf.py shell`."))
         self.stdout.write(self.style.SUCCESS(
             f"admin ready: {email} (id={user.id}, created={created}, "
             f"verified={verified}, password={'set' if user.has_usable_password() and not created else 'unusable'})"))
