@@ -165,6 +165,13 @@ def validate_url(url, deadline=None):
     host = parts.hostname
     if not host:
         raise NetworkError("URL has no host")
+    try:
+        # http.client sends header bytes as latin-1/ascii: send punycode, and
+        # refuse labels the IDNA codec rejects (empty or over 63 bytes) here,
+        # so neither resolve_public nor the Host header leaks UnicodeError.
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise NetworkError(f"bad host {host[:255]!r}: {exc}")
     default = 443 if parts.scheme == "https" else 80
     if port is None:
         port = default
@@ -373,6 +380,13 @@ def fetch_public(url, max_bytes=DEFAULT_MAX_BYTES, timeout=DEFAULT_TIMEOUT,
                                  cap, deadline)
             return {"url": current, "body": body,
                     "content_type": _media_type(resp.headers.get("Content-Type"))}
+        except (http.client.HTTPException, ValueError) as exc:
+            # A hop can fail outside OSError: a chunked body that stops early
+            # raises IncompleteRead, and urljoin refuses a malformed redirect
+            # Location with ValueError. Callers handle NetworkError; a leaked
+            # hop error would abort a whole import batch (CLIP-386).
+            raise NetworkError(f"malformed response from {host[:255]}: "
+                               f"{str(exc)[:200]}") from exc
         finally:
             conn.close()
     raise NetworkError(f"more than {MAX_REDIRECTS} redirects")

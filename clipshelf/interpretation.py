@@ -12,6 +12,7 @@ list_models() wrap it. Tests fake _urlopen instead of reaching further in;
 the worker owns retries and policy around post().
 """
 import base64
+import http.client
 import io
 import json
 import os
@@ -206,7 +207,9 @@ def _request(method, url, key, payload, timeout):
         if exc.code in (401, 403):
             raise _TransportError("creds", exc.code) from None
         raise _TransportError("http", exc.code, detail) from None
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        # HTTPException: a response body that stops early raises IncompleteRead,
+        # which is neither URLError nor OSError (CLIP-386).
         if isinstance(exc, TimeoutError) or isinstance(
                 getattr(exc, "reason", None), TimeoutError):
             # a spent whole-request deadline and a per-op socket timeout both

@@ -2,6 +2,7 @@
 malformed media and output bounds. Offline: sockets and endpoints are faked."""
 import base64
 import gzip
+import http.client as http_client
 import json
 import io
 import random
@@ -243,6 +244,65 @@ def test_redirects_and_bounds():
             assert "404" in str(exc)
     finally:
         net.socket = original
+
+
+def test_fetch_hop_failures_become_network_errors():
+    # CLIP-386: http.client.IncompleteRead and a malformed redirect Location
+    # are neither OSError nor URL refusal; fetch_public must convert them to
+    # NetworkError so one bad media response cannot abort a whole import.
+    cut = b"80\r\n" + b"partial"   # chunk header declares 128 bytes, body sends 7
+    fake, original = patched(
+        {"example.com": [PUBLIC]},
+        [http(body=cut, extra=[("Transfer-Encoding", "chunked")])])
+    try:
+        try:
+            net.fetch_public("http://example.com/media.jpg")
+            raise AssertionError("truncated chunked body accepted")
+        except net.NetworkError as exc:
+            assert "example.com" in str(exc), str(exc)
+        assert fake.connected == [PUBLIC]
+    finally:
+        net.socket = original
+
+    # a redirect Location that cannot parse must fail the fetch, never leak
+    # ValueError (urljoin) out of import_export
+    fake, original = patched({"example.com": [PUBLIC]},
+                             [http(302, extra=[("Location", "http://[bad/")])])
+    try:
+        try:
+            net.fetch_public("http://example.com/go")
+            raise AssertionError("unparsable redirect accepted")
+        except net.NetworkError:
+            pass
+        assert fake.connected == [PUBLIC]
+    finally:
+        net.socket = original
+
+    # a non-ASCII host is IDNA-encoded: the Host header must be punycode,
+    # never raw Unicode (http.client would raise UnicodeEncodeError)
+    host = "中国.icom.museum"
+    puny = host.encode("idna").decode("ascii")
+    assert puny != host
+    fake, original = patched({puny: [PUBLIC]}, [http(body=b"ok")])
+    try:
+        out = net.fetch_public(f"http://{host}/page")
+        assert out["url"] == f"http://{host}/page"
+        assert b"Host: " + puny.encode("ascii") in fake.sent[0], fake.sent[0]
+    finally:
+        net.socket = original
+
+    # a 64-byte DNS label cannot IDNA-encode: refused before any socket
+    fake, original = patched({}, [])
+    try:
+        try:
+            net.fetch_public("http://" + "a" * 64 + ".example/")
+            raise AssertionError("over-long host label accepted")
+        except net.NetworkError as exc:
+            assert "host" in str(exc), str(exc)
+        assert fake.connected == []
+    finally:
+        net.socket = original
+    print("hop failures ok")
 
 
 def test_bounded_read_stops_after_compressed_member():
@@ -785,6 +845,34 @@ def test_import_media_bounds(tmp):
         net.fetch_public = real_fetch
         acq.validate_video_file = real_validate
     print("import bounds ok")
+
+
+def test_import_one_bad_media_keeps_batch(tmp):
+    # CLIP-386 acceptance: one cut media response (chunked body that stops
+    # early) warns on the slide and still returns both sources, instead of
+    # aborting the import with http.client.IncompleteRead.
+    cut = b"80\r\n" + b"partial"
+    fake, original = patched(
+        {"cdn.example": [PUBLIC]},
+        [http(body=cut, extra=[("Transfer-Encoding", "chunked")]),
+         http(body=png_bytes(), ctype="image/png")])
+    try:
+        items = [
+            {"url": "https://www.tiktok.com/@u/photo/1", "desc": "first",
+             "images": [{"url": "http://cdn.example/s1.jpg"}]},
+            {"url": "https://www.tiktok.com/@u/photo/2", "desc": "second",
+             "images": [{"url": "http://cdn.example/s2.png"}]},
+        ]
+        out = acq.import_export(items, tmp)
+        assert len(out) == 2, out
+        assert any("slide 0 could not be fetched" in warning
+                   for warning in out[0]["warnings"]), out[0]["warnings"]
+        assert out[0]["assets"] == [] and out[0]["acquisition"] == "partial"
+        assert len(out[1]["assets"]) == 1, out[1]
+        assert out[1]["acquisition"] == "complete", out[1]["warnings"]
+    finally:
+        net.socket = original
+    print("one bad media keeps batch ok")
 
 
 def test_import_media_byte_budget(tmp):
@@ -2451,6 +2539,33 @@ def test_post_transport_and_http_errors():
         except interp.ConfigurationError as exc:
             assert "endpoint unreachable: <" in str(exc)
             assert "sk-test" not in str(exc)
+    finally:
+        interp._urlopen = real_open
+
+    # a chunked endpoint response that stops early: http.client.IncompleteRead
+    # is not OSError; it must map to the unreachable transport error (CLIP-386)
+    class CutBody:
+        def read(self, n):
+            raise http_client.IncompleteRead(b"partial", 100)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    interp._urlopen = lambda req, timeout=None, deadline=None: CutBody()
+    try:
+        try:
+            interp.post("http://h/v1", None, {}, 5)
+            raise AssertionError("incomplete endpoint response accepted")
+        except interp.InterpretationError as exc:
+            assert str(exc).startswith("endpoint unreachable: "), str(exc)
+        try:
+            interp.list_models({"base_url": "http://h/v1", "api_key": "sk-test"})
+            raise AssertionError("incomplete model list accepted")
+        except interp.ConfigurationError as exc:
+            assert "endpoint unreachable" in str(exc), str(exc)
     finally:
         interp._urlopen = real_open
     print("post transport ok")
@@ -5542,6 +5657,7 @@ def test():
     test_nat64_unwrapped()
     test_redirects_and_bounds()
     print("redirect/bounds ok")
+    test_fetch_hop_failures_become_network_errors()
     test_non_ascii_path_percent_encoded()
     print("non-ascii path ok")
     test_deadline_bounded_reads()
@@ -5554,6 +5670,7 @@ def test():
     print("network pins ok")
     with tempfile.TemporaryDirectory(prefix="cs-src-") as tmp:
         test_import_media_bounds(tmp)
+        test_import_one_bad_media_keeps_batch(tmp)
         test_import_media_byte_budget(tmp)
         test_import_media_deadline_embedded(tmp)
         test_import_media_deadline_between_slides(tmp)
