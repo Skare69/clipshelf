@@ -861,6 +861,44 @@ def test_import_media_byte_budget(tmp):
     print("import byte budget ok")
 
 
+def test_import_media_deadline_embedded(tmp):
+    # CLIP-398: the wall-clock bound must refuse embedded b64 media exactly
+    # as it refuses URL media: same message, no decode, no stored file, and
+    # for URL media no fetch at all.
+    real_validate, real_fetch = acq.validate_image, net.fetch_public
+    decoded, fetched = [], []
+
+    def counting_validate(data):
+        decoded.append(data)
+        return real_validate(data)
+
+    def counting_fetch(url, **kwargs):
+        fetched.append(url)
+        return {"url": url, "body": png_bytes(), "content_type": "image/png"}
+
+    acq.validate_image = counting_validate
+    net.fetch_public = counting_fetch
+    try:
+        items = [
+            {"url": "https://www.tiktok.com/@u/photo/deadline-b64",
+             "images": [{"b64": base64.b64encode(png_bytes()).decode()}]},
+            {"url": "https://www.tiktok.com/@u/photo/deadline-url",
+             "images": [{"url": "https://cdn.example/s.png"}]},
+        ]
+        out = acq.import_export(items, tmp, budget=acq.ImportBudget(seconds=-1))
+        assert [source["acquisition"] for source in out] == ["error", "error"], out
+        for source in out:
+            assert any("import fetch budget exhausted" in warning
+                       for warning in source["warnings"]), source["warnings"]
+            assert source["assets"] == [], source["assets"]
+        assert decoded == [], "expired budget still decoded an embedded image"
+        assert fetched == [], "expired budget still fetched a URL image"
+    finally:
+        acq.validate_image = real_validate
+        net.fetch_public = real_fetch
+    print("import deadline embedded ok")
+
+
 def test_import_staging_probe_linear(tmp):
     # Many items with the same image names share one staging root: the
     # per-item subdirectory must keep the probe count at one per staged file
@@ -5014,6 +5052,7 @@ def test():
     with tempfile.TemporaryDirectory(prefix="cs-src-") as tmp:
         test_import_media_bounds(tmp)
         test_import_media_byte_budget(tmp)
+        test_import_media_deadline_embedded(tmp)
         test_acquisition_regressions(tmp)
         test_import_staging_probe_linear(tmp)
         test_tiktok_host_dispatch(tmp)

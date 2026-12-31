@@ -97,10 +97,20 @@ class ImportBudget:
         self.left -= 1
 
     def charge_bytes(self, count):
-        """Charge media bytes as they arrive; raise before the allowance is
-        crossed, so the crossing file is discarded whole, never written."""
+        """Charge media bytes as they arrive; raise once any bound is spent,
+        before the allowance is crossed, so the crossing file is discarded
+        whole, never written. URL media passes spend() first, so this
+        deadline check is what holds the wall-clock bound for embedded
+        b64/path media."""
         if count > self.left_bytes:
             raise ImportBudgetExhausted("import media byte budget exhausted")
+        # CLIP-398: embedded media ran no deadline check, so a spent budget
+        # still decoded every accepted image. Measured on the locked Pillow
+        # 13.0.0, one CPU: an 8000x5000 lossless WebP decodes in 0.5615 s and
+        # 15745 such files fit one 32 MiB upload, a product of 8853 s past
+        # the 1800 s budget; PNG is 0.2864 s with a 57 s product.
+        if time.monotonic() >= self.deadline:
+            raise ImportBudgetExhausted("import fetch budget exhausted")
         self.left_bytes -= count
 
 
