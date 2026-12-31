@@ -347,12 +347,16 @@ def test_cap_callable_own_value_error_propagates():
 
 def test_cherokee_host_matches_resolver_codec():
     # A Cherokee capital-letter host (U+13A0): the wire name must be exactly
-    # the IDNA codec's mapping of the URL host — the same name Python's own
-    # resolver uses. UTS #46 keeps U+13A0 while the codec (and str.lower
-    # before it) fold it to U+AB70; the approved bar is resolver equivalence,
-    # so no local mapping may diverge from the codec here (CLIP-386
+    # the IDNA codec's mapping of the host validate_url derives — urlsplit's
+    # lowercase, then the idna encode — the same name Python's own resolver
+    # uses, so no local mapping may diverge from the codec here (CLIP-386
     # send-back: the removed guard changed the host before checking it).
-    mapped = "Ꭰ.example".encode("idna").decode("ascii")
+    # Derive the fake-DNS key through that same urlsplit path, never from
+    # the raw URL string: Unicode case-fold data differs between Python
+    # builds (the CI runner's newer table no longer case-folds Cherokee
+    # capital to small in nameprep while str.lower still maps it), which
+    # made the raw-string key miss on CI while it matched here.
+    mapped = urllib.parse.urlsplit("http://Ꭰ.example/").hostname.encode("idna").decode("ascii")
     fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
     try:
         out = net.fetch_public("http://Ꭰ.example/")
@@ -426,7 +430,9 @@ def test_capital_sigma_host_maps_to_sigma():
     cap_host = "ΟΣ-1.example"
     assert urllib.parse.urlsplit(f"http://{cap_host}/").hostname != \
         "".join(ch.lower() for ch in cap_host)      # the lossy lower is real
-    mapped = "οσ-1.example".encode("idna").decode("ascii")
+    # same derivation validate_url applies, so the DNS key matches the wire
+    # name on every Unicode data version
+    mapped = urllib.parse.urlsplit(f"http://{cap_host}/").hostname.encode("idna").decode("ascii")
     fake, original = patched({mapped: [PUBLIC]}, [http(body=b"ok")])
     try:
         out = net.fetch_public(f"http://{cap_host}/page")
