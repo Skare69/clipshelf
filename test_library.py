@@ -2397,16 +2397,21 @@ class CollectionMembershipTests(ApiTestCase):
         self.assertIsNotNone(stamped.mailed_at)
         self.assertEqual(stamped.mailed_to_id, invitee.id)
         joined = "\n".join(logs.output)
+        # A real crash between stamp and send writes no success line, so the
+        # stamp line is the only log claim this test pins.
         self.assertIn("stamped for delivery", joined)
-        self.assertIn("collection invitation mail sent", joined)
         CollectionInvitation.objects.filter(pk=stamped.pk).update(
             mailed_at=timezone.now() - timedelta(minutes=11)
         )
         buf = StringIO()
         call_command("resend_invitations", stdout=buf)
         out = buf.getvalue()
-        self.assertIn("delivered invitation to dana@example.com (collection", out)
-        self.assertIn("requeued 1 invitation(s): 1 delivered, 0 not delivered", out)
+        self.assertIn("invitation for dana@example.com (collection", out)
+        self.assertIn("handed to the locmem mail backend", out)
+        self.assertIn(
+            "requeued 1 invitation(s): 1 handed to the mail backend, 0 not sent",
+            out,
+        )
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, [invitee.email])
         response = self._login(invitee).get(self._invite_link(invitee.email))
@@ -2427,8 +2432,12 @@ class CollectionMembershipTests(ApiTestCase):
         buf = StringIO()
         call_command("resend_invitations", stdout=buf)
         out = buf.getvalue()
-        self.assertIn("1 mailbox(es) still inside the 10-minute resend cooldown", out)
-        self.assertIn("requeued 0 invitation(s): 0 delivered, 0 not delivered", out)
+        self.assertIn(": inside the 10-minute resend cooldown; rerun after", out)
+        self.assertNotIn("mailbox(es)", out)
+        self.assertIn(
+            "requeued 0 invitation(s): 0 handed to the mail backend, 0 not sent",
+            out,
+        )
         self.assertEqual(mail.outbox, [])
         self.assertEqual(
             CollectionInvitation.objects.filter(
@@ -2443,9 +2452,138 @@ class CollectionMembershipTests(ApiTestCase):
         buf = StringIO()
         call_command("resend_invitations", stdout=buf)
         out = buf.getvalue()
-        self.assertIn("requeued 0 invitation(s): 0 delivered, 0 not delivered", out)
+        self.assertIn(
+            "requeued 0 invitation(s): 0 handed to the mail backend, 0 not sent",
+            out,
+        )
         self.assertEqual(mail.outbox, [])
         self.assertEqual(CollectionInvitation.objects.count(), 0)
+
+    def test_resend_command_skips_a_pair_revoked_while_it_runs(self):
+        """An owner revocation that lands after the command read its
+        candidates must not grow a fresh, live invitation: the row is
+        re-read inside the transaction that would create the replacement."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        self._invite(self.alice_client, shared, invitee.email)
+        original = CollectionInvitation.objects.get(
+            collection=shared, email=invitee.email, accepted_by__isnull=True
+        )
+        CollectionInvitation.objects.filter(pk=original.pk).update(
+            mailed_at=timezone.now() - timedelta(minutes=11)
+        )
+        mail.outbox.clear()
+        real_filter = CollectionInvitation.objects.filter
+        calls = {"count": 0}
+
+        def filter_then_revoke(*args, **kwargs):
+            calls["count"] += 1
+            queryset = real_filter(*args, **kwargs)
+            if calls["count"] == 2:
+                # The candidates scan is done; the owner revokes now, before
+                # the command acts, by expiring the live row as the revoke
+                # endpoint does.
+                real_filter(pk=original.pk).update(expires_at=timezone.now())
+            return queryset
+
+        buf = StringIO()
+        with mock.patch.object(
+            CollectionInvitation.objects, "filter", filter_then_revoke
+        ):
+            call_command("resend_invitations", stdout=buf)
+        out = buf.getvalue()
+        self.assertIn("revoked, accepted or expired since the scan; skipped", out)
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(
+            CollectionInvitation.objects.filter(
+                collection=shared, email=invitee.email
+            ).count(),
+            1,
+        )
+
+    def test_resend_command_keeps_the_original_expiry(self):
+        """The replacement never outlives the owner's invitation: it takes
+        the original row's deadline, so reruns cannot extend the access the
+        original grant allows."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        self._invite(self.alice_client, shared, invitee.email)
+        original = CollectionInvitation.objects.get(
+            collection=shared, email=invitee.email, accepted_by__isnull=True
+        )
+        deadline = timezone.now() + timedelta(minutes=30)
+        CollectionInvitation.objects.filter(pk=original.pk).update(
+            mailed_at=timezone.now() - timedelta(minutes=11), expires_at=deadline
+        )
+        mail.outbox.clear()
+        buf = StringIO()
+        call_command("resend_invitations", stdout=buf)
+        replacement = (
+            CollectionInvitation.objects.filter(
+                collection=shared,
+                email=invitee.email,
+                accepted_by__isnull=True,
+            )
+            .exclude(pk=original.pk)
+            .get()
+        )
+        self.assertEqual(replacement.expires_at, deadline)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_resend_command_never_claims_delivery_without_smtp(self):
+        """With no SMTP host, the mail lands on a console-class backend:
+        the command names that backend instead of counting the reservation
+        as a delivery."""
+        shared = self._shared()
+        invitee = self._user("dana@example.com")
+        self._invite(self.alice_client, shared, invitee.email)
+        original = CollectionInvitation.objects.get(
+            collection=shared, email=invitee.email, accepted_by__isnull=True
+        )
+        CollectionInvitation.objects.filter(pk=original.pk).update(
+            mailed_at=timezone.now() - timedelta(minutes=11)
+        )
+        mail.outbox.clear()
+        buf = StringIO()
+        call_command("resend_invitations", stdout=buf)
+        out = buf.getvalue()
+        self.assertIn("locmem", out)
+        self.assertIn("no SMTP host is configured", out)
+        self.assertNotIn("delivered", out)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_resend_command_help_does_not_call_invites_unsent(self):
+        """The command cannot know which stamps were real sends: the help
+        must say so instead of calling every candidate unsent."""
+        from clipshelf.management.commands.resend_invitations import Command
+
+        self.assertNotIn("left them unsent", Command.help)
+        self.assertIn("cannot show whether the send happened", Command.help)
+
+    def test_resend_command_reports_each_cooldown_pair(self):
+        """One mailbox invited to two collections inside the window gets
+        one cooldown line per pair, each with its own rerun time."""
+        first = self._shared()
+        response = self.alice_client.post(
+            "/api/collections",
+            data=json.dumps({"name": "Second finds"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        second = Collection.objects.get(id=response.json()["collection"]["id"])
+        invitee = self._user("dana@example.com")
+        self._invite(self.alice_client, first, invitee.email)
+        self._invite(self.alice_client, second, invitee.email)
+        buf = StringIO()
+        call_command("resend_invitations", stdout=buf)
+        out = buf.getvalue()
+        self.assertEqual(
+            out.count("inside the 10-minute resend cooldown; rerun after"), 2
+        )
+        self.assertIn(str(first.id), out)
+        self.assertIn(str(second.id), out)
+        self.assertNotIn("mailbox(es)", out)
+        self.assertEqual(len(mail.outbox), 2)
 
 
 class MailDeliveryPoolTests(ApiTestCase):
