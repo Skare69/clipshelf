@@ -525,20 +525,35 @@ def _entry_or_404(user, entry_id, api_key=None):
 
 def _match_snippet(item, terms):
     # snippet window: at most 80 chars before the earliest hit, 240 chars max;
-    # hit positions come from the lowered copy, the slice uses the original
-    # text; edges snap to word bounds so the window never opens mid-word.
+    # the hit position and both edges come from the string that is sliced, and
+    # the edge searches stop at the hit, so the window always keeps the match.
     for field in ("title", "desc", "summary", "text", "url"):
         value = str(item.get(field) or "")
         hay = value.lower()
-        hits = [pos for pos in (hay.find(term) for term in terms) if pos >= 0]
-        if hits:
-            start = max(0, min(hits) - 80)
+        hit = hit_len = -1
+        for term in terms:
+            pos = hay.find(term)
+            if pos >= 0 and (hit == -1 or pos < hit):
+                hit, hit_len = pos, len(term)
+        if hit >= 0:
+            if len(hay) != len(value):
+                # lowering can grow the text (U+0130 lowers to two chars);
+                # map the lowered position back onto the original string
+                walked = 0
+                for index, char in enumerate(value):
+                    if walked >= hit:
+                        hit = index
+                        break
+                    walked += len(char.lower())
+                else:
+                    hit = len(value)
+            start = max(0, hit - 80)
             if start:
-                bound = value.find(" ", start)
+                bound = value.find(" ", start, hit)
                 start = bound + 1 if bound != -1 else start
             end = min(len(value), start + 240)
             if end < len(value):
-                bound = value.rfind(" ", start, end)
+                bound = value.rfind(" ", hit + hit_len, end)
                 end = bound if bound > start else end
             return {"field": field, "text": value[start:end]}
     return None

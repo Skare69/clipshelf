@@ -3322,6 +3322,36 @@ class EntryApiTests(ApiTestCase):
         # the snippet slices the original text, not the lowered copy
         self.assertEqual(found["snippet"]["text"], "Django Testing")
 
+    def test_snippet_keeps_the_hit_across_long_urls_and_multibyte_text(self):
+        long_url, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/long-url")
+        Contribution.objects.filter(entry=long_url, user=self.alice).update(
+            data={"text": "see https://e.com/needle/" + "b" * 300}
+        )
+        turkish, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/turkish-note")
+        Contribution.objects.filter(entry=turkish, user=self.alice).update(
+            data={"text": " ".join(f"İzlek{i}" for i in range(100)) + " needle son"}
+        )
+        japanese, _ = self._contribute(
+            self.alice, self.alice_personal, "https://example.com/japanese-note")
+        Contribution.objects.filter(entry=japanese, user=self.alice).update(
+            data={"text": "段落です。" * 25 + "needle" + " が見つかりました 次の段落。"}
+        )
+        alice = self._login(self.alice)
+        found = {
+            item["id"]: item
+            for item in alice.get("/api/entries", {"q": "needle"}).json()["entries"]
+        }
+        # q=needle matches all three entries; none may lose its snippet text
+        self.assertEqual(
+            set(found), {str(long_url.id), str(turkish.id), str(japanese.id)}
+        )
+        for entry in (long_url, turkish, japanese):
+            snippet = found[str(entry.id)]["snippet"]
+            self.assertIn("needle", snippet["text"].lower())
+            self.assertLessEqual(len(snippet["text"]), 240)
+
     def test_snippet_covers_url_only_match(self):
         entry, _ = self._contribute(
             self.alice, self.alice_personal, "https://example.com/postgres-handbook")
