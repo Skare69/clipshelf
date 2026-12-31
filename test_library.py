@@ -1272,6 +1272,57 @@ class PrivacyTests(ApiTestCase):
         self.assertEqual(response.status_code, 404)
 
 
+class EntryListQueryBudgetTests(ApiTestCase):
+    """The library list and the feed must load every entry's contributions
+    with one prefetch per request: serialize_entry reads the prefetched
+    list, so the query budget stays flat while the library grows."""
+
+    def _populate(self, start, count):
+        # One contribution per fresh entry: disjoint URLs keep the runs
+        # disjoint (contribution uniqueness is entry+user+origin).
+        for i in range(start, start + count):
+            self._contribute(
+                self.alice, self.alice_personal,
+                url=f"https://example.com/widget-{i}",
+            )
+
+    def test_entry_list_query_budget_is_flat_in_entry_count(self):
+        # One client for both reads: login session churn must not sit inside
+        # the captured budget, only the endpoint's own queries may.
+        client = self._login(self.alice)
+        since = (timezone.now() - timedelta(hours=1)).isoformat()
+        self._populate(0, 10)
+        # Warm the client: the first authenticated request saves login
+        # housekeeping into the session; it must not sit in the budget.
+        client.get("/api/entries")
+        with CaptureQueriesContext(connection) as small:
+            first = client.get("/api/entries")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["count"], 10)
+        self._populate(10, 190)
+        with self.assertNumQueries(len(small.captured_queries)):
+            second = client.get("/api/entries")
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["count"], 200)
+
+    def test_feed_query_budget_is_flat_in_entry_count(self):
+        # limit=200 lifts the default 100 cap so the scan serializes every
+        # entry; one client keeps login churn out of the captured budget.
+        client = self._login(self.alice)
+        since = (timezone.now() - timedelta(hours=1)).isoformat()
+        self._populate(0, 10)
+        client.get("/api/feed", {"since": since, "limit": 200})
+        with CaptureQueriesContext(connection) as small:
+            first = client.get("/api/feed", {"since": since, "limit": 200})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["count"], 10)
+        self._populate(10, 190)
+        with self.assertNumQueries(len(small.captured_queries)):
+            second = client.get("/api/feed", {"since": since, "limit": 200})
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["count"], 200)
+
+
 class ContributorEmailPrivacyTests(ApiTestCase):
     """Contributor addresses travel only to the owner and to the
     contributor's own row: a member reading an entry another member added

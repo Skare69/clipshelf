@@ -20,7 +20,7 @@ from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.validators import validate_email
 from django.db import connection, transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.http import (
     FileResponse,
     Http404,
@@ -591,9 +591,13 @@ def api_entries(request):
         qs = qs.filter(collection=collection)
     # ponytail: serialize-then-filter is O(collection) per request; fine at
     # personal-library scale, move filtering into core services if it grows.
+    # The contributions prefetch keeps the query budget flat in the entry
+    # count: serialize_entry reads the prefetched list, not a per-entry query.
     pairs = [
         (entry, services.serialize_entry(entry, user))
-        for entry in qs.select_related("collection")
+        for entry in qs.select_related("collection").prefetch_related(
+            Prefetch("contributions", queryset=services.contributions_queryset())
+        )
     ]
     sort = request.GET.get("sort", "new")
     if sort not in ("az", "new"):
@@ -1168,7 +1172,10 @@ def api_feed(request):
     limit = min(limit, FEED_MAX_LIMIT)
     accessible = services.accessible_collections(user)
     entries = (Entry.objects.filter(collection__in=accessible, created_at__gte=since)
-               .select_related("collection").order_by("-created_at")[:FEED_SCAN_MAX])
+               .select_related("collection").order_by("-created_at")
+               .prefetch_related(
+                   Prefetch("contributions", queryset=services.contributions_queryset())
+               )[:FEED_SCAN_MAX])
     out = []
     for entry in entries:
         item = services.serialize_entry(entry, user)

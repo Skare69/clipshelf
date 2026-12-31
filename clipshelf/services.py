@@ -953,6 +953,17 @@ def _stored_list(value):
     return value if isinstance(value, list) else []
 
 
+def contributions_queryset():
+    """The serialize_entry contribution queryset minus the entry filter.
+    List endpoints wrap it in Prefetch("contributions", ...) so one request
+    loads every selected entry's contributions in one query; serialize_entry
+    then reads the per-entry prefetched list. Keep annotation, order and
+    select_related identical to the serialize_entry fallback."""
+    return Contribution.objects.select_related("user").annotate(
+        has_findings=Q(job__isnull=False) & ~Q(job__findings={}),
+    ).order_by("created_at", "id")
+
+
 def serialize_entry(entry, user):
     """Flat API entry merged from the contributions REMAINING in this
     collection. Private data of removed contributions never appears.
@@ -960,9 +971,11 @@ def serialize_entry(entry, user):
     contributor's own row — membership is by invited email, so exposing
     them to members would publish addresses the caller never met (the same
     posture as the owner-only collection roster)."""
-    contributions = entry.contributions.select_related("user").annotate(
-        has_findings=Q(job__isnull=False) & ~Q(job__findings={}),
-    ).order_by("created_at", "id")
+    prefetched = getattr(entry, "_prefetched_objects_cache", {}).get("contributions")
+    if prefetched is not None:
+        contributions = prefetched
+    else:
+        contributions = contributions_queryset().filter(entry=entry)
     title = desc = text = install = summary = ""
     categories, tags, sources = set(), set(), []
     source_urls = set()
