@@ -105,10 +105,13 @@ class ImportBudget:
         if count > self.left_bytes:
             raise ImportBudgetExhausted("import media byte budget exhausted")
         # CLIP-398: embedded media ran no deadline check, so a spent budget
-        # still decoded every accepted image. Measured on the locked Pillow
-        # 13.0.0, one CPU: an 8000x5000 lossless WebP decodes in 0.5615 s and
-        # 15745 such files fit one 32 MiB upload, a product of 8853 s past
-        # the 1800 s budget; PNG is 0.2864 s with a 57 s product.
+        # still decoded every accepted image. Measured on the import path
+        # (validate_image) with the locked Pillow 13.0.0, the process
+        # pinned to one CPU with taskset -c 0 in a 12 GiB cgroup: an
+        # 8000x5000 lossless WebP decodes in 0.6350 s, 15827 such files fit
+        # one 32 MiB upload (cap // base64 length), a product of 10050 s
+        # past the 1800 s budget; PNG decodes in 0.3809 s, 198
+        # files, product 75 s.
         if time.monotonic() >= self.deadline:
             raise ImportBudgetExhausted("import fetch budget exhausted")
         self.left_bytes -= count

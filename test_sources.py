@@ -899,6 +899,94 @@ def test_import_media_deadline_embedded(tmp):
     print("import deadline embedded ok")
 
 
+def test_import_media_deadline_between_slides(tmp):
+    # CLIP-398 send-back: expiry must refuse the slides after it, not only
+    # the item's first media. One image per item cannot tell a per-item
+    # entry check from a per-media check, so this item expires mid-list:
+    # slide 0 decodes, the deadline passes during its decode, and slide 1
+    # must never reach validate_image.
+    real_time, real_validate = acq.time, acq.validate_image
+    clock = {"now": 1000.0}
+
+    class FakeClock:
+        @staticmethod
+        def monotonic():
+            return clock["now"]
+
+    decoded = []
+
+    def decode_then_expire(data):
+        out = real_validate(data)
+        decoded.append(data)
+        clock["now"] = 2000.0  # the 30 s budget dies during the first decode
+        return out
+
+    acq.time = FakeClock
+    acq.validate_image = decode_then_expire
+    try:
+        b64 = base64.b64encode(png_bytes()).decode()
+        source = acq.import_export(
+            [{"url": "https://www.tiktok.com/@u/photo/miditem",
+              "images": [{"b64": b64}, {"b64": b64}]}],
+            tmp, budget=acq.ImportBudget(seconds=30))[0]
+        assert source["acquisition"] == "error", source["warnings"]
+        assert any("import fetch budget exhausted" in warning
+                   for warning in source["warnings"]), source["warnings"]
+        assert len(decoded) == 1, decoded
+    finally:
+        acq.time = real_time
+        acq.validate_image = real_validate
+    print("import deadline between slides ok")
+
+
+def test_import_decode_record_consistent():
+    # CLIP-398 send-back: the decode record in clipshelf/acquisition.py
+    # must be self-consistent — each product equals its stated median times
+    # its stated count — and must name its decoder version and CPU pinning,
+    # so the recorded claims cannot drift from their operands.
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "clipshelf", "acquisition.py")
+    with open(path, encoding="utf-8") as fh:
+        record = fh.read()
+    assert "Pillow 13.0.0" in record, "decode record lost its Pillow version"
+    assert "taskset -c 0" in record, "decode record lost its CPU pinning"
+    webp_median = float(re.search(r"WebP decodes in ([0-9.]+) s", record).group(1))
+    webp_count = int(re.search(r"(\d+) such files fit", record).group(1))
+    webp_product = int(re.search(r"a product of (\d+) s", record).group(1))
+    assert webp_product == round(webp_median * webp_count), (
+        webp_product, webp_median, webp_count)
+    png_median = float(re.search(r"PNG decodes in ([0-9.]+) s", record).group(1))
+    png_count = int(re.search(r"PNG decodes in [0-9.]+ s, (\d+)", record).group(1))
+    png_product = int(re.search(r"files, product (\d+) s", record).group(1))
+    assert png_product == round(png_median * png_count), (
+        png_product, png_median, png_count)
+    print("import decode record ok")
+
+
+def test_legacy_cache_page_publishes_after_expired_budget(tmp):
+    # CLIP-398 send-back boundary pin: the deadline gate covers the
+    # acquisition media paths (charge_bytes), not the legacy cached page.
+    # An expired budget rejects the item in acquisition, yet _plans still
+    # attaches the staged cache page as an asset and queues the entry for
+    # publication. Document that remainder so the coverage claim cannot
+    # grow past the gated paths.
+    page = os.path.join(tmp, "cached.html")
+    with open(page, "w", encoding="utf-8") as fh:
+        fh.write("<html>cached</html>")
+    source = acq.import_export(
+        [{"url": "https://www.example.com/legacy", "cache": {"path": page}}],
+        tmp, budget=acq.ImportBudget(seconds=-1))[0]
+    assert source["acquisition"] == "error", source["warnings"]
+    assert any("import fetch budget exhausted" in warning
+               for warning in source["warnings"]), source["warnings"]
+    from clipshelf import imports as engine
+    plan = engine._plans([{"url": "https://www.example.com/legacy",
+                           "cache": {"path": page}}], [source])[0]
+    assert plan["state"] == "queued", plan
+    assert [asset["kind"] for asset in plan["source"]["assets"]] == ["page"]
+    print("legacy cache page survives expiry (boundary pinned) ok")
+
+
 def test_import_staging_probe_linear(tmp):
     # Many items with the same image names share one staging root: the
     # per-item subdirectory must keep the probe count at one per staged file
@@ -5053,6 +5141,9 @@ def test():
         test_import_media_bounds(tmp)
         test_import_media_byte_budget(tmp)
         test_import_media_deadline_embedded(tmp)
+        test_import_media_deadline_between_slides(tmp)
+        test_import_decode_record_consistent()
+        test_legacy_cache_page_publishes_after_expired_budget(tmp)
         test_acquisition_regressions(tmp)
         test_import_staging_probe_linear(tmp)
         test_tiktok_host_dispatch(tmp)
