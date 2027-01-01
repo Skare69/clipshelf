@@ -68,7 +68,7 @@ public class LibraryActivity extends AppCompatActivity {
         Ui.bottomNav(this);
         session = Creds.session(this);
         if (session == null) {
-            Ui.sessionExpired(this);
+            Ui.sessionExpiredToSetup(this);
             finish();
             return;
         }

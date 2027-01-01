@@ -39,7 +39,7 @@ public class EntryActivity extends AppCompatActivity {
         Ui.up(this);
         session = Creds.session(this);
         if (session == null) {
-            Ui.sessionExpired(this);
+            Ui.sessionExpiredToSetup(this);
             finish();
             return;
         }

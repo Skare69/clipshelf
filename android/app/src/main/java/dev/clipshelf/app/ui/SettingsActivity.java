@@ -55,7 +55,7 @@ public class SettingsActivity extends AppCompatActivity {
         session = Creds.session(this);
         profile = Creds.profile(this);
         if (session == null || profile == null) {
-            Ui.sessionExpired(this);
+            Ui.sessionExpiredToSetup(this);
             finish();
             return;
         }

@@ -46,6 +46,15 @@ final class Ui {
                 .show();
     }
 
+    /** Null session on entry (Keystore reset, restore on new hardware): the
+     *  caller finishes at once, so a dialog on it would never be seen. Route
+     *  to setup with the reason instead. */
+    static void sessionExpiredToSetup(Context context) {
+        context.startActivity(new Intent(context, SetupActivity.class)
+                .putExtra(SetupActivity.EXTRA_NOTICE,
+                        context.getString(R.string.session_expired)));
+    }
+
     /** Human message for an async failure; auth failures route to re-login. */
     static String message(Context context, Exception e) {
         if (e instanceof Api.ApiException) {

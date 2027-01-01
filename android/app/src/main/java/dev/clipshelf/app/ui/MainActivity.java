@@ -11,10 +11,13 @@ import dev.clipshelf.app.net.Async;
 import dev.clipshelf.app.work.WorkScheduler;
 
 /**
- * Entry router. Re-registers the durable periodic drain on every open (KEEP
- * is idempotent) and prompts a drain, so a process kill between the local
- * outbox commit and its one-time enqueue is also healed by the next open.
- * Signed in routes straight to Library; otherwise to setup.
+ * Entry router. Re-registers the durable periodic drain on every open with a
+ * usable session (KEEP is idempotent) and prompts a drain, so a process kill
+ * between the local outbox commit and its one-time enqueue is also healed by
+ * the next open.
+ * Signed in routes straight to Library; otherwise to setup. A profile whose
+ * Keystore token was lost (session() null) routes to setup too, so the user
+ * can sign in again.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -29,8 +32,8 @@ public class MainActivity extends AppCompatActivity {
                 return null;
             }, (r, e) -> { });
         }
-        Creds.Profile profile = Creds.profile(this);
-        boolean signedIn = profile != null && !profile.instanceId.isEmpty();
+        Creds.Session session = Creds.session(this);
+        boolean signedIn = session != null && !session.profile.instanceId.isEmpty();
         if (signedIn) {
             WorkScheduler.ensurePeriodic(this);
             WorkScheduler.drainNow(this);

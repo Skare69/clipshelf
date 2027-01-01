@@ -37,7 +37,7 @@ public class AssetActivity extends AppCompatActivity {
         Ui.applyInsets(this);
         session = Creds.session(this);
         if (session == null) {
-            Ui.sessionExpired(this);
+            Ui.sessionExpiredToSetup(this);
             finish();
             return;
         }

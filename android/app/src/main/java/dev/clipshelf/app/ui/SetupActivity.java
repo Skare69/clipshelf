@@ -26,6 +26,10 @@ import dev.clipshelf.app.work.DurableShare;
  */
 public class SetupActivity extends AppCompatActivity {
 
+    /** Reason a router sent the user here instead of Library, e.g. an
+     *  expired session; shown in the status line on entry. */
+    public static final String EXTRA_NOTICE = "notice";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -39,6 +43,11 @@ public class SetupActivity extends AppCompatActivity {
         EditText password = findViewById(R.id.setup_password);
         Button go = findViewById(R.id.setup_go);
         TextView status = findViewById(R.id.setup_status);
+
+        String notice = getIntent().getStringExtra(EXTRA_NOTICE);
+        if (notice != null) {
+            status.setText(notice);
+        }
 
         // A sign-out whose server-side revocation still waits stays visible
         // here until the token is revoked.

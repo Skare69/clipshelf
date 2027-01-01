@@ -42,7 +42,7 @@ public class CollectionsActivity extends AppCompatActivity {
         toolbar.setTitle(R.string.collections_title);
         session = Creds.session(this);
         if (session == null) {
-            Ui.sessionExpired(this);
+            Ui.sessionExpiredToSetup(this);
             finish();
             return;
         }

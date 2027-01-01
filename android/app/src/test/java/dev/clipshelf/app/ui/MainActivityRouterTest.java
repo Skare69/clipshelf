@@ -21,6 +21,12 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 
+import java.security.Provider;
+import java.security.Security;
+
+import dev.clipshelf.app.Creds;
+import dev.clipshelf.app.PendingLogoutRetryTest;
+
 /**
  * The router finishes itself, so with launchMode="singleTask" a relaunch
  * (launcher icon, share-sheet "Open") has no live MainActivity to clear to and
@@ -39,17 +45,36 @@ public class MainActivityRouterTest {
 
     @Before
     public void setUp() {
+        // Robolectric has no AndroidKeyStore: reuse the fixed-key stand-in so
+        // Creds.save/session round-trip through the real AES-GCM path.
+        Security.addProvider(new Provider("FakeAndroidKeyStore", 1.0, "test-only AndroidKeyStore") {
+            {
+                putService(new Service(this, "KeyStore", "AndroidKeyStore",
+                        PendingLogoutRetryTest.FixedKeyStore.class.getName(), null, null) {
+                    @Override
+                    public Object newInstance(Object param) {
+                        return new PendingLogoutRetryTest.FixedKeyStore();
+                    }
+                });
+            }
+        });
         ctx = RuntimeEnvironment.getApplication();
         // The signed-in branch enqueues WorkManager work; the test initializer
         // absorbs it without touching the network.
         WorkManagerTestInitHelper.initializeTestWorkManager(ctx);
     }
 
+    /**
+     * Raw-prefs helper for the router's signed-out side: it writes the profile
+     * without a usable token, i.e. the signed-out-but-profile-present state
+     * (sign-in pending, or a Keystore token that was lost). The signed-in test
+     * signs in through Creds.save instead.
+     */
     private void writeSignedIn(boolean signedIn) {
         if (!signedIn) {
             return;
         }
-        // Profile is written via the real prefs keys; the token stays Keystore-free here.
+        // Profile is written via the real prefs keys; no token is written here.
         ctx.getSharedPreferences("clipshelf", Context.MODE_PRIVATE)
                 .edit()
                 .putString("endpoint", "https://e.example")
@@ -71,7 +96,8 @@ public class MainActivityRouterTest {
     /** Signed in: the router reuses the existing Library instead of stacking one. */
     @Test
     public void signedInRoutesToLibraryWithClearTopSingleTop() {
-        writeSignedIn(true);
+        Creds.save(ctx, new Creds.Profile("https://e.example", "inst-1", "user-1", "a@b.c",
+                null, null), "tok");
         assertRoutedTo(LibraryActivity.class);
     }
 
@@ -80,5 +106,31 @@ public class MainActivityRouterTest {
     public void signedOutRoutesToSetupWithClearTopSingleTop() {
         writeSignedIn(false);
         assertRoutedTo(SetupActivity.class);
+    }
+
+    /** Keystore reset / restore on new hardware: the profile survives but the
+     *  token is unusable. The router must send the user to setup, not to a
+     *  Library that would finish at once (regression: the app opened and
+     *  closed, sign-in unreachable). */
+    @Test
+    public void profileWithoutUsableTokenRoutesToSetup() {
+        writeSignedIn(true);
+        assertRoutedTo(SetupActivity.class);
+    }
+
+    /** A token that no longer decrypts (Creds.session's decrypt-failure catch):
+     *  route to setup; the catch removes only the token, so the profile stays
+     *  and sign-in can restore the session. */
+    @Test
+    public void garbageTokenRoutesToSetupAndKeepsProfile() {
+        writeSignedIn(true);
+        ctx.getSharedPreferences("clipshelf", Context.MODE_PRIVATE)
+                .edit()
+                .putString("session_token", "not-a-valid-token")
+                .commit();
+        assertRoutedTo(SetupActivity.class);
+        // The catch dropped the unusable token only; the profile survived.
+        assertNotNull(ctx.getSharedPreferences("clipshelf", Context.MODE_PRIVATE)
+                .getString("endpoint", null));
     }
 }
