@@ -30,9 +30,11 @@ def ensure_personal_collection(sender, instance, created, **kwargs):
 @receiver(password_changed, dispatch_uid="clipshelf_password_changed_revokes_api_keys")
 @receiver(password_reset, dispatch_uid="clipshelf_password_reset_revokes_api_keys")
 def revoke_api_keys_on_password_change(sender, request, user, **kwargs):
-    # A password change invalidates sessions through the auth hash, and
-    # set_password bumps session_version, so every key's bound counter
-    # stops matching and the key gate already refuses the key. This
-    # delete is cleanup: it drops the rows at once instead of leaving
+    # A password change invalidates sessions through the auth hash. When
+    # the credential really changed, set_password also bumps
+    # session_version and the binding refuses the keys. When the password
+    # stays the same — or Django's transparent hash upgrade routes through
+    # set_password — the counter does not move, so this delete is what
+    # revokes the keys. It also drops the rows at once instead of leaving
     # dead keys in the owner's Settings list.
     ApiKey.objects.filter(user=user).delete()

@@ -156,10 +156,13 @@ class Command(BaseCommand):
                 # The snapshot also holds every API key created before the
                 # backup, including a key revoked after it: no tombstone
                 # survives into the snapshot. The session_version bump above
-                # already ends each one: the stored binding no longer
-                # matches the owner's bumped counter, so the key gate
-                # refuses it. This delete is cleanup: it drops the rows at
-                # once instead of leaving dead keys in Settings. The scope
+                # ends the keys that carry a binding: the stored binding no
+                # longer matches the owner's bumped counter. A row from a
+                # backup taken before the binding existed carries none, and
+                # migration 0013 binds the rows that remain to the already
+                # bumped counter, so for those this delete is the
+                # revocation. It also drops the rows at once instead of
+                # leaving dead keys in Settings. The scope
                 # rows
                 # go first: this raw sqlite3 connection runs with foreign
                 # keys off, so nothing cascades, and a leftover M2M row

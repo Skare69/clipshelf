@@ -85,7 +85,10 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   saves but its notification mail fails (the signal never fires), when a
   direct change (`clipshelf.py changepassword`) skips the signals, or
   when a create races an account disable, the moved counter still answers
-  401. The deletes stay for cleanup.
+  401. The deletes stay: they revoke what the counter cannot reach — a
+  key with no binding yet (a backup from before the binding existed) and
+  a signal fired without a counter move — and they drop the rows from
+  Settings.
 - Logging: the raw secret never reaches access logs, errors, job records or
   the browser console. A test captures all log records around a successful
   and a failed key request and asserts the secret is absent.
