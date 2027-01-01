@@ -94,40 +94,76 @@ public final class Creds {
         }
     }
 
+    /**
+     * One lock for the writers of the profile keys. A /api/me answer can
+     * arrive after a sign-out, after a sign-in to another account, or after a
+     * local default change. The check and the write in syncDefaultCollection
+     * run under this lock with save, updateDefaultCollection and clear, so
+     * the later local change wins and the late answer never writes a foreign
+     * value over the stored profile.
+     */
+    private static final Object LOCK = new Object();
+
     public static void save(Context ctx, Profile profile, String token) {
-        prefs(ctx).edit()
-                .putString(K_ENDPOINT, profile.endpoint)
-                .putString(K_INSTANCE, profile.instanceId)
-                .putString(K_USER, profile.userId)
-                .putString(K_EMAIL, profile.email)
-                .putString(K_DEFAULT_COL, profile.defaultCollectionId)
-                .putString(K_DEFAULT_COL_NAME, profile.defaultCollectionName)
-                .putString(K_TOKEN, encrypt(token))
-                .apply();
+        synchronized (LOCK) {
+            prefs(ctx).edit()
+                    .putString(K_ENDPOINT, profile.endpoint)
+                    .putString(K_INSTANCE, profile.instanceId)
+                    .putString(K_USER, profile.userId)
+                    .putString(K_EMAIL, profile.email)
+                    .putString(K_DEFAULT_COL, profile.defaultCollectionId)
+                    .putString(K_DEFAULT_COL_NAME, profile.defaultCollectionName)
+                    .putString(K_TOKEN, encrypt(token))
+                    .apply();
+        }
     }
 
     /** Hostname/origin changes adopt a fresh session via Api.adoptCandidate. */
 
     public static void updateDefaultCollection(Context ctx, String id, String name) {
-        prefs(ctx).edit().putString(K_DEFAULT_COL, id).putString(K_DEFAULT_COL_NAME, name).apply();
+        synchronized (LOCK) {
+            prefs(ctx).edit().putString(K_DEFAULT_COL, id)
+                    .putString(K_DEFAULT_COL_NAME, name).apply();
+        }
     }
 
     /**
-     * Re-stores the default destination from a fresh /api/me payload, but only
-     * when the payload still belongs to this profile's server instance and
-     * account. Queued outbox rows keep the destination stored at share time.
+     * Re-stores the default destination from a fresh /api/me payload, but
+     * only when the payload still belongs to the profile now stored on the
+     * phone. beforeRequest is the profile that the caller loaded before the
+     * request. The stored default must still match the default in
+     * beforeRequest, so a local change that landed while the request waited
+     * stays. The check and the write share the lock with save,
+     * updateDefaultCollection and clear. Queued outbox rows keep the
+     * destination stored at share time.
      */
-    public static void syncDefaultCollection(Context ctx, Api.Me me, Profile profile) {
-        if (!OutboxPolicy.identityMatches(me.instanceId, me.userId,
-                profile.instanceId, profile.userId)) {
-            return;
+    public static void syncDefaultCollection(Context ctx, Api.Me me, Profile beforeRequest) {
+        synchronized (LOCK) {
+            Profile stored = profile(ctx);
+            if (stored == null) {
+                return; // signed out while the request waited: nothing to refresh
+            }
+            if (!OutboxPolicy.identityMatches(me.instanceId, me.userId,
+                    stored.instanceId, stored.userId)) {
+                return; // the answer belongs to another account or server: never write it
+            }
+            if (!same(stored.defaultCollectionId, beforeRequest.defaultCollectionId)) {
+                return; // the default changed locally mid-request: keep the newer value
+            }
+            updateDefaultCollection(ctx, me.defaultCollectionId, me.defaultCollectionName());
         }
-        updateDefaultCollection(ctx, me.defaultCollectionId, me.defaultCollectionName());
+    }
+
+    /** Null-safe equality; a stored null and an absent default are the same state. */
+    private static boolean same(String a, String b) {
+        return a == null ? b == null : a.equals(b);
     }
 
     /** Sign out: clears profile + token. Outbox rows are deliberately preserved. */
     public static void clear(Context ctx) {
-        prefs(ctx).edit().clear().apply();
+        synchronized (LOCK) {
+            prefs(ctx).edit().clear().apply();
+        }
     }
 
     private static SharedPreferences prefs(Context ctx) {
