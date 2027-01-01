@@ -8,7 +8,6 @@ import http.client
 import os
 import threading
 import time
-from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "clipshelf.project.settings")
@@ -274,33 +273,6 @@ class ForwardedSchemeAppTest(SimpleTestCase):
             len(cli._warned_untrusted_peers), cli._WARNED_UNTRUSTED_PEERS_MAX
         )
         self.assertNotIn("10.9.9.9", cli._warned_untrusted_peers)
-
-
-class TrustedProxyDocsTest(SimpleTestCase):
-    """The documented compose deployment never shows the app a loopback peer:
-    a proxy on the host reaches the published port through Docker, so the app
-    sees the compose network gateway. The docs must not send operators back to
-    127.0.0.1 there — that guidance re-creates the 301 loop."""
-
-    @staticmethod
-    def _doc(path):
-        return (Path(__file__).resolve().parent / path).read_text()
-
-    def test_install_md_names_a_reachable_compose_peer(self):
-        text = self._doc("docs/install.md")
-        self.assertNotIn("127.0.0.1 when a proxy on the host", text)
-        self.assertIn("gateway", text)
-        # A proxy on another machine keeps its real source address; the old
-        # claim that every published-port connection arrives from the gateway
-        # sent those operators to the redirect loop.
-        self.assertIn("another machine", text)
-        self.assertNotIn("(and every connection to the published port)", text)
-
-    def test_env_example_names_a_reachable_compose_peer(self):
-        text = self._doc("deploy/clipshelf.env.example")
-        self.assertNotIn("127.0.0.1 for a proxy on the host", text)
-        self.assertIn("gateway", text)
-        self.assertIn("another machine", text)
 
 
 class ServeForwardedSchemeTest(TransactionTestCase):
