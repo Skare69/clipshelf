@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import dev.clipshelf.app.Creds;
 import dev.clipshelf.app.PendingLogoutRetryTest;
@@ -146,8 +147,7 @@ public class OutboxKeystoreLossTest {
         origin.captureReceipt(id, I, U);
         WorkManager wm = WorkManager.getInstance(ctx);
         List<WorkInfo> oneshot = wm.getWorkInfosForUniqueWork(WorkScheduler.ONESHOT)
-                .get(10, TimeUnit.SECONDS);
-        assertTrue("sign-in must enqueue the prompt drain", oneshot != null && !oneshot.isEmpty());
+                .get(10, TimeUnit.SECONDS); // awaitSignIn guarantees non-empty
         WorkManagerTestInitHelper.getTestDriver(ctx).setAllConstraintsMet(oneshot.get(0).getId());
         awaitDelivered(id);
 
@@ -174,15 +174,28 @@ public class OutboxKeystoreLossTest {
     }
 
     /** Idles the main looper until the origin served the login POST and
-     *  /api/me and the saved session decrypts (5s bound). */
+     *  /api/me, the saved session decrypts, and sign-in's prompt drain is
+     *  enqueued (10s bound). The session decrypts one accelerate step before
+     *  the drainNow enqueue, so the wait must cover the enqueue too, or the
+     *  walk races it under load. */
     private void awaitSignIn() throws Exception {
-        long deadline = System.currentTimeMillis() + 5_000;
+        long deadline = System.currentTimeMillis() + 10_000;
+        WorkManager wm = WorkManager.getInstance(ctx);
+        List<WorkInfo> oneshot = null;
         while (!origin.saw("/_allauth/app/v1/auth/login") || !origin.saw("/api/me")
-                || Creds.session(ctx) == null) {
+                || Creds.session(ctx) == null
+                || oneshot == null || oneshot.isEmpty()) {
             if (System.currentTimeMillis() > deadline) {
                 fail("sign-in never completed; loginSeen=" + origin.saw("/_allauth/app/v1/auth/login")
                         + " meSeen=" + origin.saw("/api/me")
-                        + " session=" + Creds.session(ctx));
+                        + " session=" + Creds.session(ctx)
+                        + " oneshot=" + oneshot);
+            }
+            try {
+                oneshot = wm.getWorkInfosForUniqueWork(WorkScheduler.ONESHOT)
+                        .get(1, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                oneshot = null; // WorkManager slow to answer; keep polling
             }
             shadowOf(Looper.getMainLooper()).idle();
             Thread.sleep(20);
