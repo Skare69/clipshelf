@@ -21,15 +21,13 @@ import zlib
 from email.message import Message
 from unittest import mock
 
-import clipshelf.acquisition as acq
-import clipshelf.interpretation as interp
-import clipshelf.network as net
-from PIL import Image
-
 # ImportBudget's default byte allowance lives in Django settings (parsed in
 # clipshelf/project/settings.py); the import tests below construct
 # ImportBudget() and override the setting, so Django must be up first (same
-# bootstrap as test_properties.py).
+# bootstrap as test_properties.py). Every clipshelf import stays below the
+# setup: the mutation coverage wrapper gc-walks the objects a target module
+# holds, and on unconfigured settings that walk used to raise
+# ImproperlyConfigured (CLIP-369).
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "clipshelf.project.settings")
 os.environ.setdefault("CLIPSHELF_DATA_DIR",
                       tempfile.mkdtemp(prefix="clipshelf-sources-"))
@@ -40,6 +38,11 @@ import django
 django.setup()
 
 from django.conf import settings
+
+import clipshelf.acquisition as acq
+import clipshelf.interpretation as interp
+import clipshelf.network as net
+from PIL import Image
 
 PUBLIC = "93.184.216.34"
 

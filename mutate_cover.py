@@ -130,10 +130,14 @@ def main(argv):
 
     def instrument_module():
         """Every target function alive now: gc finds decorated and cached
-        functions a module-attribute walk would miss."""
+        functions a module-attribute walk would miss. The gate reads
+        type(obj), never the object: isinstance falls back to __class__,
+        and LazyObject proxies __class__ straight into _setup — an
+        unconfigured django.conf.settings held by a target module raised
+        ImproperlyConfigured here (CLIP-369)."""
         gc.collect()
         for obj in gc.get_objects():
-            if (isinstance(obj, (types.FunctionType, types.CoroutineType))
+            if (issubclass(type(obj), (types.FunctionType, types.CoroutineType))
                     and obj.__code__.co_filename in target_dirs):
                 instrument(obj.__code__)
 

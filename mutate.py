@@ -15,10 +15,9 @@ Each mutant runs only against the tests that can see it. A baseline coverage
 pass (mutate_cover.py, sys.monitoring) records which test case executed which
 line of the targets; a mutant runs just its covering cases. Lines executed
 only at import time run the whole commands whose test modules import the
-target (static import map). A line no test executes reports NO_COVERAGE —
-it counts like a survivor for the score. A command whose coverage pass
-failed falls back to the static map; a map miss falls back to the full
-suite: slower, never wrong.
+target (static import map). A line no test executes reports NO_COVERAGE — it counts like a survivor for the score. A coverage pass
+that fails its three attempts stops the run with an error; a static-map
+miss falls back to the full suite: slower, never wrong.
 
 
 Usage:
@@ -285,14 +284,15 @@ def fold_script_cases(data):
 def coverage_pass(ws, targets, temp_root, timeout, log):
     """One wrapper run per suite command (selection part 2): which test case
     executed which line of the targets. Returns a list parallel to
-    SUITE_CMDS; a command whose pass failed maps to None and its mutants
-    later fall back to the static map.
+    SUITE_CMDS; every entry carries data, because a pass that fails its
+    three attempts stops the run with an error instead of feeding its
+    mutants a weaker selection.
 
     sys.monitoring multiplies suite wall time by roughly 1.5-2x even with
     local events; the pass runs once per command, so it gets 4x the
     per-mutant budget. Timing-sensitive worker/DB tests flaked once under
     instrumentation, so a failed pass retries twice with fresh data dirs
-    before falling back to the static map."""
+    before the run stops with an error."""
     write_wrapper(ws)
     cov_timeout = timeout * 4
     cover = []
@@ -327,7 +327,8 @@ def coverage_pass(ws, targets, temp_root, timeout, log):
             log(f"coverage pass failed for {cmd[1]} (exit {code}), "
                 f"attempt {attempt}/3 {dt:.1f}s")
         if data is None:
-            log(f"no coverage for {cmd[1]}; static map fallback\n{out}"[:2000])
+            sys.exit(f"coverage pass failed 3 times for {cmd[1]}; the run "
+                     f"stops instead of falling back to the static map\n{out}"[:2000])
         cover.append(data)
     return cover
 
@@ -601,9 +602,6 @@ def run(args, log=print):
     else:
         log(f"baseline suite: {baseline_s:.1f}s; per-command timeout: {timeout}s (--timeout)")
     cover = coverage_pass(ws, targets, temp_root, timeout, log)
-    missing = [i for i, data in enumerate(cover) if data is None]
-    if missing:
-        log(f"no coverage data for command(s) {missing}; static map fallback")
     static = importing_cmds(ws, targets, SUITE_CMDS)
     total, killed, survived, nocovs, timeouts = score_run(targets, ws, temp_root,
                                                           timeout, args.max_mutants,
@@ -626,7 +624,7 @@ def self_check():
     kills a caught mutant and reports an uncaught one, and that per-mutant
     selection runs only the covering invocations. Hermetic: its own
     temp workspace, plain unittest, no repo code."""
-    global run_suite, REPO, TEMP_ROOT
+    global run_suite, REPO, TEMP_ROOT, coverage_pass
     snippet = "def f(a, b):\n    if a == b:\n        return a + b\n    return a * b\n"
     labels = [label for _, label, _ in collect_sites(ast.parse(snippet))[1]]
     for expect in ("Eq->NotEq", "Add->Sub", "Mult->Div"):
@@ -894,10 +892,17 @@ def self_check():
     source = fake_repo / "mod.py"
     original = source.read_bytes(), outside.read_bytes()
     seen, envs = [], []
-    real = run_suite, REPO, TEMP_ROOT
+    real = run_suite, REPO, TEMP_ROOT, coverage_pass
     try:
         run_suite = lambda _ws, env, _cmd, _timeout: (
             seen.append(source.read_bytes()), envs.append(dict(env)), (0, ""))[2]
+        # coverage_pass now errors on three failed passes; this test pins
+        # run()'s delta gate, so hand it import-time data for every target
+        # line and keep the runner fake.
+        coverage_pass = lambda *_args: [
+            {"cases": {},
+             "import": {rel: list(range(1, 400)) for rel in _args[1]}}
+            for _ in SUITE_CMDS]
         REPO, TEMP_ROOT = fake_repo, ws.parent / "runs"
         scope = changed_targets("base")
         assert set(scope) == {"clipshelf/lib.py", "clipshelf/newmod.py",
@@ -943,11 +948,60 @@ def self_check():
         assert any("baseline suite" in line and "per-command timeout" in line
                    for line in logs), logs
     finally:
-        run_suite, REPO, TEMP_ROOT = real
+        run_suite, REPO, TEMP_ROOT, coverage_pass = real
     assert (source.read_bytes(), outside.read_bytes()) == original
     baseline = [e for e in envs if e["CLIPSHELF_DATA_DIR"].endswith("data-baseline")]
     assert baseline and len(envs) > len(baseline), (len(baseline), len(envs))
     assert all(e.get("PYTHONDONTWRITEBYTECODE") == "1" for e in envs), envs
+
+    # CLIP-369: the wrapper's gc walk must not load a lazy proxy. A target
+    # module that merely holds the unconfigured django.conf.settings lazy
+    # object (commit 38b1b39 put one into clipshelf.acquisition) used to
+    # raise ImproperlyConfigured: isinstance falls back to __class__, and
+    # LazyObject proxies __class__ straight into _setup. The coverage pass
+    # then lost the command and fell back to the static map. The fixture
+    # holds the unconfigured object; on the broken code the wrapper exits
+    # non-zero.
+    lazy = ws.parent / "lazy" / "ws"
+    lazy.mkdir(parents=True)
+    (lazy / "lazy_mod.py").write_text("from django.conf import settings\n",
+                                      encoding="utf-8")
+    (lazy / "lazy_driver.py").write_text("import lazy_mod\nprint('lazy ok')\n",
+                                         encoding="utf-8")
+    write_wrapper(lazy)
+    lazy_targets = lazy / "targets.json"
+    lazy_targets.write_text(json.dumps({str(lazy / "lazy_mod.py"): "lazy_mod.py"}),
+                            encoding="utf-8")
+    lazy_out = lazy / "cover.json"
+    lazy_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    lazy_env.pop("DJANGO_SETTINGS_MODULE", None)  # settings stay unconfigured
+    proc = subprocess.run(
+        [sys.executable, "mutate_cover.py", str(lazy_targets), str(lazy_out),
+         "script", "lazy_driver.py"],
+        cwd=lazy, env=lazy_env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    raw = json.loads(lazy_out.read_text(encoding="utf-8"))
+    assert raw["import"].get("lazy_mod.py") == [1], raw
+
+    # a coverage pass that fails its three attempts stops the run with an
+    # error: the silent static-map fallback ran mutants with weaker
+    # selection and only a log line said so (CLIP-369).
+    fail_calls = []
+
+    def failing(_ws, _env, _cmd, _timeout):
+        fail_calls.append(_cmd)
+        return (1, "boom")
+
+    try:
+        run_suite = failing
+        coverage_pass(ws, ["report.py"], ws, 60, lambda _m: None)
+    except SystemExit as exc:
+        assert "3 times" in str(exc) and "boom" in str(exc), exc
+    else:
+        raise AssertionError("coverage_pass fell back instead of exiting")
+    finally:
+        run_suite = real_run_suite
+    assert len(fail_calls) == 3, fail_calls  # exactly the three attempts
     print(f"self-check ok ({ws})")
 
 
