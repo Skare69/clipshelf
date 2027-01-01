@@ -443,8 +443,18 @@ class RestoreApiKeyWipeTests(TransactionTestCase):
             DATA_DIR=str(self.fresh),
             DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
                                    "NAME": str(self.fresh_db)}}):
-            with self.assertRaisesMessage(CommandError, "foreign_key_check"):
+            with self.assertRaises(CommandError) as caught:
                 call_command(restore_cmd.Command(), "--input", str(self.backup))
+        # The exact message pins the count, the row and both table names:
+        # the reconciliation deletes the key and scope rows themselves, so
+        # the one unreconciled violation is the ownerless personal
+        # collection row (rowid 1 in this fresh fixture backup).
+        self.assertEqual(
+            str(caught.exception),
+            "restore aborted: the backup database failed PRAGMA "
+            "foreign_key_check (1 violation(s); first: row 1 in "
+            "'clipshelf_collection' references 'clipshelf_user'); "
+            "nothing was published")
         self.assertFalse(
             self.fresh_db.exists(), "refusal must precede publication")
 

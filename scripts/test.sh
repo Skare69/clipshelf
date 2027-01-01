@@ -18,6 +18,10 @@ $PY clipshelf.py check
 # --noinput: a leftover test-db.sqlite3 must never hang the run on Django's
 # "delete the test database?" prompt (CLIP-104 merge-turn incident).
 $PY clipshelf.py migrate --noinput
+# Model drift gate: the shipped SQLite schema comes from the migrations, so
+# a model edit without a migration must fail here (CLIP-355: no gate saw
+# null/blank drift on ApiKey.bound_session_version).
+$PY clipshelf.py makemigrations --check --dry-run
 # Verbosity 2 names every Django test in the output, the snippet oracle
 # property among them (CLIP-408).
 $PY clipshelf.py test --noinput --verbosity 2

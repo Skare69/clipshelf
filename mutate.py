@@ -109,6 +109,14 @@ CHEAP_FIRST = (4, 0, 1, 3, 2)
 # defect-inflated earlier readings (stale bytecode, 76.7%) are not
 # baselines. A timeout counts like a survivor, not a kill, so load can
 # only lower a score; rerun on a quiet host instead of moving the floor.
+# Delta runs (CLIP-355, --lines 75706d55) left three more equivalent
+# survivors, each with evidence: the maxsplit constant in accounts.py
+# _is_bearer_auth (only parts[0] is read, so no maxsplit value changes the
+# answer; an empty header splits to [] and the bool guard keeps that
+# answer), and the null=True / blank=True constants of
+# ApiKey.bound_session_version (model state only: SQLite follows the
+# migrations, and the makemigrations --check gate in scripts/test.sh
+# catches that drift outside this suite).
 DEFAULT_FAIL_UNDER = 90
 
 CMP = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.GtE, ast.GtE: ast.Lt,
