@@ -21,8 +21,11 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   (256 bits) so secret scanners can find the prefix.
 - Endpoints (cookie session only, `@api` wrapper, CSRF unchanged):
   - `GET /api/keys` — list own keys: id, name, prefix, access,
-    all_collections, collections, created_at, last_used_at, expires_on.
-    Never the hash, never the secret.
+    all_collections, collections, created_at, last_used_at, expires_on,
+    plus a top-level `today` (the server's local date, the same clock
+    the auth gate compares `expires_on` against; the panel uses it for
+    the expiry floor and the Expired badge). Never the hash, never the
+    secret.
   - `POST /api/keys` — create. Body: name, access, all_collections,
     collection_ids (when not all), optional expires_on `YYYY-MM-DD`,
     optional reauth_password. Needs recent reauthentication
@@ -102,9 +105,12 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   never spends the fail budget, and it never bypasses the same-site
   checks.
 - `POST /api/keys` validation: `name` a string of 1-100 characters,
-  `access` in choices, `collection_ids` cannot be combined with
-  `all_collections` (400 otherwise), every named collection must be one
-  the owner can access — an unknown, foreign, or partly foreign list
+  `access` in choices, `collection_ids` cannot accompany an explicit
+  `all_collections: true` (400 otherwise) — the panel sends both fields
+  with `all_collections: false`, and a request that omits
+  `all_collections` with an empty `collection_ids` keeps the
+  all-collections default — every named collection must be one the
+  owner can access — an unknown, foreign, or partly foreign list
   answers 400 and stores no row — and `expires_on` must be exactly
   `YYYY-MM-DD` and today or later (400 otherwise).
 - `GET /api/keys` names, per key, only the scoped collections the owner

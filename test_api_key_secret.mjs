@@ -138,6 +138,41 @@ await settle();
 assert.equal(errorView(), null, "a stale library failure stays silent");
 assert.ok(find(n => n.className === "ltitle" && n.textContent === "Alpha"), "the library survives the stale failure");
 
+/* ---------- expiry state runs on the server's date, not the browser clock ---------- */
+// today is deliberately not this machine's date. Key X expires
+// 2027-03-01: against the server's 2027-06-01 it is expired, against a
+// machine clock in early January it still reads live. A panel that
+// compares against the browser clock misses the badge and floors the
+// field at the wrong date.
+const fullFetch = globalThis.fetch;
+keys.push({ id: "x", name: "X", prefix: "clip_x_654321", access: "read",
+  all_collections: true, collections: [], created_at: "2026-06-01T10:00:00Z",
+  last_used_at: null, expires_on: "2027-03-01" });
+keys.push({ id: "y", name: "Y", prefix: "clip_y_654321", access: "read",
+  all_collections: true, collections: [], created_at: "2026-06-01T10:00:00Z",
+  last_used_at: null, expires_on: "2027-06-15" });
+globalThis.fetch = async (path, opts = {}) => {
+  if (path === "/api/keys" && (!opts.method || opts.method === "GET")) {
+    return json({ keys, today: "2027-06-01" });
+  }
+  return fullFetch(path, opts);
+};
+setView("settings");
+await settle();
+assert.equal(byId("keyExp")?.getAttribute("min"), "2027-06-01",
+  "the expiry field floors at the server's date, not the browser's");
+const rowOf = prefix =>
+  all(out).find(n => n.className === "row" && n.textContent.includes(prefix));
+const expiredInRow = prefix => {
+  const row = rowOf(prefix);
+  return !!row && row.children.some(
+    c => c.className === "badge" && c.textContent === "Expired");
+};
+assert.ok(expiredInRow("clip_x_654321"),
+  "the server's date marks key X expired even though the browser clock calls it live");
+assert.ok(!expiredInRow("clip_y_654321"),
+  "the server's date keeps key Y, which ends after today, live");
+
 /* ---------- creating a key: the heading takes focus, the secret shows ---------- */
 setView("settings");
 await settle();

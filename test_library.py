@@ -1138,11 +1138,14 @@ class ApiKeyCreateValidationTests(ApiTestCase):
         )
 
     def test_create_unknown_collection_id_400(self):
+        # The accessible id lets the old any-id check pass, so an unknown
+        # id reached the insert and answered 500 there; the pair pins the
+        # per-id refusal.
         client = self._login(self.alice)
         response = self._create_key(
             client,
             all_collections=False,
-            collection_ids=[str(uuid.uuid4())],
+            collection_ids=[str(self.alice_personal.id), str(uuid.uuid4())],
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(ApiKey.objects.count(), 0)
@@ -1176,6 +1179,8 @@ class ApiKeyCreateValidationTests(ApiTestCase):
         self.assertIn("detail", response.json())
 
     def test_create_all_collections_with_ids_400(self):
+        # Only the explicit true conflicts; the panel sends both fields
+        # for a scoped key.
         client = self._login(self.alice)
         response = self._create_key(
             client,
@@ -1186,13 +1191,33 @@ class ApiKeyCreateValidationTests(ApiTestCase):
         self.assertEqual(ApiKey.objects.count(), 0)
         self.assertIn("detail", response.json())
 
-    def test_create_expires_on_format_400(self):
+    def test_create_empty_ids_keeps_all_default(self):
+        # The base shape: an omitted all_collections with an empty
+        # collection_ids list keeps the all-collections default.
         client = self._login(self.alice)
-        for value in ("20270101", "2027-W01-1"):
+        response = self._create_key(client, collection_ids=[])
+        self.assertEqual(response.status_code, 201)
+        payload = response.json()
+        self.assertTrue(payload["key"]["all_collections"])
+        row = ApiKey.objects.get(id=payload["key"]["id"])
+        self.assertTrue(row.all_collections)
+
+    def test_create_expires_on_format_400(self):
+        # Both alternate ISO forms parse to the same future date, so only
+        # the exact-format check can refuse them; the past-date check
+        # must stay out of this assertion.
+        client = self._login(self.alice)
+        future = timezone.localdate() + timedelta(days=30)
+        iso = future.isocalendar()
+        for value in (future.strftime("%Y%m%d"),
+                      f"{iso[0]}-W{iso[1]:02d}-{iso[2]}"):
             response = self._create_key(client, expires_on=value)
             self.assertEqual(response.status_code, 400)
             self.assertEqual(ApiKey.objects.count(), 0)
-            self.assertIn("detail", response.json())
+            self.assertEqual(
+                response.json()["detail"],
+                "expires_on must be a date (YYYY-MM-DD)",
+            )
 
     def test_create_expires_on_past_400(self):
         client = self._login(self.alice)
@@ -1239,6 +1264,10 @@ class ApiKeyCreateValidationTests(ApiTestCase):
 
         listing = client.get("/api/keys")
         self.assertEqual(listing.status_code, 200)
+        # The panel floors the expiry field and the Expired badge on this
+        # date, so the listing must carry the server's own today.
+        self.assertEqual(listing.json()["today"],
+                         timezone.localdate().isoformat())
         key_entry = next(
             k for k in listing.json()["keys"] if k["id"] == key_id
         )

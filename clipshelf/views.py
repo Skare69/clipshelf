@@ -918,7 +918,13 @@ def api_keys(request):
             .prefetch_related("collections")
             .order_by("-created_at")
         )
-        return JsonResponse({"keys": [_api_key_json(k, visible) for k in keys]})
+        # today is the same clock the auth gate compares expires_on
+        # against; the panel uses it for the field floor and the Expired
+        # badge, so a browser clock never allows or blocks another date.
+        return JsonResponse({
+            "keys": [_api_key_json(k, visible) for k in keys],
+            "today": timezone.localdate().isoformat(),
+        })
 
     # Creating a credential is a sensitive action: recent framework
     # reauthentication, or the account password in reauth_password, before
@@ -942,9 +948,13 @@ def api_keys(request):
     if isinstance(raw_all, bool):
         all_collections = raw_all
     else:
-        # Presence of collection_ids implies a scoped key.
+        # Presence of collection_ids implies a scoped key; an omitted
+        # all_collections with an empty list keeps that default.
         all_collections = not raw_ids
-    if all_collections and raw_ids is not None:
+    # Only an explicit all_collections: true conflicts with collection_ids.
+    # The panel itself sends both fields for a scoped key, and a request
+    # that omits all_collections never sent the conflicting value.
+    if raw_all is True and raw_ids is not None:
         raise ApiError(
             400, detail="collection_ids cannot be combined with all_collections")
     ids = []
