@@ -101,9 +101,14 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   `Digest`, a bare scheme word) is not a key attempt: it is ignored, it
   never spends the fail budget, and it never bypasses the same-site
   checks.
-- `POST /api/keys` validation: name 1-100 chars, `access` in choices, a
-  non-all scope needs at least one collection the owner can access (400
-  otherwise), `expires_on` must parse as `YYYY-MM-DD` (400 otherwise).
+- `POST /api/keys` validation: `name` a string of 1-100 characters,
+  `access` in choices, `collection_ids` cannot be combined with
+  `all_collections` (400 otherwise), every named collection must be one
+  the owner can access — an unknown, foreign, or partly foreign list
+  answers 400 and stores no row — and `expires_on` must be exactly
+  `YYYY-MM-DD` and today or later (400 otherwise).
+- `GET /api/keys` names, per key, only the scoped collections the owner
+  can still access; a collection the owner left is no longer named.
 - A disabled or unverified owner, an expired or revoked key: 401.
 - Unknown key id on revoke: 404. Revoke of another user's key: 404.
 
