@@ -910,19 +910,6 @@ function apiKeysPanel() {
     listBody.replaceChildren(keys.length ? el("div", {}, ...keys.map(k => keyRow(k, j.today)))
       : el("p", { class: "hint", text: "No API keys yet. Create one below." }));
   };
-  // The verdict refreshes on a short fixed cadence. The client cannot
-  // order its own clock against the server's midnight — a clock ahead of
-  // the boundary arms nothing and a far-behind one overflows engine
-  // timer limits — so it does not try. A panel that left the screen
-  // stops its cadence at the next tick instead of fetching on and
-  // pinning its DOM (with any once-shown secret on it).
-  const poll = setInterval(() => {
-    if (!p.isConnected) {
-      clearInterval(poll);
-      return;
-    }
-    load();
-  }, 60000);
   const nameIn = el("input", { type: "text", id: "keyName", maxlength: 100, required: true, autocomplete: "off" });
   const accSel = el("select", { id: "keyAccess" },
     el("option", { value: "read", text: "Read" }),

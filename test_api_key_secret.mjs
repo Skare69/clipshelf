@@ -41,16 +41,9 @@ class Stub extends EventTarget {
     }
   }
   replaceChildren(...kids) {
-    // Like the real DOM: replaced children leave the tree.
-    for (const k of this.children) k.parentElement = null;
     this.children = kids.flat(9).filter(k => k != null && k !== false);
     for (const k of this.children) k.parentElement = this;
     this.childNodes = [...this.children];
-  }
-  get isConnected() {
-    let n = this;
-    while (n.parentElement) n = n.parentElement;
-    return n === document.body;
   }
   focus() { document.activeElement = this; }
   closest() { return null; }
@@ -75,9 +68,6 @@ globalThis.addEventListener = () => {};
 
 const { S, out, setView } = await import("./clipshelf/static/clipshelf/core.js");
 const panels = await import("./clipshelf/static/clipshelf/panels.js");
-// The view root is on the page, so rendered panels are connected and a
-// replaced panel is not.
-document.body.append(out);
 
 /* ---------- transport stub: a real key list, one-time secrets ---------- */
 const json = (body, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
@@ -161,15 +151,11 @@ keys.push({ id: "x", name: "X", prefix: "clip_x_654321", access: "read",
 keys.push({ id: "y", name: "Y", prefix: "clip_y_654321", access: "read",
   all_collections: true, collections: [], created_at: "2026-06-01T10:00:00Z",
   last_used_at: null, expires_on: "2027-06-15" });
-let keysToday = "2027-06-01";
-let keysGets = 0;
-const prevFetch = globalThis.fetch;
 globalThis.fetch = async (path, opts = {}) => {
   if (path === "/api/keys" && (!opts.method || opts.method === "GET")) {
-    keysGets++;
-    return json({ keys, today: keysToday });
+    return json({ keys, today: "2027-06-01" });
   }
-  return prevFetch(path, opts);
+  return fullFetch(path, opts);
 };
 setView("settings");
 await settle();
@@ -184,121 +170,9 @@ const expiredInRow = prefix => {
 };
 assert.ok(expiredInRow("clip_x_654321"),
   "the server's date marks key X expired even though the browser clock calls it live");
+assert.ok(rowOf("clip_y_654321"), "key Y renders");
 assert.ok(!expiredInRow("clip_y_654321"),
   "the server's date keeps key Y, which ends after today, live");
-
-/* ---------- the expiry verdict refreshes on a fixed cadence ---------- */
-// Key Z expires exactly on the server's today: live now, expired once
-// the day turns. The client cannot order its own clock against the
-// server's midnight (a clock ahead of the boundary armed nothing, a far
-// behind one overflows engine timer ranges), so the panel refetches on
-// a short fixed cadence instead.
-keys.push({ id: "z", name: "Z", prefix: "clip_z_654321", access: "read",
-  all_collections: true, collections: [], created_at: "2026-06-01T10:00:00Z",
-  last_used_at: null, expires_on: "2027-06-01" });
-setView("settings");
-await settle();
-assert.ok(rowOf("clip_z_654321"), "key Z renders");
-assert.ok(!expiredInRow("clip_z_654321"),
-  "key Z, expiring on the server's today, is still live");
-const cadence = [];
-const realSetInterval = globalThis.setInterval;
-globalThis.setInterval = (fn, ms) => {
-  const id = realSetInterval(fn, ms);
-  cadence.push({ fn, ms, id });
-  return id;
-};
-setView("settings");
-await settle();
-globalThis.setInterval = realSetInterval;
-assert.ok(cadence.length >= 1, "the panel arms a periodic refresh");
-assert.ok(cadence.every(e => e.ms > 0 && e.ms <= 60000),
-  "the cadence is short and fixed, not clock arithmetic");
-keysToday = "2027-06-02";
-cadence[cadence.length - 1].fn();
-await settle();
-assert.ok(expiredInRow("clip_z_654321"),
-  "the cadence refresh badges the key that expired with the day");
-assert.equal(byId("keyExp")?.getAttribute("min"), "2027-06-02",
-  "the floor moves with the refreshed date");
-
-/* ---------- a late response from a replaced panel cannot cancel the visible panel ---------- */
-let gate = null;
-let gated = false;
-const gatedFetch = globalThis.fetch;
-globalThis.fetch = async (path, opts = {}) => {
-  if (!gated && path === "/api/keys" && (!opts.method || opts.method === "GET")) {
-    gated = true;
-    return new Promise(resolve => { gate = () => resolve(gatedFetch(path, opts)); });
-  }
-  return gatedFetch(path, opts);
-};
-const raced = [];
-const released = [];
-const rSI = globalThis.setInterval;
-const rCI = globalThis.clearInterval;
-globalThis.setInterval = (fn, ms) => {
-  const id = rSI(fn, ms);
-  raced.push({ fn, ms, id });
-  return id;
-};
-globalThis.clearInterval = id => { released.push(id); return rCI(id); };
-setView("settings");            // panel A: its first load waits on the gate
-await settle();
-setView("settings");            // panel B renders while A's response pends
-await settle();
-gate();
-await settle();
-// The timer spies stay installed through the manual firings: the panel
-// resolves clearInterval at call time, so an early restore would hide
-// exactly the stop this section asserts.
-const stale = raced[0];
-const live = raced[raced.length - 1];
-assert.ok(stale && live && stale !== live,
-  "both panels armed their own cadence");
-const getsBefore = keysGets;
-stale.fn();
-await settle();
-assert.ok(released.includes(stale.id),
-  "the replaced panel stops its own cadence");
-assert.equal(keysGets, getsBefore,
-  "the replaced panel fetches nothing after detach");
-keysToday = "2027-06-03";
-live.fn();
-await settle();
-assert.equal(byId("keyExp")?.getAttribute("min"), "2027-06-03",
-  "the visible panel's cadence still refreshes after the late response");
-globalThis.setInterval = rSI;
-globalThis.clearInterval = rCI;
-
-/* ---------- leaving Settings stops the cadence and detaches the panel ---------- */
-const mine = [];
-const rSI2 = globalThis.setInterval;
-globalThis.setInterval = (fn, ms) => {
-  const id = rSI2(fn, ms);
-  mine.push({ fn, ms, id });
-  return id;
-};
-setView("settings");
-await settle();
-const field = byId("keyExp");
-const rCI2 = globalThis.clearInterval;
-const stopped = [];
-globalThis.clearInterval = id => { stopped.push(id); return rCI2(id); };
-setView("library");
-await settle();
-// The interval and clear spies stay installed through the manual firing
-// (see the previous section).
-assert.ok(!field.isConnected, "leaving Settings detaches the panel");
-const getsBeforeLeave = keysGets;
-mine[mine.length - 1].fn();
-await settle();
-assert.ok(stopped.includes(mine[mine.length - 1].id),
-  "the detached panel stops its own cadence");
-assert.equal(keysGets, getsBeforeLeave,
-  "the detached panel fetches nothing");
-globalThis.setInterval = rSI2;
-globalThis.clearInterval = rCI2;
 
 /* ---------- creating a key: the heading takes focus, the secret shows ---------- */
 setView("settings");

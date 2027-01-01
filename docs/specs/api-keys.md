@@ -24,12 +24,14 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
     all_collections, collections, created_at, last_used_at, expires_on,
     plus a top-level `today` (the server's local date, the same clock
     the auth gate compares `expires_on` against; the panel uses it for
-    the expiry floor and the Expired badge). The panel refetches the
-    list on a short fixed cadence while it is on screen, so an open
-    Settings view never keeps a stale verdict; a panel that left the
-    screen stops its cadence. Never the hash, never the secret.
+    the expiry floor and the Expired badge). The panel loads the list
+    when it opens and after a create or a revoke; when Settings stays
+    open past the server's midnight, the floor and the badge are one
+    load old, the create form refuses a past date with a clear message,
+    and an expired key does not work. Never the hash, never the secret.
   - `POST /api/keys` — create. Body: name, access, all_collections,
-    collection_ids (when not all), optional expires_on `YYYY-MM-DD`,
+    collection_ids (when not all; a null counts as absent), optional
+    expires_on `YYYY-MM-DD`,
     optional reauth_password. Needs recent reauthentication
     (`accounts.require_reauth`, the admin-API contract: 403
     `reauthentication_required` first, then reauth_password). 201 returns
