@@ -624,7 +624,7 @@ def self_check():
     kills a caught mutant and reports an uncaught one, and that per-mutant
     selection runs only the covering invocations. Hermetic: its own
     temp workspace, plain unittest, no repo code."""
-    global run_suite, REPO, TEMP_ROOT, coverage_pass
+    global run_suite, REPO, TEMP_ROOT
     snippet = "def f(a, b):\n    if a == b:\n        return a + b\n    return a * b\n"
     labels = [label for _, label, _ in collect_sites(ast.parse(snippet))[1]]
     for expect in ("Eq->NotEq", "Add->Sub", "Mult->Div"):
@@ -892,17 +892,19 @@ def self_check():
     source = fake_repo / "mod.py"
     original = source.read_bytes(), outside.read_bytes()
     seen, envs = [], []
-    real = run_suite, REPO, TEMP_ROOT, coverage_pass
+    real = run_suite, REPO, TEMP_ROOT
     try:
-        run_suite = lambda _ws, env, _cmd, _timeout: (
-            seen.append(source.read_bytes()), envs.append(dict(env)), (0, ""))[2]
-        # coverage_pass now errors on three failed passes; this test pins
-        # run()'s delta gate, so hand it import-time data for every target
-        # line and keep the runner fake.
-        coverage_pass = lambda *_args: [
-            {"cases": {},
-             "import": {rel: list(range(1, 400)) for rel in _args[1]}}
-            for _ in SUITE_CMDS]
+        def fake_run(_ws, env, cmd, _timeout):
+            seen.append(source.read_bytes())
+            envs.append(dict(env))
+            if len(cmd) > 3 and cmd[1] == COVER_SCRIPT:
+                # a wrapper "run": coverage_pass reads its JSON from cmd[3],
+                # so the double writes it the way the subprocess would
+                with open(cmd[3], "w", encoding="utf-8") as fh:
+                    fh.write('{"cases": {}, "import": {}}')
+            return (0, "")
+
+        run_suite = fake_run
         REPO, TEMP_ROOT = fake_repo, ws.parent / "runs"
         scope = changed_targets("base")
         assert set(scope) == {"clipshelf/lib.py", "clipshelf/newmod.py",
@@ -948,11 +950,16 @@ def self_check():
         assert any("baseline suite" in line and "per-command timeout" in line
                    for line in logs), logs
     finally:
-        run_suite, REPO, TEMP_ROOT, coverage_pass = real
+        run_suite, REPO, TEMP_ROOT = real
     assert (source.read_bytes(), outside.read_bytes()) == original
     baseline = [e for e in envs if e["CLIPSHELF_DATA_DIR"].endswith("data-baseline")]
     assert baseline and len(envs) > len(baseline), (len(baseline), len(envs))
     assert all(e.get("PYTHONDONTWRITEBYTECODE") == "1" for e in envs), envs
+    # the coverage subprocesses must reach this check too: their env carries
+    # the flag and one fresh data dir per command (send-back 1, CLIP-369)
+    cov_envs = [e for e in envs
+                if os.path.basename(e["CLIPSHELF_DATA_DIR"]).startswith("data-cov-")]
+    assert len(cov_envs) >= len(SUITE_CMDS), (len(cov_envs), len(SUITE_CMDS))
 
     # CLIP-369: the wrapper's gc walk must not load a lazy proxy. A target
     # module that merely holds the unconfigured django.conf.settings lazy
@@ -986,10 +993,11 @@ def self_check():
     # a coverage pass that fails its three attempts stops the run with an
     # error: the silent static-map fallback ran mutants with weaker
     # selection and only a log line said so (CLIP-369).
-    fail_calls = []
+    fail_calls, fail_envs = [], []
 
     def failing(_ws, _env, _cmd, _timeout):
         fail_calls.append(_cmd)
+        fail_envs.append(dict(_env))
         return (1, "boom")
 
     try:
@@ -1002,6 +1010,10 @@ def self_check():
     finally:
         run_suite = real_run_suite
     assert len(fail_calls) == 3, fail_calls  # exactly the three attempts
+    assert len(fail_envs) == 3, fail_envs
+    assert all(e.get("PYTHONDONTWRITEBYTECODE") == "1" for e in fail_envs), fail_envs
+    assert len({e["CLIPSHELF_DATA_DIR"] for e in fail_envs}) == 3, \
+        fail_envs  # one fresh data dir per attempt
     print(f"self-check ok ({ws})")
 
 
