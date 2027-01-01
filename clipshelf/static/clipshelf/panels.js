@@ -861,9 +861,6 @@ function membersPanel(c) {
 
 /* ---------- settings ---------- */
 const KEY_ACCESS_TEXT = { read: "Read", read_add: "Read and add" };
-// The one rollover timer for the keys panel; each load re-arms it and
-// retires the previous one.
-let expiryNight = null;
 function apiKeysPanel() {
   const p = el("section", { class: "panel" }, el("h2", { text: "API keys" }),
     el("p", { class: "hint", text: "Keys let agents and scripts read (or, with the higher level, add captures to) the collections you pick, without your password. A key never manages anything and works only over HTTPS or a trusted network." }));
@@ -909,20 +906,23 @@ function apiKeysPanel() {
     // (today in this response, the same clock the auth gate compares
     // against); a browser clock ahead of or behind it must not allow or
     // block another date.
-    if (j.today) {
-      expIn.setAttribute("min", j.today);
-      // An open Settings view must not keep a stale expiry verdict: the
-      // list refetches at the server's next midnight, so keys that
-      // expire with the day badge then and the floor moves with it. A
-      // boundary already behind the clock schedules nothing; the next
-      // fetch re-evaluates.
-      clearTimeout(expiryNight);
-      const delay = Date.parse(j.today + "T00:00:00Z") + 86400000 - Date.now();
-      if (delay > 0) expiryNight = setTimeout(load, delay);
-    }
+    if (j.today) expIn.setAttribute("min", j.today);
     listBody.replaceChildren(keys.length ? el("div", {}, ...keys.map(k => keyRow(k, j.today)))
       : el("p", { class: "hint", text: "No API keys yet. Create one below." }));
   };
+  // The verdict refreshes on a short fixed cadence. The client cannot
+  // order its own clock against the server's midnight — a clock ahead of
+  // the boundary arms nothing and a far-behind one overflows engine
+  // timer limits — so it does not try. A panel that left the screen
+  // stops its cadence at the next tick instead of fetching on and
+  // pinning its DOM (with any once-shown secret on it).
+  const poll = setInterval(() => {
+    if (!p.isConnected) {
+      clearInterval(poll);
+      return;
+    }
+    load();
+  }, 60000);
   const nameIn = el("input", { type: "text", id: "keyName", maxlength: 100, required: true, autocomplete: "off" });
   const accSel = el("select", { id: "keyAccess" },
     el("option", { value: "read", text: "Read" }),
