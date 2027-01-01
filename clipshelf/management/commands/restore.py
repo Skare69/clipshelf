@@ -154,9 +154,13 @@ class Command(BaseCommand):
                 if "django_session" in tables:
                     con.execute("DELETE FROM django_session")
                 # The snapshot also holds every API key created before the
-                # backup, and a key removed after it would revive (no
-                # tombstone, no session_version fold). Drop every row and
-                # let users create new keys after a restore. The scope rows
+                # backup, including a key revoked after it: no tombstone
+                # survives into the snapshot. The session_version bump above
+                # already ends each one: the stored binding no longer
+                # matches the owner's bumped counter, so the key gate
+                # refuses it. This delete is cleanup: it drops the rows at
+                # once instead of leaving dead keys in Settings. The scope
+                # rows
                 # go first: this raw sqlite3 connection runs with foreign
                 # keys off, so nothing cascades, and a leftover M2M row
                 # would fail the foreign-key check Django runs at the end

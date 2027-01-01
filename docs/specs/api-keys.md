@@ -70,8 +70,9 @@ login session. No new dependency: Django, `hashlib` and `secrets` are enough.
   budget keys on the owner. Failed key attempts (malformed header, unknown,
   expired, revoked, stale binding, disabled owner, unverified owner) spend
   a per-address budget, `accounts.API_KEY_FAIL_RATE = "30/h"` (allauth per-IP rate, GETs
-  count), checked with a dry run first so a successful key request never
-  spends it.
+  count). The key lookup runs first, so a valid key request never spends
+  the budget. Only a failed attempt spends it. A further failed attempt
+  over an exhausted budget answers 429.
 - `last_used_at` updates on every allowlisted key request.
 - Lifecycle: account disable (admin `user_status`) deletes the account's
   keys; a password reset or change (allauth `password_reset` /
@@ -159,7 +160,7 @@ fail budget (a module constant, documented in the user docs).
   binding column plus the per-owner backfill (each existing key binds to
   its owner's current counter).
 - `clipshelf/accounts.py`: `parse_bearer_header`, `_is_bearer_auth`,
-  `_api_key_auth`,
+  `_api_key_user`,
   `API_KEY_ALLOWLIST`, `_api_key_route_allowed`, `require_reauth` (moved
   from `admin_views._require_reauth`), `api_auth` sets `request.api_key`,
   `api_guard` enforces the allowlist + `last_used_at`, `api_csrf` skips the
