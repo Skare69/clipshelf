@@ -4,6 +4,7 @@ import static android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP;
 import static android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
@@ -26,6 +27,7 @@ import java.security.Security;
 
 import dev.clipshelf.app.Creds;
 import dev.clipshelf.app.PendingLogoutRetryTest;
+import dev.clipshelf.app.R;
 
 /**
  * The router finishes itself, so with launchMode="singleTask" a relaunch
@@ -84,13 +86,14 @@ public class MainActivityRouterTest {
                 .commit();
     }
 
-    private void assertRoutedTo(Class<?> target) {
+    private Intent assertRoutedTo(Class<?> target) {
         MainActivity router = Robolectric.buildActivity(MainActivity.class).setup().get();
         Intent routed = Shadows.shadowOf((Application) ctx).getNextStartedActivity();
         assertNotNull("router started no activity", routed);
         assertEquals(target.getName(), routed.getComponent().getClassName());
         assertEquals(ROUTE_FLAGS, routed.getFlags() & ROUTE_FLAGS);
         assertTrue("router must finish at once", router.isFinishing());
+        return routed;
     }
 
     /** Signed in: the router reuses the existing Library instead of stacking one. */
@@ -101,11 +104,13 @@ public class MainActivityRouterTest {
         assertRoutedTo(LibraryActivity.class);
     }
 
-    /** Signed out: the same reuse contract holds for the setup screen. */
+    /** Signed out: the same reuse contract holds for the setup screen, and a
+     *  first launch opens it silently — no session-expired notice. */
     @Test
     public void signedOutRoutesToSetupWithClearTopSingleTop() {
         writeSignedIn(false);
-        assertRoutedTo(SetupActivity.class);
+        assertNull("first launch must open setup silently",
+                assertRoutedTo(SetupActivity.class).getStringExtra(SetupActivity.EXTRA_NOTICE));
     }
 
     /** Keystore reset / restore on new hardware: the profile survives but the
@@ -115,7 +120,8 @@ public class MainActivityRouterTest {
     @Test
     public void profileWithoutUsableTokenRoutesToSetup() {
         writeSignedIn(true);
-        assertRoutedTo(SetupActivity.class);
+        assertEquals(ctx.getString(R.string.session_expired),
+                assertRoutedTo(SetupActivity.class).getStringExtra(SetupActivity.EXTRA_NOTICE));
     }
 
     /** A token that no longer decrypts (Creds.session's decrypt-failure catch):
@@ -128,7 +134,8 @@ public class MainActivityRouterTest {
                 .edit()
                 .putString("session_token", "not-a-valid-token")
                 .commit();
-        assertRoutedTo(SetupActivity.class);
+        assertEquals(ctx.getString(R.string.session_expired),
+                assertRoutedTo(SetupActivity.class).getStringExtra(SetupActivity.EXTRA_NOTICE));
         // The catch dropped the unusable token only; the profile survived.
         assertNotNull(ctx.getSharedPreferences("clipshelf", Context.MODE_PRIVATE)
                 .getString("endpoint", null));

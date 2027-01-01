@@ -7,6 +7,7 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import dev.clipshelf.app.Creds;
 import dev.clipshelf.app.PendingLogout;
+import dev.clipshelf.app.R;
 import dev.clipshelf.app.net.Async;
 import dev.clipshelf.app.work.WorkScheduler;
 
@@ -16,8 +17,9 @@ import dev.clipshelf.app.work.WorkScheduler;
  * between the local outbox commit and its one-time enqueue is also healed by
  * the next open.
  * Signed in routes straight to Library; otherwise to setup. A profile whose
- * Keystore token was lost (session() null) routes to setup too, so the user
- * can sign in again.
+ * Keystore token was lost (session() null) routes to setup too, with the
+ * session-expired notice; a first launch has no profile and opens setup
+ * silently.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -39,7 +41,14 @@ public class MainActivity extends AppCompatActivity {
             WorkScheduler.drainNow(this);
             startActivity(route(LibraryActivity.class));
         } else {
-            startActivity(route(SetupActivity.class));
+            // A surviving profile with no session (Keystore reset, restore on
+            // new hardware) must hear why setup opened; a first launch has no
+            // profile and opens setup silently.
+            Intent setup = route(SetupActivity.class);
+            if (Creds.profile(this) != null) {
+                setup.putExtra(SetupActivity.EXTRA_NOTICE, getString(R.string.session_expired));
+            }
+            startActivity(setup);
         }
         finish();
     }

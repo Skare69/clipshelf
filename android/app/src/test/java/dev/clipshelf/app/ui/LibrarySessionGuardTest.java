@@ -6,6 +6,7 @@ import static org.junit.Assert.assertTrue;
 import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
+import android.widget.TextView;
 
 import org.junit.After;
 import org.junit.Before;
@@ -74,6 +75,12 @@ public class LibrarySessionGuardTest {
         assertEquals(ctx.getString(R.string.session_expired),
                 routed.getStringExtra(SetupActivity.EXTRA_NOTICE));
         assertTrue("guard must finish the dead screen at once", controller.get().isFinishing());
+
+        // The notice must be visible on setup, not only present on the
+        // intent: open SetupActivity exactly as the guard's start delivers it.
+        SetupActivity setup = Robolectric.buildActivity(SetupActivity.class, routed).setup().get();
+        TextView status = setup.findViewById(R.id.setup_status);
+        assertEquals(ctx.getString(R.string.session_expired), status.getText().toString());
     }
 
     @After
