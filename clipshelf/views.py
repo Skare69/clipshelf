@@ -883,8 +883,12 @@ def api_job_retry(request, job_id):
 # --- personal API keys ---------------------------------------------------------
 
 
-def _api_key_json(key):
-    """Wire shape of one key: never key_hash, never the raw secret."""
+def _api_key_json(key, visible=None):
+    """Wire shape of one key: never key_hash, never the raw secret.
+
+    visible, when given, is the set of collection ids the owner can still
+    access. A key keeps its stored scope rows after the owner leaves a
+    collection; the wire shape must not name what the owner cannot see."""
     return {
         "id": str(key.id),
         "name": key.name,
@@ -892,7 +896,9 @@ def _api_key_json(key):
         "access": key.access,
         "all_collections": key.all_collections,
         "collections": [
-            {"id": str(c.id), "name": c.name} for c in key.collections.all()
+            {"id": str(c.id), "name": c.name}
+            for c in key.collections.all()
+            if visible is None or c.id in visible
         ],
         "created_at": key.created_at.isoformat(),
         "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
@@ -905,12 +911,14 @@ def _api_key_json(key):
 def api_keys(request):
     user = request.user
     if request.method == "GET":
+        visible = set(
+            services.accessible_collections(user).values_list("id", flat=True))
         keys = (
             ApiKey.objects.filter(user=user)
             .prefetch_related("collections")
             .order_by("-created_at")
         )
-        return JsonResponse({"keys": [_api_key_json(k) for k in keys]})
+        return JsonResponse({"keys": [_api_key_json(k, visible) for k in keys]})
 
     # Creating a credential is a sensitive action: recent framework
     # reauthentication, or the account password in reauth_password, before
@@ -918,7 +926,10 @@ def api_keys(request):
     body = json_body(request)
     accounts.require_reauth(request, body)
 
-    name = str(body.get("name") or "").strip()
+    raw_name = body.get("name")
+    if not isinstance(raw_name, str):
+        raise ApiError(400, detail="name must be a string")
+    name = raw_name.strip()
     if not name or len(name) > 100:
         raise ApiError(400, detail="name must be 1-100 characters")
     access = body.get("access")
@@ -933,7 +944,11 @@ def api_keys(request):
     else:
         # Presence of collection_ids implies a scoped key.
         all_collections = not raw_ids
+    if all_collections and raw_ids is not None:
+        raise ApiError(
+            400, detail="collection_ids cannot be combined with all_collections")
     ids = []
+    visible = None
     if raw_ids is not None:
         if not isinstance(raw_ids, list):
             raise ApiError(400, detail="collection_ids must be a list")
@@ -944,18 +959,34 @@ def api_keys(request):
                 raise ApiError(400, detail="collection_ids must be UUIDs")
         ids = list(dict.fromkeys(ids))
     expires_on = None
-    if body.get("expires_on") not in (None, ""):
+    raw_expires = body.get("expires_on")
+    if raw_expires not in (None, ""):
         try:
-            expires_on = date.fromisoformat(str(body["expires_on"]))
+            expires_on = date.fromisoformat(str(raw_expires))
         except ValueError:
             raise ApiError(400, detail="expires_on must be a date (YYYY-MM-DD)")
+        # fromisoformat also accepts the basic (20270101) and ISO week
+        # (2027-W01-1) forms; the spec and the date field mean exactly
+        # YYYY-MM-DD, so the value must round-trip to its own text.
+        if raw_expires != expires_on.isoformat():
+            raise ApiError(400, detail="expires_on must be a date (YYYY-MM-DD)")
+        # The auth gate refuses a key whose date has passed, so a key born
+        # in the past would never work; refuse it here with a reason.
+        if expires_on < timezone.localdate():
+            raise ApiError(400, detail="expires_on must be today or later")
     if not all_collections:
         if not ids:
             raise ApiError(
                 400, detail="collection_ids must name at least one collection")
-        if not services.accessible_collections(user).filter(id__in=ids).exists():
+        # Every named collection must be one the caller can access: an
+        # unknown id answers 400 here instead of an IntegrityError (500)
+        # at the insert, and a foreign id never stores the other
+        # collection's name.
+        visible = set(
+            services.accessible_collections(user).values_list("id", flat=True))
+        if not set(ids) <= visible:
             raise ApiError(
-                400, detail="collection_ids must include an accessible collection")
+                400, detail="collection_ids must name collections you can access")
 
     # The raw secret is returned exactly once, in this response; only its
     # hash and its display prefix are ever stored. The binding reads the
@@ -977,7 +1008,7 @@ def api_keys(request):
         )
         if ids:
             key.collections.set(ids)
-    return JsonResponse({"key": _api_key_json(key), "secret": secret}, status=201)
+    return JsonResponse({"key": _api_key_json(key, visible), "secret": secret}, status=201)
 
 
 @api

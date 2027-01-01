@@ -1126,6 +1126,136 @@ class ApiKeyLifecycleTests(ApiTestCase):
         self.assertNotIn(b"key_hash", listing.content)
 
 
+class ApiKeyCreateValidationTests(ApiTestCase):
+    """POST /api/keys rejects an invalid create body with 400, no row and a
+    JSON detail, and the key listing never names collections the user left."""
+
+    def _create_key(self, client, **body):
+        payload = {"name": "agent", "reauth_password": PASSWORD}
+        payload.update(body)
+        return client.post(
+            "/api/keys", data=json.dumps(payload), content_type="application/json"
+        )
+
+    def test_create_unknown_collection_id_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(
+            client,
+            all_collections=False,
+            collection_ids=[str(uuid.uuid4())],
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+
+    def test_create_foreign_collection_id_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(
+            client,
+            all_collections=False,
+            collection_ids=[str(self.bob_personal.id)],
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+        # A foreign id must be rejected without disclosing its collection name.
+        self.assertNotIn(b"Personal", response.content)
+
+    def test_create_mixed_collection_ids_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(
+            client,
+            all_collections=False,
+            collection_ids=[
+                str(self.alice_personal.id),
+                str(self.bob_personal.id),
+            ],
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+
+    def test_create_all_collections_with_ids_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(
+            client,
+            all_collections=True,
+            collection_ids=[str(self.alice_personal.id)],
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+
+    def test_create_expires_on_format_400(self):
+        client = self._login(self.alice)
+        for value in ("20270101", "2027-W01-1"):
+            response = self._create_key(client, expires_on=value)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(ApiKey.objects.count(), 0)
+            self.assertIn("detail", response.json())
+
+    def test_create_expires_on_past_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(
+            client, expires_on=str(timezone.localdate() - timedelta(days=1))
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+
+        today = self._create_key(
+            client, expires_on=str(timezone.localdate())
+        )
+        self.assertEqual(today.status_code, 201)
+        self.assertEqual(ApiKey.objects.count(), 1)
+
+    def test_create_non_string_name_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(client, name=123)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+
+    def test_create_access_outside_choices_400(self):
+        client = self._login(self.alice)
+        response = self._create_key(client, access="write")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertIn("detail", response.json())
+
+    def test_listing_omits_left_collection(self):
+        shared = Collection.objects.create(
+            kind=Collection.Kind.SHARED, owner=self.bob, name="Joint"
+        )
+        Membership.objects.create(collection=shared, user=self.alice)
+        client = self._login(self.alice)
+        created = self._create_key(
+            client,
+            all_collections=False,
+            collection_ids=[str(shared.id)],
+        )
+        self.assertEqual(created.status_code, 201)
+        key_id = created.json()["key"]["id"]
+
+        listing = client.get("/api/keys")
+        self.assertEqual(listing.status_code, 200)
+        key_entry = next(
+            k for k in listing.json()["keys"] if k["id"] == key_id
+        )
+        self.assertIn(
+            "Joint", [c["name"] for c in key_entry["collections"]]
+        )
+
+        Membership.objects.get(collection=shared, user=self.alice).delete()
+        after = client.get("/api/keys")
+        self.assertEqual(after.status_code, 200)
+        left_entry = next(
+            k for k in after.json()["keys"] if k["id"] == key_id
+        )
+        self.assertEqual(left_entry["collections"], [])
+        self.assertNotIn(b"Joint", after.content)
+
+
 class ApiKeyReauthBindingTests(ApiTestCase):
     """The reauthentication window is bound to the session's own user:
     another account's fresh login must never vouch for a token client, and

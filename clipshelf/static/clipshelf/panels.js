@@ -861,6 +861,13 @@ function membersPanel(c) {
 
 /* ---------- settings ---------- */
 const KEY_ACCESS_TEXT = { read: "Read", read_add: "Read and add" };
+// Local date as YYYY-MM-DD: the floor under the expiry field and the
+// Expired badge comparison; the server re-checks against its own date.
+const localToday = () => {
+  const d = new Date();
+  const two = n => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate());
+};
 function apiKeysPanel() {
   const p = el("section", { class: "panel" }, el("h2", { text: "API keys" }),
     el("p", { class: "hint", text: "Keys let agents and scripts read (or, with the higher level, add captures to) the collections you pick, without your password. A key never manages anything and works only over HTTPS or a trusted network." }));
@@ -886,6 +893,8 @@ function apiKeysPanel() {
     el("b", { text: k.name }),
     el("code", { text: k.prefix }),
     el("span", { class: "badge", text: KEY_ACCESS_TEXT[k.access] }),
+    k.expires_on && k.expires_on < localToday()
+      ? el("span", { class: "badge", text: "Expired" }) : null,
     el("span", { class: "grow" }),
     el("button", { class: "btn small danger", type: "button", text: "Revoke",
       "aria-label": `Revoke ${k.name}`, onclick: () => revoke(k) }),
@@ -912,7 +921,8 @@ function apiKeysPanel() {
     ({ box: el("input", { type: "checkbox", id: "keyCol-" + c.id, value: c.id }), c }));
   const colList = el("div", { role: "group", "aria-label": "Collections the key covers", hidden: true },
     ...colBoxes.map(({ box, c }) => el("label", { class: "check", for: "keyCol-" + c.id }, box, c.name)));
-  const expIn = el("input", { type: "date", id: "keyExp" });
+  // min stops past dates at the field, before the server refuses them.
+  const expIn = el("input", { type: "date", id: "keyExp", min: localToday() });
   const keyErrOut = el("div", {});
   const submit = el("button", { class: "btn primary", type: "submit", text: "Create key" });
   const syncCols = () => { colList.hidden = allBox.checked; };
