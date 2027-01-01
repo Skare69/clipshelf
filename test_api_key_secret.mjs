@@ -151,9 +151,17 @@ keys.push({ id: "x", name: "X", prefix: "clip_x_654321", access: "read",
 keys.push({ id: "y", name: "Y", prefix: "clip_y_654321", access: "read",
   all_collections: true, collections: [], created_at: "2026-06-01T10:00:00Z",
   last_used_at: null, expires_on: "2027-06-15" });
+// Pin the clock to the fixture's date (advancing from there, so timers
+// behave): the rollover delays stay under a day and no engine clamps or
+// empty arms occur, whatever date the machine runs the test on.
+const realNow = Date.now;
+const clockBase = realNow();
+const clockAt = Date.parse("2027-06-01T12:00:00Z");
+Date.now = () => clockAt + (realNow() - clockBase);
+let keysToday = "2027-06-01";
 globalThis.fetch = async (path, opts = {}) => {
   if (path === "/api/keys" && (!opts.method || opts.method === "GET")) {
-    return json({ keys, today: "2027-06-01" });
+    return json({ keys, today: keysToday });
   }
   return fullFetch(path, opts);
 };
@@ -172,6 +180,35 @@ assert.ok(expiredInRow("clip_x_654321"),
   "the server's date marks key X expired even though the browser clock calls it live");
 assert.ok(!expiredInRow("clip_y_654321"),
   "the server's date keeps key Y, which ends after today, live");
+
+/* ---------- the panel refetches at the server's midnight ---------- */
+// Key Z expires exactly on the server's today: live now, expired once
+// the day turns. A panel that keeps its first response never badges it.
+keys.push({ id: "z", name: "Z", prefix: "clip_z_654321", access: "read",
+  all_collections: true, collections: [], created_at: "2026-06-01T10:00:00Z",
+  last_used_at: null, expires_on: "2027-06-01" });
+setView("settings");
+await settle();
+assert.ok(rowOf("clip_z_654321"), "key Z renders");
+assert.ok(!expiredInRow("clip_z_654321"),
+  "key Z, expiring on the server's today, is still live");
+// The spy records timers without blocking them, so settle keeps working.
+const armed = [];
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms) => { armed.push({ fn, ms }); return realSetTimeout(fn, ms); };
+setView("settings");
+await settle();
+globalThis.setTimeout = realSetTimeout;
+const rollover = armed.find(e => e.ms > 500);
+assert.ok(rollover,
+  "the panel arms a refresh for the server's next midnight");
+assert.ok(rollover.ms <= 86400000,
+  "the refresh targets the next midnight, not a far timer");
+keysToday = "2027-06-02";
+rollover.fn();
+await settle();
+assert.ok(expiredInRow("clip_z_654321"),
+  "after the midnight refetch the key that expired with the day is badged");
 
 /* ---------- creating a key: the heading takes focus, the secret shows ---------- */
 setView("settings");

@@ -861,6 +861,9 @@ function membersPanel(c) {
 
 /* ---------- settings ---------- */
 const KEY_ACCESS_TEXT = { read: "Read", read_add: "Read and add" };
+// The one rollover timer for the keys panel; each load re-arms it and
+// retires the previous one.
+let expiryNight = null;
 function apiKeysPanel() {
   const p = el("section", { class: "panel" }, el("h2", { text: "API keys" }),
     el("p", { class: "hint", text: "Keys let agents and scripts read (or, with the higher level, add captures to) the collections you pick, without your password. A key never manages anything and works only over HTTPS or a trusted network." }));
@@ -906,7 +909,17 @@ function apiKeysPanel() {
     // (today in this response, the same clock the auth gate compares
     // against); a browser clock ahead of or behind it must not allow or
     // block another date.
-    if (j.today) expIn.setAttribute("min", j.today);
+    if (j.today) {
+      expIn.setAttribute("min", j.today);
+      // An open Settings view must not keep a stale expiry verdict: the
+      // list refetches at the server's next midnight, so keys that
+      // expire with the day badge then and the floor moves with it. A
+      // boundary already behind the clock schedules nothing; the next
+      // fetch re-evaluates.
+      clearTimeout(expiryNight);
+      const delay = Date.parse(j.today + "T00:00:00Z") + 86400000 - Date.now();
+      if (delay > 0) expiryNight = setTimeout(load, delay);
+    }
     listBody.replaceChildren(keys.length ? el("div", {}, ...keys.map(k => keyRow(k, j.today)))
       : el("p", { class: "hint", text: "No API keys yet. Create one below." }));
   };
