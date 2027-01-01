@@ -133,10 +133,12 @@ public final class Creds {
     }
 
     /**
-     * How many times the stored default destination has changed. save,
-     * updateDefaultCollection and the sync write each bump it. A caller pins
-     * the value before it issues a request, so syncDefaultCollection can
-     * drop an answer that waited out a change.
+     * How many times the stored default destination has been written by a
+     * session change or a user choice: save and updateDefaultCollection
+     * each bump it. The sync only reads it, and clear keeps it, so the
+     * count never starts over. A caller pins the value before it issues a
+     * request, so syncDefaultCollection can drop an answer that waited out
+     * such a write.
      */
     public static long defaultCollectionEpoch(Context ctx) {
         return prefs(ctx).getLong(K_DEFAULT_COL_EPOCH, 0);
@@ -152,12 +154,14 @@ public final class Creds {
      * only when the payload still belongs to the profile now stored on the
      * phone and the stored default has not moved since the request started.
      * defaultEpochBeforeRequest is Creds.defaultCollectionEpoch(ctx) read
-     * immediately before the request was issued. Every write moves the
-     * stored epoch: a sign-in through save, a user choice through
-     * updateDefaultCollection, a sync write. So a value that landed while
-     * the request waited wins over the late answer, whatever the values
-     * are. The check and the write share the lock with the writers. Queued
-     * outbox rows keep the destination stored at share time.
+     * immediately before the request was issued. A session change (save) or
+     * a user choice (updateDefaultCollection) moves the stored epoch after
+     * the pin, so such a value wins over the late answer, whatever the
+     * values are. The sync's own write does not move the epoch, so sibling
+     * refreshes keep last-write-wins: a newer refresh answer is not dropped
+     * because an older one landed first. The check and the write share the
+     * lock with the writers. Queued outbox rows keep the destination stored
+     * at share time.
      */
     public static void syncDefaultCollection(Context ctx, Api.Me me,
             long defaultEpochBeforeRequest) {
@@ -173,19 +177,22 @@ public final class Creds {
             if (defaultCollectionEpoch(ctx) != defaultEpochBeforeRequest) {
                 return; // the stored default moved after the request started: keep it
             }
-            long epoch = nextDefaultEpoch(ctx);
             prefs(ctx).edit()
                     .putString(K_DEFAULT_COL, me.defaultCollectionId)
                     .putString(K_DEFAULT_COL_NAME, me.defaultCollectionName())
-                    .putLong(K_DEFAULT_COL_EPOCH, epoch)
                     .apply();
         }
     }
 
-    /** Sign out: clears profile + token. Outbox rows are deliberately preserved. */
+    /**
+     * Sign out: clears profile + token. Outbox rows are deliberately
+     * preserved, and the default epoch survives too, so the counter never
+     * starts over for a later sign-in.
+     */
     public static void clear(Context ctx) {
         synchronized (LOCK) {
-            prefs(ctx).edit().clear().apply();
+            long epoch = prefs(ctx).getLong(K_DEFAULT_COL_EPOCH, 0);
+            prefs(ctx).edit().clear().putLong(K_DEFAULT_COL_EPOCH, epoch).apply();
         }
     }
 

@@ -24,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.Provider;
 import java.security.Security;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,8 +38,9 @@ import dev.clipshelf.app.net.Api;
  * profile now stored on the phone, never writes a foreign answer over it,
  * and never puts an older default back over a newer local change. The
  * caller pins Creds.defaultCollectionEpoch(ctx) when it issues the request;
- * the epoch moves on every write, so the tests drive it through save,
- * updateDefaultCollection and the pinned baseline.
+ * the epoch moves on every session change and user choice, and clear keeps
+ * it, so the tests drive it through save, updateDefaultCollection and the
+ * pinned baseline.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
@@ -125,12 +127,70 @@ public class CredsDefaultSyncRaceTest {
         Api.Me me = Api.me(origin.url, TOKEN);
 
         Creds.clear(ctx);
+        Map<String, ?> signedOut = ctx.getSharedPreferences("clipshelf",
+                Context.MODE_PRIVATE).getAll();
         Creds.syncDefaultCollection(ctx, me, baselineEpoch);
 
         assertNull(Creds.profile(ctx));
-        assertTrue("the late answer must write nothing after sign-out",
-                ctx.getSharedPreferences("clipshelf", Context.MODE_PRIVATE)
-                        .getAll().isEmpty());
+        assertEquals("the late answer must write nothing after sign-out",
+                signedOut, ctx.getSharedPreferences("clipshelf",
+                        Context.MODE_PRIVATE).getAll());
+    }
+
+    /**
+     * The epoch must never start over: sign-out keeps it. Otherwise a
+     * worker answer pinned before the sign-out matches again after a
+     * re-login to the same account (the counter restarts, and the first
+     * refresh restores the pinned value) and puts the old default A back
+     * over B.
+     */
+    @Test
+    public void epochSurvivesSignOutAndSameAccountSignIn() throws Exception {
+        Creds.save(ctx, profile(USER_A, COL_A, "Team"), TOKEN);
+        origin.body = meJson(USER_A, COL_A);
+        Api.Me warm = Api.me(origin.url, TOKEN);
+        Creds.syncDefaultCollection(ctx, warm, Creds.defaultCollectionEpoch(ctx));
+
+        long baselineEpoch = Creds.defaultCollectionEpoch(ctx); // the drain's pin
+        Api.Me stale = Api.me(origin.url, TOKEN);               // the old reply: A
+
+        Creds.clear(ctx);
+        long afterSignOut = Creds.defaultCollectionEpoch(ctx);
+        Creds.save(ctx, profile(USER_A, COL_B, "Personal"), TOKEN); // same account, default B
+        assertTrue("sign-out must keep the epoch counter",
+                afterSignOut >= baselineEpoch);
+
+        origin.body = meJson(USER_A, COL_B);
+        Api.Me fresh = Api.me(origin.url, TOKEN);
+        Creds.syncDefaultCollection(ctx, fresh, Creds.defaultCollectionEpoch(ctx));
+
+        Creds.syncDefaultCollection(ctx, stale, baselineEpoch);
+
+        assertEquals("the old reply must not put A back over B",
+                COL_B, Creds.profile(ctx).defaultCollectionId);
+    }
+
+    /**
+     * The sync's own write must not move the epoch: an older reply that
+     * lands first (writing the unchanged default A) must not reject the
+     * newer reply that carries the web's default B. Rejecting it can queue
+     * the next share for A.
+     */
+    @Test
+    public void newerRefreshAnswerSurvivesAnOlderSyncWrite() throws Exception {
+        Creds.save(ctx, profile(USER_A, COL_A, "Team"), TOKEN);
+        long baselineEpoch = Creds.defaultCollectionEpoch(ctx);
+        origin.body = meJson(USER_A, COL_A); // the older reply: the unchanged default A
+        Api.Me older = Api.me(origin.url, TOKEN);
+        origin.body = meJson(USER_A, COL_B); // the newer reply: the web's default B
+        Api.Me newer = Api.me(origin.url, TOKEN);
+
+        Creds.syncDefaultCollection(ctx, older, baselineEpoch);
+        assertEquals(COL_A, Creds.profile(ctx).defaultCollectionId);
+
+        Creds.syncDefaultCollection(ctx, newer, baselineEpoch);
+        assertEquals("the newer refresh answer must win",
+                COL_B, Creds.profile(ctx).defaultCollectionId);
     }
 
     /**
