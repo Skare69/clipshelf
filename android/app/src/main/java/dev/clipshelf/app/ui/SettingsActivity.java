@@ -39,8 +39,10 @@ import dev.clipshelf.app.outbox.OutboxPolicy;
  */
 public class SettingsActivity extends AppCompatActivity {
 
-    private Creds.Session session;
-    private Creds.Profile profile;
+    // Package-private so the baseline regression test can replay the field
+    // rebuild that the endpoint adoption runs mid-request.
+    Creds.Session session;
+    Creds.Profile profile;
     private List<Api.Collection> collections;
     private String selectedCollectionId;
 
@@ -89,14 +91,21 @@ public class SettingsActivity extends AppCompatActivity {
                         Toast.makeText(this, R.string.collection_default_set, Toast.LENGTH_SHORT).show();
                     });
         });
-        Async.goUi(this, () -> Api.me(session.profile.endpoint, session.token), (BiConsumer<Api.Me, Exception>) (me, error) -> {
+        final long[] baselineEpoch = new long[1];
+        Async.goUi(this, () -> {
+            // Pin the stored epoch where the request is issued: a default
+            // that changes after this line (for example the endpoint
+            // adoption below) must win over this answer.
+            baselineEpoch[0] = Creds.defaultCollectionEpoch(this);
+            return Api.me(session.profile.endpoint, session.token);
+        }, (BiConsumer<Api.Me, Exception>) (me, error) -> {
             if (error != null) {
                 Toast.makeText(this, Ui.message(this, error), Toast.LENGTH_LONG).show();
                 return;
             }
             // A default changed on the web must reach the stored profile, or
             // the next share targets the stale collection.
-            Creds.syncDefaultCollection(this, me, session.profile);
+            Creds.syncDefaultCollection(this, me, baselineEpoch[0]);
             collections = me.collections;
             List<String> names = new ArrayList<>();
             int selected = 0;

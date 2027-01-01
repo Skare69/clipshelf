@@ -65,6 +65,8 @@ public class DeliverWorker extends Worker {
         OutboxStore db = new OutboxStore(ctx);
         Creds.Profile profile = session.profile;
 
+        // Pin the stored epoch at request issue; see Creds.syncDefaultCollection.
+        long defaultEpochBeforeRequest = Creds.defaultCollectionEpoch(ctx);
         Api.Me me;
         try {
             me = Api.me(profile.endpoint, session.token);
@@ -82,7 +84,7 @@ public class DeliverWorker extends Worker {
             return Result.success();
         }
         db.resetAuthPaused(me.instanceId, me.userId); // session healthy: resume paused rows
-        Creds.syncDefaultCollection(ctx, me, profile);
+        Creds.syncDefaultCollection(ctx, me, defaultEpochBeforeRequest);
 
         int drained = drain(db::listQueuedFor, me.instanceId, me.userId,
                 row -> deliverOne(ctx, db, session, row));

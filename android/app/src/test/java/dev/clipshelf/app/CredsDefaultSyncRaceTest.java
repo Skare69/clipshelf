@@ -26,15 +26,19 @@ import java.security.Provider;
 import java.security.Security;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import dev.clipshelf.app.net.Api;
 
 /**
  * A /api/me answer can arrive long after the request started: the background
  * drain waits up to the read timeout, and the user can sign out, sign in
- * with another account, or set a default while it waits. The sync must read
- * the profile now stored on the phone, never write a foreign answer over it,
- * and never put an older default back over a newer local change.
+ * with another account, or set a default while it waits. The sync reads the
+ * profile now stored on the phone, never writes a foreign answer over it,
+ * and never puts an older default back over a newer local change. The
+ * caller pins Creds.defaultCollectionEpoch(ctx) when it issues the request;
+ * the epoch moves on every write, so the tests drive it through save,
+ * updateDefaultCollection and the pinned baseline.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34)
@@ -48,7 +52,7 @@ public class CredsDefaultSyncRaceTest {
     private static final String TOKEN = "tok";
     /** Account A's default: a shared collection. */
     private static final String COL_A = "col-a";
-    /** Account B's default: Personal. */
+    /** The default the server's late answer carries. */
     private static final String COL_B = "col-b";
     /** The default the user sets on the phone while /api/me waits. */
     private static final String COL_X = "col-x";
@@ -86,13 +90,16 @@ public class CredsDefaultSyncRaceTest {
     }
 
     /**
-     * The answer still belongs to account A, but B signed in while it waited:
-     * the sync must compare against the stored profile and leave B alone.
+     * The answer still belongs to account A, but B signed in while it
+     * waited: the identity check must reject the answer. The baseline epoch
+     * is pinned to the epoch now stored, so the epoch guard alone must not
+     * save this test — with the identity check removed, the late answer
+     * writes account A's default over account B.
      */
     @Test
     public void lateAnswerForAccountADoesNotTouchAccountB() throws Exception {
-        Creds.Profile beforeRequest = profile(USER_A, COL_A, "Team");
-        Creds.save(ctx, beforeRequest, TOKEN);
+        Creds.save(ctx, profile(USER_A, COL_A, "Team"), TOKEN);
+        long baselineEpoch = Creds.defaultCollectionEpoch(ctx);
         origin.body = meJson(USER_A, COL_A);
         Api.Me me = Api.me(origin.url, TOKEN);
 
@@ -100,7 +107,7 @@ public class CredsDefaultSyncRaceTest {
         Creds.clear(ctx);
         Creds.save(ctx, profile(USER_B, COL_B, "Personal"), TOKEN);
 
-        Creds.syncDefaultCollection(ctx, me, beforeRequest);
+        Creds.syncDefaultCollection(ctx, me, Creds.defaultCollectionEpoch(ctx));
 
         Creds.Profile stored = Creds.profile(ctx);
         assertEquals(USER_B, stored.userId);
@@ -109,36 +116,65 @@ public class CredsDefaultSyncRaceTest {
         assertEquals("Personal", stored.defaultCollectionName);
     }
 
-    /** A sign-out during the request leaves no profile and no default behind. */
+    /** A sign-out during the request leaves no profile key behind. */
     @Test
     public void signOutDuringTheRequestWritesNothing() throws Exception {
-        Creds.Profile beforeRequest = profile(USER_A, COL_A, "Team");
-        Creds.save(ctx, beforeRequest, TOKEN);
+        Creds.save(ctx, profile(USER_A, COL_A, "Team"), TOKEN);
+        long baselineEpoch = Creds.defaultCollectionEpoch(ctx);
         origin.body = meJson(USER_A, COL_A);
         Api.Me me = Api.me(origin.url, TOKEN);
 
         Creds.clear(ctx);
-        Creds.syncDefaultCollection(ctx, me, beforeRequest);
+        Creds.syncDefaultCollection(ctx, me, baselineEpoch);
 
         assertNull(Creds.profile(ctx));
+        assertTrue("the late answer must write nothing after sign-out",
+                ctx.getSharedPreferences("clipshelf", Context.MODE_PRIVATE)
+                        .getAll().isEmpty());
+    }
+
+    /**
+     * The user picks C and then back to A while the answer (prepared with
+     * B) waits. The stored value equals the baseline value again, but the
+     * epoch has moved twice, and the stale answer must still lose. A value
+     * comparison alone would put B back over the re-selected A.
+     */
+    @Test
+    public void localChangeBackToTheOriginalDefaultStays() throws Exception {
+        Creds.save(ctx, profile(USER_A, COL_A, "Team"), TOKEN);
+        long baselineEpoch = Creds.defaultCollectionEpoch(ctx);
+        origin.body = meJson(USER_A, COL_B); // the server prepared B
+        Api.Me me = Api.me(origin.url, TOKEN);
+
+        Creds.updateDefaultCollection(ctx, COL_X, "Local");
+        Creds.updateDefaultCollection(ctx, COL_A, "Team");
+
+        Creds.syncDefaultCollection(ctx, me, baselineEpoch);
+
+        Creds.Profile stored = Creds.profile(ctx);
+        assertEquals("the re-selected default must stay", COL_A, stored.defaultCollectionId);
+        assertEquals("Team", stored.defaultCollectionName);
     }
 
     /** A default the user sets while /api/me waits must stay after the answer. */
     @Test
     public void defaultSetDuringTheWaitingRequestStays() throws Exception {
-        Creds.Profile beforeRequest = profile(USER_A, COL_A, "Team");
-        Creds.save(ctx, beforeRequest, TOKEN);
+        Creds.save(ctx, profile(USER_A, COL_A, "Team"), TOKEN);
 
         CountDownLatch inFlight = new CountDownLatch(1); // the request reached the origin
         CountDownLatch release = new CountDownLatch(1);  // let the answer go
         origin.hold(inFlight, release, meJson(USER_A, COL_A));
 
+        // The sync thread must run to completion without throwing: a thrown
+        // sync would leave the local default untouched and pass vacuously.
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread call = new Thread(() -> {
             try {
+                long baselineEpoch = Creds.defaultCollectionEpoch(ctx);
                 Api.Me me = Api.me(origin.url, TOKEN);
-                Creds.syncDefaultCollection(ctx, me, beforeRequest);
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+                Creds.syncDefaultCollection(ctx, me, baselineEpoch);
+            } catch (Throwable t) {
+                failure.set(t);
             }
         });
         call.start();
@@ -150,6 +186,7 @@ public class CredsDefaultSyncRaceTest {
         release.countDown();
         call.join(10_000);
         assertFalse("the sync never returned", call.isAlive());
+        assertNull("the request or the sync threw: " + failure.get(), failure.get());
 
         Creds.Profile stored = Creds.profile(ctx);
         assertEquals("the user's local change must stay", COL_X, stored.defaultCollectionId);

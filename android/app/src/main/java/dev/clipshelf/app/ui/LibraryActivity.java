@@ -181,7 +181,13 @@ public class LibraryActivity extends AppCompatActivity {
         final int gen = pages.reload();
         entries.clear();
         applyFilter();
-        Async.goUi(this, () -> Api.me(session.profile.endpoint, session.token), (me, error) -> {
+        final long[] baselineEpoch = new long[1];
+        Async.goUi(this, () -> {
+            // Pin the stored epoch where the request is issued: a default
+            // that changes after this line must win over this answer.
+            baselineEpoch[0] = Creds.defaultCollectionEpoch(this);
+            return Api.me(session.profile.endpoint, session.token);
+        }, (me, error) -> {
             if (!pages.current(gen)) return;
             if (error != null) {
                 fail(error);
@@ -191,7 +197,7 @@ public class LibraryActivity extends AppCompatActivity {
             defaultCollectionId = me.defaultCollectionId;
             // A default changed on the web must reach the stored profile, or
             // the next share targets the stale collection.
-            Creds.syncDefaultCollection(this, me, session.profile);
+            Creds.syncDefaultCollection(this, me, baselineEpoch[0]);
             // First load opens the default collection; later loads keep the
             // choice — unless the stored id is not in the fresh list, which
             // happens when the session switched to another server or account

@@ -63,11 +63,18 @@ public class CollectionsActivity extends AppCompatActivity {
         reload();
     }
 
-    private void reload() {
+    /** Package-private: the stale-baseline regression test re-runs it. */
+    void reload() {
         TextView status = findViewById(R.id.collections_status);
         status.setVisibility(View.VISIBLE);
         status.setText(R.string.loading);
-        Async.goUi(this, () -> Api.me(session.profile.endpoint, session.token), (me, error) -> {
+        final long[] baselineEpoch = new long[1];
+        Async.goUi(this, () -> {
+            // Pin the stored epoch where the request is issued: a default
+            // that changes after this line must win over this answer.
+            baselineEpoch[0] = Creds.defaultCollectionEpoch(this);
+            return Api.me(session.profile.endpoint, session.token);
+        }, (me, error) -> {
             if (error != null) {
                 status.setText(Ui.message(this, error));
                 return;
@@ -77,7 +84,7 @@ public class CollectionsActivity extends AppCompatActivity {
             defaultCollectionId = me.defaultCollectionId;
             // A default changed on the web must reach the stored profile, or
             // the next share targets the stale collection.
-            Creds.syncDefaultCollection(this, me, session.profile);
+            Creds.syncDefaultCollection(this, me, baselineEpoch[0]);
             adapter.notifyDataSetChanged();
         });
     }

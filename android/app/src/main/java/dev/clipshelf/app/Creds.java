@@ -57,6 +57,7 @@ public final class Creds {
     private static final String K_EMAIL = "email";
     private static final String K_DEFAULT_COL = "default_collection_id";
     private static final String K_DEFAULT_COL_NAME = "default_collection_name";
+    private static final String K_DEFAULT_COL_EPOCH = "default_collection_epoch";
     private static final String K_TOKEN = "session_token";
 
     private Creds() {
@@ -106,6 +107,7 @@ public final class Creds {
 
     public static void save(Context ctx, Profile profile, String token) {
         synchronized (LOCK) {
+            long epoch = nextDefaultEpoch(ctx);
             prefs(ctx).edit()
                     .putString(K_ENDPOINT, profile.endpoint)
                     .putString(K_INSTANCE, profile.instanceId)
@@ -113,6 +115,7 @@ public final class Creds {
                     .putString(K_EMAIL, profile.email)
                     .putString(K_DEFAULT_COL, profile.defaultCollectionId)
                     .putString(K_DEFAULT_COL_NAME, profile.defaultCollectionName)
+                    .putLong(K_DEFAULT_COL_EPOCH, epoch)
                     .putString(K_TOKEN, encrypt(token))
                     .apply();
         }
@@ -122,22 +125,42 @@ public final class Creds {
 
     public static void updateDefaultCollection(Context ctx, String id, String name) {
         synchronized (LOCK) {
+            long epoch = nextDefaultEpoch(ctx);
             prefs(ctx).edit().putString(K_DEFAULT_COL, id)
-                    .putString(K_DEFAULT_COL_NAME, name).apply();
+                    .putString(K_DEFAULT_COL_NAME, name)
+                    .putLong(K_DEFAULT_COL_EPOCH, epoch).apply();
         }
+    }
+
+    /**
+     * How many times the stored default destination has changed. save,
+     * updateDefaultCollection and the sync write each bump it. A caller pins
+     * the value before it issues a request, so syncDefaultCollection can
+     * drop an answer that waited out a change.
+     */
+    public static long defaultCollectionEpoch(Context ctx) {
+        return prefs(ctx).getLong(K_DEFAULT_COL_EPOCH, 0);
+    }
+
+    /** Next epoch value; the caller puts it into its single edit under the lock. */
+    private static long nextDefaultEpoch(Context ctx) {
+        return prefs(ctx).getLong(K_DEFAULT_COL_EPOCH, 0) + 1;
     }
 
     /**
      * Re-stores the default destination from a fresh /api/me payload, but
      * only when the payload still belongs to the profile now stored on the
-     * phone. beforeRequest is the profile that the caller loaded before the
-     * request. The stored default must still match the default in
-     * beforeRequest, so a local change that landed while the request waited
-     * stays. The check and the write share the lock with save,
-     * updateDefaultCollection and clear. Queued outbox rows keep the
-     * destination stored at share time.
+     * phone and the stored default has not moved since the request started.
+     * defaultEpochBeforeRequest is Creds.defaultCollectionEpoch(ctx) read
+     * immediately before the request was issued. Every write moves the
+     * stored epoch: a sign-in through save, a user choice through
+     * updateDefaultCollection, a sync write. So a value that landed while
+     * the request waited wins over the late answer, whatever the values
+     * are. The check and the write share the lock with the writers. Queued
+     * outbox rows keep the destination stored at share time.
      */
-    public static void syncDefaultCollection(Context ctx, Api.Me me, Profile beforeRequest) {
+    public static void syncDefaultCollection(Context ctx, Api.Me me,
+            long defaultEpochBeforeRequest) {
         synchronized (LOCK) {
             Profile stored = profile(ctx);
             if (stored == null) {
@@ -147,16 +170,16 @@ public final class Creds {
                     stored.instanceId, stored.userId)) {
                 return; // the answer belongs to another account or server: never write it
             }
-            if (!same(stored.defaultCollectionId, beforeRequest.defaultCollectionId)) {
-                return; // the default changed locally mid-request: keep the newer value
+            if (defaultCollectionEpoch(ctx) != defaultEpochBeforeRequest) {
+                return; // the stored default moved after the request started: keep it
             }
-            updateDefaultCollection(ctx, me.defaultCollectionId, me.defaultCollectionName());
+            long epoch = nextDefaultEpoch(ctx);
+            prefs(ctx).edit()
+                    .putString(K_DEFAULT_COL, me.defaultCollectionId)
+                    .putString(K_DEFAULT_COL_NAME, me.defaultCollectionName())
+                    .putLong(K_DEFAULT_COL_EPOCH, epoch)
+                    .apply();
         }
-    }
-
-    /** Null-safe equality; a stored null and an absent default are the same state. */
-    private static boolean same(String a, String b) {
-        return a == null ? b == null : a.equals(b);
     }
 
     /** Sign out: clears profile + token. Outbox rows are deliberately preserved. */
