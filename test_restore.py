@@ -8,9 +8,11 @@ import json
 import shutil
 import sqlite3
 import tempfile
+from importlib import import_module
 from pathlib import Path
 from unittest import mock
 
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -426,6 +428,37 @@ class RestoreApiKeyWipeTests(TransactionTestCase):
             self._foreign_key_check(self.fresh_db), [],
             "the published database must pass PRAGMA foreign_key_check",
         )
+
+    def test_restore_revokes_a_key_that_has_no_binding_yet(self):
+        # A backup taken before the binding existed (0012) holds key rows
+        # with no bound_session_version. The session_version bump alone
+        # cannot end those: the boot migrate (0013) binds every row that
+        # remains to the owner's already bumped counter, so the delete is
+        # the revocation. This test fails if the delete goes away.
+        self._backup_library_holding_one_scoped_key()
+        con = sqlite3.connect(str(self.backup / "db.sqlite3"))
+        try:
+            con.execute(
+                "UPDATE clipshelf_apikey SET bound_session_version = NULL")
+            con.commit()
+        finally:
+            con.close()
+        self._restore_backup()
+        # Emulate the boot migrate's backfill over the rows that remain,
+        # against the published database.
+        with override_settings(
+            DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3",
+                                   "NAME": str(self.fresh_db)}}):
+            migration_0013 = import_module(
+                "clipshelf.migrations.0013_apikey_bound_session_version")
+            migration_0013.backfill_bound_session_version(apps, None)
+        self.assertEqual(
+            self._table_count(self.fresh_db, "clipshelf_apikey"), 0,
+            "a restored pre-binding key row would be bound to the bumped "
+            "counter and revive")
+        self.assertEqual(
+            self._foreign_key_check(self.fresh_db), [],
+            "the published database must pass PRAGMA foreign_key_check")
 
     def test_restore_refuses_a_backup_with_dangling_rows(self):
         # A hand-edited or damaged backup can hold rows the reconciliation
