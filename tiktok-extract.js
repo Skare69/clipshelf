@@ -379,8 +379,8 @@ if (typeof document !== "undefined") (() => {
       if (rest.length) {
         box.querySelector("#cs-urls").value = rest.join("\n");
         const [why, next] = tiktokExtract.lastPopupLost
-          ? [`pop-up window stopped working: saved ${ok} post(s)`, "close that window and run again"]
-          : [`file budget hit: saved what fits (${ok} posts)`, "run again"];
+          ? [`pop-up window stopped working: saved ${ok} link(s)`, "close that window and run again"]
+          : [`file budget hit: saved what fits (${ok} links)`, "run again"];
         status(`${why}; ${rest.length} link(s) left in the box — ${next} for the rest`);
       } else {
         const note = tiktokExtract.lastPopupLost ? "close the pop-up window if it is still open. " : "";
@@ -869,6 +869,32 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       } };
       assert.deepStrictEqual(await tiktokExtract([videoLink]), []);
       assert.deepStrictEqual(tiktokExtract.lastUrls, [videoLink]);
+      // the panel: a plain web link is saved but is not a post, and after a
+      // lost popup the panel says to close the window
+      const els = {};
+      global.document = {
+        createElement: () => ({
+          style: {},
+          click() {},
+          querySelector: (id) => (els[id] ??= { style: {} }),
+        }),
+        body: { append() {} },
+      };
+      delete require.cache[__filename];
+      require(__filename); // with a document: builds the panel, no self-test
+      const panel = async (links) => {
+        els["#cs-urls"] = { value: links.join("\n") };
+        await els["#cs-go"].onclick();
+        return els["#cs-status"].textContent;
+      };
+      global.window = { open: openPopup };
+      assert.strictEqual(await panel([otherLink, awayLink]),
+        "pop-up window stopped working: saved 1 link(s); 1 link(s) left in the box — close that window and run again for the rest");
+      assert.strictEqual(await panel([leavingLink]),
+        "close the pop-up window if it is still open. done: 1 ok, 0 failed. saved by your browser as:");
+      assert.strictEqual(
+        await panel(Array.from({ length: ITEM_BUDGET + 1 }, (_, k) => `${otherLink}/${k}`)),
+        `file budget hit: saved what fits (${ITEM_BUDGET} links); 1 link(s) left in the box — run again for the rest`);
     } finally {
       if (previousWindow === undefined) delete global.window;
       else global.window = previousWindow;
