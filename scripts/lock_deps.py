@@ -56,10 +56,9 @@ PY_PLATFORM_SETS = [
 MIN_RELEASE_AGE = timedelta(days=7)
 
 HEADER = """\
-# requirements.lock — exact hash-locked closure of requirements.txt.
-# Purpose: single dependency resolution shared by CI and Docker.
-# Regenerate: python scripts/lock_deps.py make
-# Policy: regenerate whenever requirements.txt changes or `check` fails.
+# {lock} — exact hash-locked closure of {req}.
+# Regenerate: python scripts/lock_deps.py make {req} -o {lock}
+# Policy: regenerate whenever {req} changes or `check` fails.
 # Release age: 7+ days before the Date line; newer pins only via make --fresh.
 # Platforms covered: win_amd64 (3.13), manylinux x86_64/aarch64 (3.13 and
 # 3.15; CI tests both, the image base pins 3.15). Wheels: cp-specific or abi3.
@@ -338,7 +337,8 @@ def make(python: str, req: Path, out: Path, fresh: list[str] | None = None) -> N
                  f"or hold the pulling pin older")
     hashes = collect_hashes(python, pins, tmp)
 
-    lines = [HEADER.format(date=date.today().isoformat())]
+    lines = [HEADER.format(lock=out.as_posix(), req=req.as_posix(),
+                           date=date.today().isoformat())]
     for n, v in sorted(pins.items()):
         hs = sorted(hashes[(n, v)])
         lines.append(f"{n}=={v} \\")
@@ -469,7 +469,7 @@ def check(python: str, req: Path, lock: Path) -> int:
                       f"(pip installs yanked files under exact pins; "
                       f"pip-audit ignores yank status)")
                 return 1
-    print(f"ok: {len(lock_pins)} pins cover requirements.txt")
+    print(f"ok: {len(lock_pins)} pins cover {req.name}")
     return 0
 
 

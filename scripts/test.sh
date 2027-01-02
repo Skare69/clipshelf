@@ -41,6 +41,9 @@ $PY test_extractor_group.py
 # Publish-tag regression: docker-publish derives tags from the validated
 # version, never the raw GITHUB_REF_NAME (v0.11.0 release-review finding).
 $PY test_workflow_tags.py
+# Release-cache gate: release workflows restore no GitHub Actions cache, and
+# ci.yml installs its Python tools from hash-locked files (CLIP-418).
+$PY test_workflow_caches.py
 # Docker pass-through pin: every variable the operator's env example
 # documents must reach the containers through compose.yaml (CLIP-361: the
 # two import ceilings were documented but never passed).

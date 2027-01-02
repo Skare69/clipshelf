@@ -14,8 +14,13 @@ name: docker-publish
 # verified digest and record the digests in the job summary. A failed check
 # leaves the image untagged, so no release tag ever serves bytes the checks
 # did not exercise. A single build also means the verified artifact carries
-# IMAGE_VERSION/IMAGE_REVISION — a cache hit or miss cannot split verified and
-# published configuration.
+# IMAGE_VERSION/IMAGE_REVISION, so the verified and the published
+# configuration cannot differ.
+#
+# No release job restores a GitHub Actions cache (CLIP-418). A run on main can
+# write the cache that a tag build reads, so a poisoned entry would reach the
+# release. The setup-buildx and setup-qemu defaults can also restore one, so
+# both turn it off. test_workflow_caches.py holds this.
 
 on:
   workflow_dispatch:
@@ -54,6 +59,8 @@ jobs:
         run: |
           echo "image=ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -85,11 +92,10 @@ jobs:
           # against a throwaway registry; test_workflow_tags.py compares the
           # two places.
           outputs: type=image,name=${{ steps.env.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          # No layer cache: see the header.
           build-args: |
             IMAGE_VERSION=${{ steps.ver.outputs.version }}
             IMAGE_REVISION=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
   # Release checks against the pushed digest, once per platform: linux/amd64
   # natively, linux/arm64 under QEMU (setup-qemu). Emulation runs slower, so
@@ -120,6 +126,7 @@ jobs:
         if: matrix.platform == 'linux/arm64'
         with:
           platforms: arm64
+          cache-image: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -217,6 +224,8 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io

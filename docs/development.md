@@ -237,11 +237,24 @@ so the audited set is the shipped set:
   into the resolution verbatim.
 - `pip-audit` in CI audits the lock directly (`--no-deps`), never a fresh
   re-resolution.
+- CI installs ruff and pip-audit from a second hash lock,
+  `requirements-tools.lock`. `requirements-tools.txt` holds their exact pins. CI
+  installs this lock into a separate virtual environment, so these tools do not
+  change the environment of the tests. CI runs `check` on this lock too. When
+  you change a pin, run
+  `python scripts/lock_deps.py make requirements-tools.txt -o requirements-tools.lock`.
 
 The image base is pinned by manifest digest (`python:3.15-slim@sha256:...`)
 and every GitHub Action is pinned to a commit SHA. Bump these deliberately,
 one review per bump; the publish workflow additionally verifies the built
 image's installed packages against the lock before pushing.
+
+The release workflows (`docker-publish` and `android-release`) restore no
+GitHub Actions cache. A run on `main` can write a cache that a tag build reads,
+so a poisoned entry could get into a release. The image build has no
+`cache-from` or `cache-to`. The caches of `setup-buildx`, `setup-qemu` and
+`setup-gradle` are off. `test_workflow_caches.py` checks this. It also checks
+that `ci.yml` installs no Python tool without hashes.
 
 Android dependencies resolve without a checksum gate. The Gradle build
 (`android/`) reads repositories in this order: `google()`, then Google's

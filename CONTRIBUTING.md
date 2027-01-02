@@ -17,20 +17,23 @@ python3.13 -m venv --clear --upgrade-deps .venv
 .venv/bin/python -m pip install --require-hashes -r requirements.lock
 ```
 
-`--clear` resets the venv, so a rerun stays clean: the checks below install
-ruff and pip-audit into it, and the license gate must not see them.
+`--clear` resets the venv, so a package from an earlier run cannot fail the
+license gate.
 
 ## Checks
 
-Run these commands from the repository root, in this order. The order matters:
-the license gate runs before ruff and pip-audit join the venv, as in CI.
+Run these commands from the repository root, in this order. As in CI, ruff and
+pip-audit go into a separate venv (here `.venv-tools`). They install from the
+hash-locked `requirements-tools.lock`.
 
 ```
 .venv/bin/python scripts/lock_deps.py check
+.venv/bin/python scripts/lock_deps.py check requirements-tools.txt requirements-tools.lock
 .venv/bin/python check_licenses.py
-.venv/bin/python -m pip install ruff==0.16.9 pip-audit==2.10.1
-.venv/bin/python -m ruff check
-.venv/bin/python -m pip_audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940
+python3.13 -m venv --clear --upgrade-deps .venv-tools
+.venv-tools/bin/python -m pip install --require-hashes -r requirements-tools.lock
+.venv-tools/bin/ruff check
+.venv-tools/bin/pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940
 CLIPSHELF_DATA_DIR=/tmp/clipshelf-check PY=.venv/bin/python sh scripts/test.sh
 ```
 

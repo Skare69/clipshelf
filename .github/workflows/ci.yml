@@ -49,14 +49,21 @@ jobs:
       # (the v0.12.0 release shipped no image or APK for exactly that reason).
       # Live drift is reported daily by the scheduled lock-drift workflow.
       - name: Fail when the lock does not cover requirements.txt
-        run: python scripts/lock_deps.py check
-      # License gate runs on the exact shipped set, before any tooling
-      # (ruff/pip-audit) pollutes the env. See license_inventory.toml.
+        run: |
+          python scripts/lock_deps.py check
+          python scripts/lock_deps.py check requirements-tools.txt requirements-tools.lock
+      # License gate runs on the exact shipped set, before the tools install
+      # (ruff/pip-audit). See license_inventory.toml.
       - run: python check_licenses.py
       # Lint + dependency-audit gates before the Django steps. ruff.toml scopes
       # the lint to the clipshelf package; the DJ rules are built into ruff.
-      - run: pip install ruff==0.16.9 pip-audit==2.10.1
-      - run: ruff check
+      # Hash-locked like the app, in its own venv so that tool dependencies
+      # never change the environment that the tests run in.
+      - name: Install the lint and audit tools
+        run: |
+          python -m venv /tmp/clipshelf-tools
+          /tmp/clipshelf-tools/bin/pip install --require-hashes -r requirements-tools.lock
+      - run: /tmp/clipshelf-tools/bin/ruff check
       # --no-deps: audit the pinned set itself, not a fresh re-resolution.
       # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, pillow 13.0.0): ImageMath's
       # integer divide/modulo of INT32_MIN by -1 traps (src/_imagingmath.c).
@@ -65,7 +72,7 @@ jobs:
       # pass a live audit hole: clipshelf never imports or calls PIL.ImageMath,
       # which test_no_imagemath.py enforces alongside this flag. Remove the
       # flag as soon as requirements.txt can pin a fixed Pillow release.
-      - run: pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940
+      - run: /tmp/clipshelf-tools/bin/pip-audit -r requirements.lock --no-deps --ignore-vuln CVE-2026-137940
       # The one test list, shared with the agents' "Verified" block (AGENTS.md).
       - run: sh scripts/test.sh
         env:

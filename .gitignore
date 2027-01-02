@@ -26,6 +26,7 @@ docs/*
 
 # server, Android, and local verification state
 .venv/
+.venv-tools/
 /data/
 /.smoke/
 /.artifacts/

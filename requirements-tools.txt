@@ -1,0 +1,4 @@
+# CI tools, not shipped: ruff (lint) and pip-audit (dependency audit).
+# Lock: python scripts/lock_deps.py make requirements-tools.txt -o requirements-tools.lock
+ruff==0.16.9
+pip-audit==2.10.1
