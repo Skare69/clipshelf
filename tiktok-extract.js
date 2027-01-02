@@ -851,6 +851,15 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       assert.deepStrictEqual(media(await tiktokExtract([videoLink, otherLink])), [a]);
       assert.deepStrictEqual(tiktokExtract.lastUrls, [otherLink]);
       assert.strictEqual(tiktokExtract.lastPopupLost, true);
+      // a cap that stops the run does not hide the loss: with a budget of 1 byte
+      // the second post does not fit, and the popup is lost while it is read
+      global.fetch = (url) => {
+        if (url === cdn("b")) page.hidden = true;
+        return fetchMedia(url);
+      };
+      assert.strictEqual((await tiktokExtract([videoLink, photoLink], null, 1)).length, 1);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
+      assert.strictEqual(tiktokExtract.lastPopupLost, true);
       global.fetch = fetchMedia;
       // a page read before it leaves keeps its post, data tag or not
       assert.deepStrictEqual(media(await tiktokExtract([leavingLink, photoLink])), [
