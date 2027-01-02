@@ -138,7 +138,20 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     try {
       // leave the page before first: a navigation commits later than it starts,
       // and until then the poll below would read that page for this url
-      worker.location.href = "about:blank";
+      if (!worker.closed) {
+        worker.stop(); // cancels a slow link before: it must not commit now
+        // The page in the popup starts about:blank itself, so about:blank keeps
+        // its COOP. A COOP change moves the popup to a new browsing context
+        // group, where it reads as closed. Never replace the first about:blank:
+        // only from it can a same-origin-allow-popups tab load a page without COOP
+        const before = worker.document;
+        if (before.URL !== "about:blank") {
+          const away = before.createElement("a");
+          away.href = "about:blank";
+          away.target = "_self"; // not a <base target> of the page
+          away.click();
+        }
+      }
       let blank = false;
       // same limit as the poll below
       for (let t = 0; t < 48 && !blank; t++) {
@@ -146,7 +159,7 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
         try {
           // a closed popup loads nothing, and it can still read as blank
           blank = !worker.closed && worker.location.href === "about:blank";
-        } catch {} // cross-origin until the blank page commits
+        } catch {} // the page can move to another origin first
       }
       if (!blank) throw new Error("popup closed or did not get blank");
       worker.location.href = url;
@@ -418,7 +431,12 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
           return locationHref;
         },
       },
+      stop() {},
       document: {
+        get URL() {
+          return locationHref;
+        },
+        createElement: () => ({ click() { locationHref = this.href; } }),
         querySelector: (selector) =>
           selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__"
             ? {
@@ -614,53 +632,94 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       assert.strictEqual(fileCapped[1].images.length, half);
       assert.deepStrictEqual(tiktokExtract.lastUrls, slidePosts.slice(2));
 
-      // a popup like a real one: a navigation commits 400 ms after it starts,
-      // and the page before stays readable until then. Each link gets its own.
+      // a popup like a real one: a navigation commits 400 ms after it starts
+      // (about:blank at once), stop() cancels it, and the page before stays
+      // readable until then. As in Chrome, about:blank gets the COOP of the page
+      // that starts it. A COOP change moves the popup to a new browsing context
+      // group, where this tab cannot read it; only the first blank page of a
+      // same-origin-allow-popups tab may load a page without COOP.
       const link = (path) => `https://www.tiktok.com/@${path}`;
       const videoLink = link("a/video/1"), photoLink = link("b/photo/2");
       const shortLink = "https://vm.tiktok.com/ZMc/", shortTarget = link("c/video/3");
       const bareLink = link("d/video/4"), bareImage = "https://p16.tiktokcdn.com/d";
+      const slowLink = link("e/video/5"), coopLink = link("f/video/6");
       const cdn = (name) => `https://cdn.example/${name}`;
       const post = (id, media) =>
         ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
       const pages = {
-        [videoLink]: post("a", { video: { cover: cdn("a"), playAddr: cdn("a.mp4") } }),
+        // this page reloads itself when a link loads over it
+        [videoLink]: { ...post("a", { video: { cover: cdn("a"), playAddr: cdn("a.mp4") } }), reloads: true },
         [photoLink]: post("b", { imagePost: { images: [{ imageURL: { urlList: [cdn("b")] } }] } }),
         [shortTarget]: post("c", { video: { cover: cdn("c"), playAddr: cdn("c.mp4") } }),
         // no data tag: the description and picture fallbacks read the page
         [bareLink]: { meta: { 'meta[name="description"]': "post d", 'meta[property="og:image"]': bareImage } },
+        // would commit after the poll limit, while the next link waits for blank
+        [slowLink]: { ...post("e", {}), delay: 12_600 },
+        [coopLink]: { coop: "same-origin" },
       };
-      let now = 0, pending = null, page = { url: "about:blank" };
+      const openerCoop = "same-origin-allow-popups"; // the posts send no COOP
+      let now = 0, pending = null, page;
       let blanks = 0, refusedBlank = 0;
+      const navigate = (url, coop) => {
+        if (slowPopup.closed || (url === "about:blank" && ++blanks === refusedBlank)) return;
+        const target = url === shortLink ? shortTarget : url;
+        const delay = target === "about:blank" ? 0 : pages[target]?.delay ?? 400;
+        pending = { url: target, coop, at: now + delay };
+      };
+      const load = (url, coop, initial = false) => {
+        const { item, meta = {}, ...behaviour } = pages[url] ?? {};
+        const data = { __DEFAULT_SCOPE__: { "webapp.video-detail": { itemInfo: { itemStruct: item } } } };
+        const document = {
+          URL: url,
+          createElement: () => {
+            const anchor = { click: () => navigate(anchor.href, coop) };
+            return anchor;
+          },
+          querySelector: (selector) =>
+            selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__" && item
+              ? { textContent: JSON.stringify(data) }
+              : selector in meta ? { content: meta[selector] } : null,
+          querySelectorAll: () => [],
+        };
+        page = { ...behaviour, url, coop, initial, document };
+      };
       const slowPopup = {
         location: {
           get href() {
+            if (page.hidden) throw new Error("SecurityError");
             return page.url;
           },
           set href(url) {
-            if (slowPopup.closed || (url === "about:blank" && ++blanks === refusedBlank)) return;
-            pending = { url: url === shortLink ? shortTarget : url, at: now + 400 };
+            // this tab starts it: about:blank takes this tab's COOP
+            if (url === "about:blank") navigate(url, openerCoop);
+            else navigate(page.reloads ? page.url : url, pages[url]?.coop ?? "unsafe-none");
           },
         },
         get document() {
-          const { item, meta = {} } = page;
-          const data = { __DEFAULT_SCOPE__: { "webapp.video-detail": { itemInfo: { itemStruct: item } } } };
-          return {
-            querySelector: (selector) =>
-              selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__" && item
-                ? { textContent: JSON.stringify(data) }
-                : selector in meta ? { content: meta[selector] } : null,
-            querySelectorAll: () => [],
-          };
+          if (page.hidden) throw new Error("SecurityError");
+          return page.document;
+        },
+        stop() {
+          if (page.hidden) throw new Error("SecurityError");
+          pending = null;
         },
         close() {},
       };
-      global.window = { open: () => slowPopup };
+      const openPopup = () => {
+        slowPopup.closed = false;
+        pending = null;
+        load("about:blank", openerCoop, true);
+        return slowPopup;
+      };
+      global.window = { open: openPopup };
       global.setTimeout = (callback, ms) => {
         now += ms;
         if (pending && pending.at <= now) {
-          page = { url: pending.url, ...pages[pending.url] };
+          const { url, coop } = pending;
           pending = null;
+          const moved = coop !== page.coop && !(page.initial && coop === "unsafe-none");
+          load(url, coop);
+          if (moved) slowPopup.closed = page.hidden = true;
         }
         callback();
         return 0;
@@ -686,13 +745,24 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       // takes nothing from it, and the next link is fine
       const failed = (url) => ({ url, error: "Error: popup closed or did not get blank" });
       blanks = 0;
-      refusedBlank = 2;
+      refusedBlank = 1;
       assert.deepStrictEqual(
         media(await tiktokExtract([videoLink, photoLink, shortLink])),
         [a, failed(photoLink), c]);
+      const descs = async (urls) => (await tiktokExtract(urls)).map((o) => o.desc ?? o.error);
+      // a link that commits after the limit gets no data, and the next link
+      // still gets its own post
+      assert.deepStrictEqual(await descs([slowLink, photoLink]), ["", "post b"]);
+      // a page with another COOP takes the popup away: the next link fails
+      assert.deepStrictEqual(
+        await descs([coopLink, photoLink]),
+        ["", "Error: popup closed or did not get blank"]);
       // a popup closed on its blank page reads as blank, but loads nothing
-      slowPopup.closed = true;
-      page = { url: "about:blank" };
+      global.window = { open: () => {
+        openPopup();
+        slowPopup.closed = true;
+        return slowPopup;
+      } };
       assert.deepStrictEqual(await tiktokExtract([videoLink]), [failed(videoLink)]);
     } finally {
       if (previousWindow === undefined) delete global.window;
