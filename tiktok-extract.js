@@ -136,7 +136,10 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
   const rest = [];
   let i = 0, bytes = 0, mediaItems = 0, mediaFiles = 0;
   for (const url of pending) {
-    if (out.length >= ITEM_BUDGET) {
+    // every link passes here, so a popup lost at any time stops the run, also
+    // before a link that needs no popup
+    if (worker && popupLost(worker)) tiktokExtract.lastPopupLost = true;
+    if (tiktokExtract.lastPopupLost || out.length >= ITEM_BUDGET) {
       rest.push(...pending.slice(i));
       break;
     }
@@ -192,9 +195,6 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
           }
         } catch {} // cross-origin mid-redirect -> keep polling
       }
-      // a reset or a redirect away can lose the popup on any link, also the
-      // last one: a link that got no data because of that gets no row
-      if (!item && popupLost(worker)) throw new Error("popup lost");
       // avatars/thumbnails carry -avt- or cropcenter:100:100; slides don't
       const junk = (s) =>
         !s ||
@@ -275,6 +275,10 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
         images,
         ...(video && { video }),
       };
+      // nothing read and the popup is lost: this link was not read. A page read
+      // before it left keeps its post
+      if (!item && !entry.desc && !entry.images.length && popupLost(worker))
+        throw new Error("popup lost");
       let size = new Blob([JSON.stringify(entry)]).size;
       // a post over budget even alone would make a file the server rejects
       // (413): drop the media bytes, keep the URLs; the server fetches them
@@ -302,9 +306,9 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       out.push(entry);
       console.log("ok", url, `${images.length} images${video?.b64 ? ", video" : ""}`);
     } catch (e) {
-      // no later link can load in a lost popup: stop, and keep them all. This
-      // one goes last, or a link that always leads away would stop every run
-      // before the others
+      // the popup was lost while this link loaded: stop, and keep it and the
+      // later links. It goes last, or a link that always leads away would stop
+      // every run before the others
       if (popupLost(worker)) {
         console.warn("popup lost, run stopped at", url, e);
         tiktokExtract.lastPopupLost = true;
@@ -316,9 +320,10 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     }
     await new Promise((r) => setTimeout(r, 500)); // courtesy gap
   }
-  // a popup on another origin stays open: Chrome ignores close() from this tab,
-  // because worker.opener is null
   worker?.close();
+  // still open: it shows a page of another origin, and Chrome ignores close()
+  // from this tab, because worker.opener is null. The panel says to close it
+  if (worker && !worker.closed) tiktokExtract.lastPopupLost = true;
   // browsers never expose the real save path; a timestamped name makes the
   // file findable and the clipshelf UI resolves bare names against Downloads
   const name = `tiktok-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.json`;
@@ -377,7 +382,8 @@ if (typeof document !== "undefined") (() => {
           : [`file budget hit: saved what fits (${ok} posts)`, "run again"];
         status(`${why}; ${rest.length} link(s) left in the box — ${next} for the rest`);
       } else {
-        status(`done: ${ok} ok, ${out.length - ok} failed. saved by your browser as:`);
+        const note = tiktokExtract.lastPopupLost ? "close the pop-up window that is still open. " : "";
+        status(`${note}done: ${ok} ok, ${out.length - ok} failed. saved by your browser as:`);
       }
       box.querySelector("#cs-name").value = tiktokExtract.lastFile;
       f.style.display = "flex";
@@ -672,6 +678,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const slowLink = link("e/video/5"), coopLink = link("f/video/6");
       const xmlLink = "https://www.tiktok.com/sitemap.xml"; // an XML or SVG response
       const awayLink = link("x/video/9"), closingLink = link("y/video/8");
+      const leavingLink = link("n/video/7");
       const cdn = (name) => `https://cdn.example/${name}`;
       const post = (id, media) =>
         ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
@@ -690,6 +697,8 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         [awayLink]: { hidden: true },
         // the user closes the popup while this link loads
         [closingLink]: { closes: true },
+        // no data tag, and the page leaves for another origin after one read
+        [leavingLink]: { meta: { 'meta[name="description"]': "post n", 'meta[property="og:image"]': bareImage }, leaves: true },
       };
       const openerCoop = "same-origin-allow-popups"; // the posts send no COOP
       let now = 0, pending = null, page;
@@ -737,13 +746,19 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         },
         get document() {
           if (page.hidden) throw new Error("SecurityError");
-          return page.document;
+          const { document, leaves } = page;
+          // read once, then the page leaves for another origin
+          if (leaves) page = { ...page, hidden: true };
+          return document;
         },
         stop() {
           if (page.hidden) throw new Error("SecurityError");
           pending = null;
         },
-        close() {},
+        // Chrome ignores close() for a popup that shows another origin
+        close() {
+          slowPopup.closed ||= !page.hidden;
+        },
       };
       const openPopup = () => {
         slowPopup.closed = false;
@@ -825,7 +840,25 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       };
       assert.deepStrictEqual(media(await tiktokExtract([videoLink, photoLink])), [a]);
       assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
+      // on the last link no later one finds it, and the popup stays open
+      assert.deepStrictEqual(media(await tiktokExtract([videoLink])), [a]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, []);
+      assert.strictEqual(tiktokExtract.lastPopupLost, true);
+      // a popup closed during the read stops the run before a later link that
+      // needs no popup
+      global.fetch = (url) => {
+        if (url === cdn("a")) slowPopup.closed = true;
+        return fetchMedia(url);
+      };
+      assert.deepStrictEqual(media(await tiktokExtract([videoLink, otherLink])), [a]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [otherLink]);
+      assert.strictEqual(tiktokExtract.lastPopupLost, true);
       global.fetch = fetchMedia;
+      // a page read before it leaves keeps its post, data tag or not
+      assert.deepStrictEqual(media(await tiktokExtract([leavingLink, photoLink])), [
+        { url: leavingLink, resolvedUrl: leavingLink, author: "", desc: "post n", images: [bareImage] },
+      ]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
       // a popup that closes while a link loads gives no row for that link
       assert.deepStrictEqual(await tiktokExtract([closingLink]), []);
       assert.deepStrictEqual(tiktokExtract.lastUrls, [closingLink]);
