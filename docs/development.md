@@ -253,8 +253,9 @@ The release workflows (`docker-publish` and `android-release`) restore no
 GitHub Actions cache. A run on `main` can write a cache that a tag build reads,
 so a poisoned entry can enter a release. The image build has no
 `cache-from` or `cache-to`. The caches of `setup-buildx`, `setup-qemu` and
-`setup-gradle` are off. `test_workflow_caches.py` checks this. It also checks
-that `ci.yml` installs no Python tool without hashes.
+`setup-gradle` are off. `test_workflow_caches.py` checks this. Add a new release
+workflow to `RELEASE_WORKFLOWS` in that test. The test also holds the install
+lines of `ci.yml`, so a new or a changed install line fails it.
 
 Android dependencies resolve without a checksum gate. The Gradle build
 (`android/`) reads repositories in this order: `google()`, then Google's
