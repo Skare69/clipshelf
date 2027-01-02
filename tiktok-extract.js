@@ -131,6 +131,8 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     : null;
   if (needsWorker && !worker)
     throw new Error("Pop-up blocked — allow pop-ups for tiktok.com and click extract again.");
+  // a page in the popup gets no handle on this tab. Chrome's limit then: it
+  // ignores close() for a popup that shows a page of another origin
   if (worker) worker.opener = null;
   const out = [];
   const rest = [];
@@ -321,8 +323,7 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     await new Promise((r) => setTimeout(r, 500)); // courtesy gap
   }
   // the popup can be lost after the last link, when no link is left to find it.
-  // Chrome ignores close() for a page of another origin, because worker.opener
-  // is null, so the panel says to close it
+  // The panel then says to close it
   if (worker && popupLost(worker)) tiktokExtract.lastPopupLost = true;
   worker?.close();
   // browsers never expose the real save path; a timestamped name makes the
