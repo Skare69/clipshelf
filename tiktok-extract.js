@@ -59,6 +59,17 @@ function serverTakes(url) {
   }
 }
 
+// no link can load in the popup any more: it is closed, or it shows a page of
+// another origin, which this tab cannot read or navigate
+function popupLost(popup) {
+  try {
+    void popup.location.href; // throws for a page of another origin
+    return popup.closed;
+  } catch {
+    return true;
+  }
+}
+
 async function boundedBlob(response) {
   // ponytail: 80MB is the existing video ceiling; use it for images too.
   const limit = 80e6;
@@ -107,6 +118,7 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     new Uint8Array(await blob.arrayBuffer()).toBase64();
   tiktokExtract.lastFile = null;
   tiktokExtract.lastUrls = [];
+  tiktokExtract.lastPopupLost = false;
   // the server skips a refused URL and names it in the manifest instead of
   // failing the whole upload (services._require_url): this pre-drop catches
   // only what WHATWG already rejects (no host, oversized), so those shapes
@@ -287,11 +299,20 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       out.push(entry);
       console.log("ok", url, `${images.length} images${video?.b64 ? ", video" : ""}`);
     } catch (e) {
+      // no later link can load in a lost popup: stop, and keep them all
+      if (popupLost(worker)) {
+        console.warn("popup lost, run stopped at", url, e);
+        tiktokExtract.lastPopupLost = true;
+        rest.push(...pending.slice(i - 1));
+        break;
+      }
       out.push({ url, error: String(e) });
       console.warn("fail", url, e);
     }
     await new Promise((r) => setTimeout(r, 500)); // courtesy gap
   }
+  // a popup on another origin stays open: Chrome ignores close() from this tab,
+  // because worker.opener is null
   worker?.close();
   // browsers never expose the real save path; a timestamped name makes the
   // file findable and the clipshelf UI resolves bare names against Downloads
@@ -346,10 +367,10 @@ if (typeof document !== "undefined") (() => {
       const rest = tiktokExtract.lastUrls;
       if (rest.length) {
         box.querySelector("#cs-urls").value = rest.join("\n");
-        status(
-          `file budget hit: saved what fits (${ok} posts); ${rest.length} ` +
-            "link(s) left in the box — run again for the rest"
-        );
+        const [why, next] = tiktokExtract.lastPopupLost
+          ? [`pop-up window stopped working: saved ${ok} posts`, "close that window and run again"]
+          : [`file budget hit: saved what fits (${ok} posts)`, "run again"];
+        status(`${why}; ${rest.length} link(s) left in the box — ${next} for the rest`);
       } else {
         status(`done: ${ok} ok, ${out.length - ok} failed. saved by your browser as:`);
       }
@@ -645,6 +666,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const bareLink = link("d/video/4"), bareImage = "https://p16.tiktokcdn.com/d";
       const slowLink = link("e/video/5"), coopLink = link("f/video/6");
       const xmlLink = "https://www.tiktok.com/sitemap.xml"; // an XML or SVG response
+      const awayLink = link("x/video/9");
       const cdn = (name) => `https://cdn.example/${name}`;
       const post = (id, media) =>
         ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
@@ -659,6 +681,8 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         [slowLink]: { ...post("e", {}), delay: 12_600 },
         [coopLink]: { coop: "same-origin" },
         [xmlLink]: { xml: true },
+        // a reset connection or a redirect away: a page of another origin
+        [awayLink]: { hidden: true },
       };
       const openerCoop = "same-origin-allow-popups"; // the posts send no COOP
       let now = 0, pending = null, page;
@@ -762,19 +786,31 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       // a link that commits after the limit gets no data, and the next link
       // still gets its own post
       assert.deepStrictEqual(await descs([slowLink, photoLink]), ["", "post b"]);
-      // a page with another COOP takes the popup away: the next link fails
-      assert.deepStrictEqual(
-        await descs([coopLink, photoLink]),
-        ["", "Error: popup closed or did not get blank"]);
+      // a page with another COOP takes the popup away: the next link finds it
+      // lost and stays for the next run
+      assert.deepStrictEqual(await descs([coopLink, photoLink]), [""]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
       // the next link still loads after an XML or SVG page
       assert.deepStrictEqual(await descs([xmlLink, photoLink]), ["", "post b"]);
-      // a popup closed on its blank page reads as blank, but loads nothing
+      // a page of another origin loses the popup: the run stops at the next
+      // link and keeps it, with all later links, for the next run
+      const away = { url: awayLink, resolvedUrl: awayLink, author: "", desc: "", images: [] };
+      assert.deepStrictEqual(
+        media(await tiktokExtract([videoLink, awayLink, photoLink, shortLink])),
+        [a, away]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink, shortLink]);
+      assert.strictEqual(tiktokExtract.lastPopupLost, true);
+      await tiktokExtract([videoLink]);
+      assert.strictEqual(tiktokExtract.lastPopupLost, false);
+      // a popup closed on its blank page reads as blank, but loads nothing:
+      // it is lost too
       global.window = { open: () => {
         openPopup();
         slowPopup.closed = true;
         return slowPopup;
       } };
-      assert.deepStrictEqual(await tiktokExtract([videoLink]), [failed(videoLink)]);
+      assert.deepStrictEqual(await tiktokExtract([videoLink]), []);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [videoLink]);
     } finally {
       if (previousWindow === undefined) delete global.window;
       else global.window = previousWindow;
