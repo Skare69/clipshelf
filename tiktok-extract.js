@@ -136,6 +136,19 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       continue;
     }
     try {
+      // leave the page before first: a navigation commits later than it starts,
+      // and until then the poll below would read that page for this url
+      worker.location.href = "about:blank";
+      let blank = false;
+      // same limit as the poll below
+      for (let t = 0; t < 48 && !blank; t++) {
+        await new Promise((r) => setTimeout(r, 250));
+        try {
+          // a closed popup loads nothing, and it can still read as blank
+          blank = !worker.closed && worker.location.href === "about:blank";
+        } catch {} // cross-origin until the blank page commits
+      }
+      if (!blank) throw new Error("popup closed or did not get blank");
       worker.location.href = url;
       // poll for hydration JSON instead of a fixed sleep (<= 12 s per post)
       let item = null, doc = null;
@@ -600,6 +613,87 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       assert.deepStrictEqual(fileCapped.map((o) => o.url), slidePosts.slice(0, 2));
       assert.strictEqual(fileCapped[1].images.length, half);
       assert.deepStrictEqual(tiktokExtract.lastUrls, slidePosts.slice(2));
+
+      // a popup like a real one: a navigation commits 400 ms after it starts,
+      // and the page before stays readable until then. Each link gets its own.
+      const link = (path) => `https://www.tiktok.com/@${path}`;
+      const videoLink = link("a/video/1"), photoLink = link("b/photo/2");
+      const shortLink = "https://vm.tiktok.com/ZMc/", shortTarget = link("c/video/3");
+      const bareLink = link("d/video/4"), bareImage = "https://p16.tiktokcdn.com/d";
+      const cdn = (name) => `https://cdn.example/${name}`;
+      const post = (id, media) =>
+        ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
+      const pages = {
+        [videoLink]: post("a", { video: { cover: cdn("a"), playAddr: cdn("a.mp4") } }),
+        [photoLink]: post("b", { imagePost: { images: [{ imageURL: { urlList: [cdn("b")] } }] } }),
+        [shortTarget]: post("c", { video: { cover: cdn("c"), playAddr: cdn("c.mp4") } }),
+        // no data tag: the description and picture fallbacks read the page
+        [bareLink]: { meta: { 'meta[name="description"]': "post d", 'meta[property="og:image"]': bareImage } },
+      };
+      let now = 0, pending = null, page = { url: "about:blank" };
+      let blanks = 0, refusedBlank = 0;
+      const slowPopup = {
+        location: {
+          get href() {
+            return page.url;
+          },
+          set href(url) {
+            if (slowPopup.closed || (url === "about:blank" && ++blanks === refusedBlank)) return;
+            pending = { url: url === shortLink ? shortTarget : url, at: now + 400 };
+          },
+        },
+        get document() {
+          const { item, meta = {} } = page;
+          const data = { __DEFAULT_SCOPE__: { "webapp.video-detail": { itemInfo: { itemStruct: item } } } };
+          return {
+            querySelector: (selector) =>
+              selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__" && item
+                ? { textContent: JSON.stringify(data) }
+                : selector in meta ? { content: meta[selector] } : null,
+            querySelectorAll: () => [],
+          };
+        },
+        close() {},
+      };
+      global.window = { open: () => slowPopup };
+      global.setTimeout = (callback, ms) => {
+        now += ms;
+        if (pending && pending.at <= now) {
+          page = { url: pending.url, ...pages[pending.url] };
+          pending = null;
+        }
+        callback();
+        return 0;
+      };
+      global.fetch = async () => new Response(new Uint8Array([0, 0, 0, 0, 102, 116, 121, 112]));
+      const media = (out) => out.map(({ images, video, ...entry }) => ({
+        ...entry,
+        ...(images && { images: images.map((image) => image.url) }),
+        ...(video && { video: video.urls }),
+      }));
+      const a = { url: videoLink, resolvedUrl: videoLink, author: "a", desc: "post a",
+        images: [cdn("a")], video: [cdn("a.mp4")] };
+      const b = { url: photoLink, resolvedUrl: photoLink, author: "b", desc: "post b",
+        images: [cdn("b")] };
+      const c = { url: shortLink, resolvedUrl: shortTarget, author: "c", desc: "post c",
+        images: [cdn("c")], video: [cdn("c.mp4")] };
+      const d = { url: bareLink, resolvedUrl: bareLink, author: "", desc: "post d",
+        images: [bareImage] };
+      assert.deepStrictEqual(
+        media(await tiktokExtract([videoLink, photoLink, shortLink, bareLink])),
+        [a, b, c, d]);
+      // a popup that does not get blank keeps the page before: that link fails,
+      // takes nothing from it, and the next link is fine
+      const failed = (url) => ({ url, error: "Error: popup closed or did not get blank" });
+      blanks = 0;
+      refusedBlank = 2;
+      assert.deepStrictEqual(
+        media(await tiktokExtract([videoLink, photoLink, shortLink])),
+        [a, failed(photoLink), c]);
+      // a popup closed on its blank page reads as blank, but loads nothing
+      slowPopup.closed = true;
+      page = { url: "about:blank" };
+      assert.deepStrictEqual(await tiktokExtract([videoLink]), [failed(videoLink)]);
     } finally {
       if (previousWindow === undefined) delete global.window;
       else global.window = previousWindow;
