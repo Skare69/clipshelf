@@ -22,9 +22,9 @@ license gate.
 
 ## Checks
 
-Run these commands from the repository root, in this order. As in CI, ruff and
-pip-audit go into a separate venv (here `.venv-tools`). They install from the
-hash-locked `requirements-tools.lock`.
+Run these commands from the repository root, in this order. As in CI, install
+ruff and pip-audit from the hash-locked `requirements-tools.lock` into a
+separate venv (here `.venv-tools`).
 
 ```
 .venv/bin/python scripts/lock_deps.py check

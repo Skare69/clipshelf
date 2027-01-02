@@ -251,7 +251,7 @@ image's installed packages against the lock before pushing.
 
 The release workflows (`docker-publish` and `android-release`) restore no
 GitHub Actions cache. A run on `main` can write a cache that a tag build reads,
-so a poisoned entry could get into a release. The image build has no
+so a poisoned entry can enter a release. The image build has no
 `cache-from` or `cache-to`. The caches of `setup-buildx`, `setup-qemu` and
 `setup-gradle` are off. `test_workflow_caches.py` checks this. It also checks
 that `ci.yml` installs no Python tool without hashes.
