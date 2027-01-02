@@ -192,6 +192,9 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
           }
         } catch {} // cross-origin mid-redirect -> keep polling
       }
+      // a reset or a redirect away can lose the popup on any link, also the
+      // last one: a link that got no data because of that gets no row
+      if (!item && popupLost(worker)) throw new Error("popup lost");
       // avatars/thumbnails carry -avt- or cropcenter:100:100; slides don't
       const junk = (s) =>
         !s ||
@@ -299,11 +302,13 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       out.push(entry);
       console.log("ok", url, `${images.length} images${video?.b64 ? ", video" : ""}`);
     } catch (e) {
-      // no later link can load in a lost popup: stop, and keep them all
+      // no later link can load in a lost popup: stop, and keep them all. This
+      // one goes last, or a link that always leads away would stop every run
+      // before the others
       if (popupLost(worker)) {
         console.warn("popup lost, run stopped at", url, e);
         tiktokExtract.lastPopupLost = true;
-        rest.push(...pending.slice(i - 1));
+        rest.push(...pending.slice(i), url);
         break;
       }
       out.push({ url, error: String(e) });
@@ -368,7 +373,7 @@ if (typeof document !== "undefined") (() => {
       if (rest.length) {
         box.querySelector("#cs-urls").value = rest.join("\n");
         const [why, next] = tiktokExtract.lastPopupLost
-          ? [`pop-up window stopped working: saved ${ok} posts`, "close that window and run again"]
+          ? [`pop-up window stopped working: saved ${ok} post(s)`, "close that window and run again"]
           : [`file budget hit: saved what fits (${ok} posts)`, "run again"];
         status(`${why}; ${rest.length} link(s) left in the box — ${next} for the rest`);
       } else {
@@ -666,7 +671,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const bareLink = link("d/video/4"), bareImage = "https://p16.tiktokcdn.com/d";
       const slowLink = link("e/video/5"), coopLink = link("f/video/6");
       const xmlLink = "https://www.tiktok.com/sitemap.xml"; // an XML or SVG response
-      const awayLink = link("x/video/9");
+      const awayLink = link("x/video/9"), closingLink = link("y/video/8");
       const cdn = (name) => `https://cdn.example/${name}`;
       const post = (id, media) =>
         ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
@@ -683,6 +688,8 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         [xmlLink]: { xml: true },
         // a reset connection or a redirect away: a page of another origin
         [awayLink]: { hidden: true },
+        // the user closes the popup while this link loads
+        [closingLink]: { closes: true },
       };
       const openerCoop = "same-origin-allow-popups"; // the posts send no COOP
       let now = 0, pending = null, page;
@@ -753,6 +760,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
           const moved = coop !== page.coop && !(page.initial && coop === "unsafe-none");
           load(url, coop);
           if (moved) slowPopup.closed = page.hidden = true;
+          slowPopup.closed ||= page.closes;
         }
         callback();
         return 0;
@@ -786,22 +794,41 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       // a link that commits after the limit gets no data, and the next link
       // still gets its own post
       assert.deepStrictEqual(await descs([slowLink, photoLink]), ["", "post b"]);
-      // a page with another COOP takes the popup away: the next link finds it
-      // lost and stays for the next run
-      assert.deepStrictEqual(await descs([coopLink, photoLink]), [""]);
-      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
+      // a page with another COOP takes the popup away: the run stops there
+      assert.deepStrictEqual(await descs([coopLink, photoLink]), []);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink, coopLink]);
       // the next link still loads after an XML or SVG page
       assert.deepStrictEqual(await descs([xmlLink, photoLink]), ["", "post b"]);
-      // a page of another origin loses the popup: the run stops at the next
-      // link and keeps it, with all later links, for the next run
-      const away = { url: awayLink, resolvedUrl: awayLink, author: "", desc: "", images: [] };
+      // a page of another origin loses the popup: the run stops at that link,
+      // with no row for it, and keeps it and all later links. It goes last.
       assert.deepStrictEqual(
         media(await tiktokExtract([videoLink, awayLink, photoLink, shortLink])),
-        [a, away]);
-      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink, shortLink]);
+        [a]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink, shortLink, awayLink]);
       assert.strictEqual(tiktokExtract.lastPopupLost, true);
+      // on the last link too: no later link is there to find the loss
+      assert.deepStrictEqual(media(await tiktokExtract([videoLink, awayLink])), [a]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [awayLink]);
+      assert.strictEqual(tiktokExtract.lastPopupLost, true);
+      // a later link that needs no popup does not run either
+      const otherLink = "https://example.com/p";
+      assert.deepStrictEqual(await tiktokExtract([awayLink, otherLink]), []);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [otherLink, awayLink]);
       await tiktokExtract([videoLink]);
       assert.strictEqual(tiktokExtract.lastPopupLost, false);
+      // a page that leaves on its own after the read keeps its post: the next
+      // link finds the popup lost
+      const fetchMedia = global.fetch;
+      global.fetch = (url) => {
+        if (url === cdn("a")) page.hidden = true;
+        return fetchMedia(url);
+      };
+      assert.deepStrictEqual(media(await tiktokExtract([videoLink, photoLink])), [a]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
+      global.fetch = fetchMedia;
+      // a popup that closes while a link loads gives no row for that link
+      assert.deepStrictEqual(await tiktokExtract([closingLink]), []);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [closingLink]);
       // a popup closed on its blank page reads as blank, but loads nothing:
       // it is lost too
       global.window = { open: () => {
