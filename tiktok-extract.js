@@ -141,9 +141,9 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       if (!worker.closed) {
         worker.stop(); // cancels a slow link before: it must not commit now
         // The page in the popup starts about:blank itself, so about:blank keeps
-        // its COOP. A COOP change moves the popup to a new browsing context
-        // group, where it reads as closed. Never replace the first about:blank:
-        // only from it can a same-origin-allow-popups tab load a page without COOP
+        // its COOP. A COOP change moves the popup to a new browsing context group,
+        // where it reads as closed. The first about:blank stays: a copy of it in
+        // a same-origin-allow-popups tab cannot load a page without COOP
         const before = worker.document;
         if (before.URL !== "about:blank") {
           const away = before.createElement("a");
@@ -636,8 +636,8 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       // (about:blank at once), stop() cancels it, and the page before stays
       // readable until then. As in Chrome, about:blank gets the COOP of the page
       // that starts it. A COOP change moves the popup to a new browsing context
-      // group, where this tab cannot read it; only the first blank page of a
-      // same-origin-allow-popups tab may load a page without COOP.
+      // group, where this tab cannot read it. One exception: the first blank page
+      // of a same-origin-allow-popups tab may change to a page without COOP.
       const link = (path) => `https://www.tiktok.com/@${path}`;
       const videoLink = link("a/video/1"), photoLink = link("b/photo/2");
       const shortLink = "https://vm.tiktok.com/ZMc/", shortTarget = link("c/video/3");
