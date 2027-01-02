@@ -320,10 +320,11 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
     }
     await new Promise((r) => setTimeout(r, 500)); // courtesy gap
   }
+  // the popup can be lost after the last link, when no link is left to find it.
+  // Chrome ignores close() for a page of another origin, because worker.opener
+  // is null, so the panel says to close it
+  if (worker && popupLost(worker)) tiktokExtract.lastPopupLost = true;
   worker?.close();
-  // still open: it shows a page of another origin, and Chrome ignores close()
-  // from this tab, because worker.opener is null. The panel says to close it
-  if (worker && !worker.closed) tiktokExtract.lastPopupLost = true;
   // browsers never expose the real save path; a timestamped name makes the
   // file findable and the clipshelf UI resolves bare names against Downloads
   const name = `tiktok-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.json`;
@@ -382,7 +383,7 @@ if (typeof document !== "undefined") (() => {
           : [`file budget hit: saved what fits (${ok} posts)`, "run again"];
         status(`${why}; ${rest.length} link(s) left in the box — ${next} for the rest`);
       } else {
-        const note = tiktokExtract.lastPopupLost ? "close the pop-up window that is still open. " : "";
+        const note = tiktokExtract.lastPopupLost ? "close the pop-up window if it is still open. " : "";
         status(`${note}done: ${ok} ok, ${out.length - ok} failed. saved by your browser as:`);
       }
       box.querySelector("#cs-name").value = tiktokExtract.lastFile;
@@ -755,10 +756,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
           if (page.hidden) throw new Error("SecurityError");
           pending = null;
         },
-        // Chrome ignores close() for a popup that shows another origin
-        close() {
-          slowPopup.closed ||= !page.hidden;
-        },
+        close() {},
       };
       const openPopup = () => {
         slowPopup.closed = false;
