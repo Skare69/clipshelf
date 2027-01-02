@@ -173,11 +173,13 @@ normal suite: the capture must get through.
 
 `tiktok-extract.js` and `whatsapp-extract.js` stop one run at the same
 caps. The next run exports the remaining posts or messages.
+
 `tiktok-extract.js` also stops a run when its popup closes or shows a page
 of another origin. The panel then keeps the links that the run did not read.
-A link that loses the popup while it loads goes last, so that the next run
-tries the others first. The tab cannot close a popup that shows such a page.
-The panel then tells you to close that window.
+It also keeps each link that gave no data after the last good post. These
+links go last, so that the next run tries the other links first. The tab
+cannot close a popup that shows a page of another origin. The panel then
+tells you to close that window.
 
 ## Local Whisper transcription
 

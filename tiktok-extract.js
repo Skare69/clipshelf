@@ -134,8 +134,10 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
   // a page in the popup gets no handle on this tab. Chrome's limit then: it
   // ignores close() for a popup that shows a page of another origin
   if (worker) worker.opener = null;
-  const out = [];
+  let out = [];
   const rest = [];
+  // rows of tiktok links that gave no post, since the last link that gave one
+  const unread = new Set();
   let i = 0, bytes = 0, mediaItems = 0, mediaFiles = 0;
   for (const url of pending) {
     // every link passes here, so a popup lost at any time stops the run, also
@@ -277,10 +279,6 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
         images,
         ...(video && { video }),
       };
-      // nothing read and the popup is lost: this link was not read. A page read
-      // before it left keeps its post
-      if (!item && !entry.desc && !entry.images.length && popupLost(worker))
-        throw new Error("popup lost");
       let size = new Blob([JSON.stringify(entry)]).size;
       // a post over budget even alone would make a file the server rejects
       // (413): drop the media bytes, keep the URLs; the server fetches them
@@ -306,18 +304,13 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
       if (files) { mediaItems++; mediaFiles += files; }
       bytes += size;
       out.push(entry);
+      if (item || entry.desc || entry.images.length) unread.clear();
+      else unread.add(entry);
       console.log("ok", url, `${images.length} images${video?.b64 ? ", video" : ""}`);
     } catch (e) {
-      // the popup was lost while this link loaded: stop, and keep it and the
-      // later links. It goes last, or a link that always leads away would stop
-      // every run before the others
-      if (popupLost(worker)) {
-        console.warn("popup lost, run stopped at", url, e);
-        tiktokExtract.lastPopupLost = true;
-        rest.push(...pending.slice(i), url);
-        break;
-      }
-      out.push({ url, error: String(e) });
+      const row = { url, error: String(e) };
+      out.push(row);
+      unread.add(row);
       console.warn("fail", url, e);
     }
     await new Promise((r) => setTimeout(r, 500)); // courtesy gap
@@ -326,6 +319,13 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
   // The panel then says to close it
   if (worker && popupLost(worker)) tiktokExtract.lastPopupLost = true;
   worker?.close();
+  // a check cannot tell when the popup was lost, so each unread link can be the
+  // cause. They stay in the box, and they go last: a link that always leads away
+  // must not stop every run before the others
+  if (tiktokExtract.lastPopupLost) {
+    for (const row of unread) rest.push(row.url);
+    out = out.filter((row) => !unread.has(row));
+  }
   // browsers never expose the real save path; a timestamped name makes the
   // file findable and the clipshelf UI resolves bare names against Downloads
   const name = `tiktok-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.json`;
@@ -680,7 +680,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const slowLink = link("e/video/5"), coopLink = link("f/video/6");
       const xmlLink = "https://www.tiktok.com/sitemap.xml"; // an XML or SVG response
       const awayLink = link("x/video/9"), closingLink = link("y/video/8");
-      const leavingLink = link("n/video/7");
+      const leavingLink = link("n/video/7"), lateLink = link("l/video/10");
       const cdn = (name) => `https://cdn.example/${name}`;
       const post = (id, media) =>
         ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
@@ -701,6 +701,8 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         [closingLink]: { closes: true },
         // no data tag, and the page leaves for another origin after one read
         [leavingLink]: { meta: { 'meta[name="description"]': "post n", 'meta[property="og:image"]': bareImage }, leaves: true },
+        // no data, and the page leaves in the pause after this link
+        [lateLink]: { leavesInPause: true },
       };
       const openerCoop = "same-origin-allow-popups"; // the posts send no COOP
       let now = 0, pending = null, page;
@@ -776,6 +778,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
           if (moved) slowPopup.closed = page.hidden = true;
           slowPopup.closed ||= page.closes;
         }
+        if (ms === 500 && page.leavesInPause) page.hidden = true; // the pause after a link
         callback();
         return 0;
       };
@@ -867,6 +870,12 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         { url: leavingLink, resolvedUrl: leavingLink, author: "", desc: "post n", images: [bareImage] },
       ]);
       assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink]);
+      // a popup lost after a link gave nothing: that link stays in the box, also
+      // as the last one. A link without data before a read one keeps its row
+      assert.deepStrictEqual(await descs([xmlLink, videoLink, lateLink, photoLink]), ["", "post a"]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [photoLink, lateLink]);
+      assert.deepStrictEqual(await descs([videoLink, lateLink]), ["post a"]);
+      assert.deepStrictEqual(tiktokExtract.lastUrls, [lateLink]);
       // a popup that closes while a link loads gives no row for that link
       assert.deepStrictEqual(await tiktokExtract([closingLink]), []);
       assert.deepStrictEqual(tiktokExtract.lastUrls, [closingLink]);
