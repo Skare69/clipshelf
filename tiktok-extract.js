@@ -146,7 +146,8 @@ async function tiktokExtract(urls, onProgress, budget = FILE_BUDGET) {
         // a same-origin-allow-popups tab cannot load a page without COOP
         const before = worker.document;
         if (before.URL !== "about:blank") {
-          const away = before.createElement("a");
+          // not createElement: in an XML or SVG page, its element has no click()
+          const away = before.createElementNS("http://www.w3.org/1999/xhtml", "a");
           away.href = "about:blank";
           away.target = "_self"; // not a <base target> of the page
           away.click();
@@ -436,7 +437,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         get URL() {
           return locationHref;
         },
-        createElement: () => ({ click() { locationHref = this.href; } }),
+        createElementNS: () => ({ click() { locationHref = this.href; } }),
         querySelector: (selector) =>
           selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__"
             ? {
@@ -643,6 +644,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const shortLink = "https://vm.tiktok.com/ZMc/", shortTarget = link("c/video/3");
       const bareLink = link("d/video/4"), bareImage = "https://p16.tiktokcdn.com/d";
       const slowLink = link("e/video/5"), coopLink = link("f/video/6");
+      const xmlLink = "https://www.tiktok.com/sitemap.xml"; // an XML or SVG response
       const cdn = (name) => `https://cdn.example/${name}`;
       const post = (id, media) =>
         ({ item: { author: { uniqueId: id }, desc: `post ${id}`, ...media } });
@@ -656,6 +658,7 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
         // would commit after the poll limit, while the next link waits for blank
         [slowLink]: { ...post("e", {}), delay: 12_600 },
         [coopLink]: { coop: "same-origin" },
+        [xmlLink]: { xml: true },
       };
       const openerCoop = "same-origin-allow-popups"; // the posts send no COOP
       let now = 0, pending = null, page;
@@ -669,12 +672,18 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       const load = (url, coop, initial = false) => {
         const { item, meta = {}, ...behaviour } = pages[url] ?? {};
         const data = { __DEFAULT_SCOPE__: { "webapp.video-detail": { itemInfo: { itemStruct: item } } } };
+        // as in the DOM: only an HTML element has click(), and createElement in
+        // an XML or SVG document does not give an HTML element
+        const html = "http://www.w3.org/1999/xhtml";
+        const createElementNS = (namespace) => {
+          if (namespace !== html) return {};
+          const anchor = { click: () => navigate(anchor.href, coop) };
+          return anchor;
+        };
         const document = {
           URL: url,
-          createElement: () => {
-            const anchor = { click: () => navigate(anchor.href, coop) };
-            return anchor;
-          },
+          createElement: () => createElementNS(behaviour.xml ? null : html),
+          createElementNS,
           querySelector: (selector) =>
             selector === "#__UNIVERSAL_DATA_FOR_REHYDRATION__" && item
               ? { textContent: JSON.stringify(data) }
@@ -757,6 +766,8 @@ if (typeof document === "undefined" && typeof module !== "undefined") {
       assert.deepStrictEqual(
         await descs([coopLink, photoLink]),
         ["", "Error: popup closed or did not get blank"]);
+      // the next link still loads after an XML or SVG page
+      assert.deepStrictEqual(await descs([xmlLink, photoLink]), ["", "post b"]);
       // a popup closed on its blank page reads as blank, but loads nothing
       global.window = { open: () => {
         openPopup();
